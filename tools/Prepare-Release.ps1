@@ -81,12 +81,17 @@ if ($LASTEXITCODE -ne 0) {
 $tagExists = git tag --list $Version
 if ($tagExists) { Stop-Release "tag $Version already exists" }
 
-$asset = Join-Path $root 'build/tests/xemfg/Release/renodx-mfgunlock-native.addon64'
+# The build folder with the native add-on: build/tests when configured with MFGUNLOCK_BUILD_XEMFG=ON,
+# otherwise build/native (1.12.2: the add-on build used for the in-game tests).
+$addonBuild = 'build/tests'
+if (-not (Test-Path (Join-Path $root 'build/tests/xemfg/mfgunlock_native_xemfg.vcxproj')) -and
+    (Test-Path (Join-Path $root 'build/native/xemfg/mfgunlock_native_xemfg.vcxproj'))) { $addonBuild = 'build/native' }
+$asset = Join-Path $root "$addonBuild/xemfg/Release/renodx-mfgunlock-native.addon64"
 # 1.12.2: the standalone (ReShade's core with MFG Unlock inside), the second download; users take one of the two.
 $standalone = Join-Path $root 'build/standalone/Release/mfgunlock-standalone.dll'
 if (-not $SkipBuild) {
   Step 'Build'
-  cmake --build build/tests --config Release --target mfgunlock_native_xemfg --parallel | Out-Null
+  cmake --build $addonBuild --config Release --target mfgunlock_native_xemfg --parallel | Out-Null
   if ($LASTEXITCODE -ne 0) { Stop-Release 'the build failed' }
   cmake --build build/standalone --config Release --target mfgunlock_standalone --parallel | Out-Null
   if ($LASTEXITCODE -ne 0) { Stop-Release 'the standalone build failed' }
