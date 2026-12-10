@@ -41,6 +41,39 @@ add_test(NAME hang_watch COMMAND hang_watch_tests)
 add_executable(i18n_tests i18n_tests.cpp)
 target_compile_definitions(i18n_tests PRIVATE NOMINMAX)
 add_test(NAME i18n COMMAND i18n_tests)
+# 1.12.2 (item 1): the driver profile reads the addon answers (Dynamic MFG ceiling, frame generation preset).
+add_executable(drs_setting_tests drs_setting_tests.cpp)
+target_compile_features(drs_setting_tests PRIVATE cxx_std_20)
+add_test(NAME drs_setting COMMAND drs_setting_tests)
+# 1.12.2 (item 2): DLSS 5's per-pass looks.
+add_executable(nr_look_tests nr_look_tests.cpp)
+target_compile_definitions(nr_look_tests PRIVATE NOMINMAX)
+target_compile_features(nr_look_tests PRIVATE cxx_std_20)
+target_include_directories(nr_look_tests PRIVATE "${RENODX_SOURCE_DIR}/external/Streamline/external/ngx-sdk/include")
+add_test(NAME nr_look COMMAND nr_look_tests)
+# 1.12.2 (item 5): MFG Unlock's Streamline folder and the other frame generation mods.
+add_executable(streamline_location_tests streamline_location_tests.cpp)
+target_compile_definitions(streamline_location_tests PRIVATE NOMINMAX)
+target_compile_features(streamline_location_tests PRIVATE cxx_std_20)
+add_test(NAME streamline_location COMMAND streamline_location_tests)
+add_executable(fg_conflicts_tests fg_conflicts_tests.cpp)
+target_compile_definitions(fg_conflicts_tests PRIVATE NOMINMAX)
+target_compile_features(fg_conflicts_tests PRIVATE cxx_std_20)
+add_test(NAME fg_conflicts COMMAND fg_conflicts_tests)
+add_executable(standalone_install_tests standalone_install_tests.cpp)
+target_compile_definitions(standalone_install_tests PRIVATE NOMINMAX)
+target_compile_features(standalone_install_tests PRIVATE cxx_std_20)
+add_test(NAME standalone_install COMMAND standalone_install_tests)
+# 1.12.2 (item 3): the method selector's file check.
+add_executable(backend_availability_tests backend_availability_tests.cpp)
+target_compile_definitions(backend_availability_tests PRIVATE NOMINMAX)
+target_compile_features(backend_availability_tests PRIVATE cxx_std_20)
+add_test(NAME backend_availability COMMAND backend_availability_tests)
+# 1.12.2 (item 3): the live switch between NVIDIA's DLSS-G and XMX.
+add_executable(live_switch_tests live_switch_tests.cpp)
+target_compile_definitions(live_switch_tests PRIVATE NOMINMAX)
+target_compile_features(live_switch_tests PRIVATE cxx_std_20)
+add_test(NAME live_switch COMMAND live_switch_tests)
 # 1.10.0 (dashdogy A1): NGX frame generation requirements failures.
 add_executable(ngx_requirements_tests ngx_requirements_tests.cpp)
 target_compile_features(ngx_requirements_tests PRIVATE cxx_std_20)
@@ -70,8 +103,27 @@ add_test(NAME dependency_repair COMMAND powershell -NoProfile -ExecutionPolicy B
   -File "${CMAKE_CURRENT_SOURCE_DIR}/dependency_repair_tests.ps1" -TestRoot "${CMAKE_CURRENT_BINARY_DIR}/dependency-checks")
 option(MFGUNLOCK_BUILD_XEMFG "Build the OptiScaler XeMFG companion and dual backend addon" OFF)
 set(ENGINEERING_OFFLINE_PROVIDERS "" CACHE STRING "Explicit local provider/plugin inputs for mutation and profile tests")
+# 1.12.2 (item 4): the floating panel's HDR backdrop pass (panel_backdrop.hlsl), compiled offline into a
+# header that addon.cpp includes; every target that builds addon.cpp depends on mfgunlock_panel_shaders.
+file(GLOB MFGUNLOCK_FXC_HINTS LIST_DIRECTORIES true "C:/Program Files (x86)/Windows Kits/10/bin/10.*/x64")
+list(SORT MFGUNLOCK_FXC_HINTS ORDER DESCENDING)
+find_program(MFGUNLOCK_FXC fxc HINTS "$ENV{WindowsSdkVerBinPath}x64" ${MFGUNLOCK_FXC_HINTS} REQUIRED)
+set(MFGUNLOCK_PANEL_SHADERS "${CMAKE_CURRENT_BINARY_DIR}/panel_shaders")
+add_custom_command(OUTPUT "${MFGUNLOCK_PANEL_SHADERS}/panel_backdrop_cs.h"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${MFGUNLOCK_PANEL_SHADERS}"
+  COMMAND "${MFGUNLOCK_FXC}" /nologo /T cs_5_0 /E main /O3 /Vn g_panel_backdrop_cs
+    /Fh "${MFGUNLOCK_PANEL_SHADERS}/panel_backdrop_cs.h" "${CMAKE_CURRENT_SOURCE_DIR}/../src/addons/mfgunlock/panel_backdrop.hlsl"
+  DEPENDS ../src/addons/mfgunlock/panel_backdrop.hlsl VERBATIM)
+add_custom_command(OUTPUT "${MFGUNLOCK_PANEL_SHADERS}/panel_compose_cs.h"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${MFGUNLOCK_PANEL_SHADERS}"
+  COMMAND "${MFGUNLOCK_FXC}" /nologo /T cs_5_0 /E compose /O3 /Vn g_panel_compose_cs
+    /Fh "${MFGUNLOCK_PANEL_SHADERS}/panel_compose_cs.h" "${CMAKE_CURRENT_SOURCE_DIR}/../src/addons/mfgunlock/panel_backdrop.hlsl"
+  DEPENDS ../src/addons/mfgunlock/panel_backdrop.hlsl VERBATIM)
+add_custom_target(mfgunlock_panel_shaders DEPENDS "${MFGUNLOCK_PANEL_SHADERS}/panel_backdrop_cs.h"
+  "${MFGUNLOCK_PANEL_SHADERS}/panel_compose_cs.h")
 add_library(mfgunlock_addon_compile OBJECT
   ../src/addons/mfgunlock/addon.cpp)
+add_dependencies(mfgunlock_addon_compile mfgunlock_panel_shaders)
 target_compile_definitions(mfgunlock_addon_compile PRIVATE
   WIN32 _WINDOWS $<$<NOT:$<CONFIG:Debug>>:NDEBUG> NOMINMAX mfgunlock_EXPORTS)
 target_compile_options(mfgunlock_addon_compile PRIVATE /bigobj)
@@ -83,7 +135,8 @@ target_include_directories(mfgunlock_addon_compile SYSTEM PRIVATE
   "${RENODX_SOURCE_DIR}/external/Streamline/include"
   "${RENODX_SOURCE_DIR}/external/Streamline/external/ngx-sdk/include"
   "${RENODX_SOURCE_DIR}/external/DLSS/include"
-  "${RENODX_SOURCE_DIR}/external/reshade")
+  "${RENODX_SOURCE_DIR}/external/reshade"
+  "${MFGUNLOCK_PANEL_SHADERS}")
 add_library(mfgunlock_1_4_2_control SHARED EXCLUDE_FROM_ALL
   ../src/addons/mfgunlock/addon.cpp)
 target_compile_definitions(mfgunlock_1_4_2_control PRIVATE

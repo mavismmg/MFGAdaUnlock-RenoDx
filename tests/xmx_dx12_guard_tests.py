@@ -15,10 +15,15 @@ PINNED = {
     # 1.10.1 (user-approved, plan item 9): the HUD composition only with a HUD-less color of the back
     # buffer's format family, and a guard that turns it off when most of the screen counts as HUD (RenoDX
     # in Phantom Blade Zero, NTE, Wuthering Waves); its state goes to the support report (xmx_hud).
-    'xmx_generator.hpp': 'a3bd22c5c0a4cede1a2958303fb2611ddcd9f7d9b98060134be823bac55d9929',
+    # 1.12.2 (user-approved, item 3, live switch; tested in Cyberpunk 2077): g_reset_history, set by a live
+    # switch to XMX, and FreeCopies, called once a live switch back to NVIDIA's DLSS-G is confirmed. Both act
+    # only with [DLSSG] LiveSwitch=1 (off by default).
+    'xmx_generator.hpp': '24d832bdd323e6394bfc2c8b0332a4c1f3da0f48a25ffe1d093f04636017742a',
     # 1.10.0 (user-approved): EvaluateWithoutNvidia, NGX's own Evaluate for XMX's handle when
     # NVIDIA's unused feature is not created (addon_provider.inl, [DLSSG] XmxSaveVram).
-    'xmx_hook.hpp': '735014c5a16584da455a099b56c3fc054ff4f1bdf7510281bba1692f4b4682ce',
+    # 1.12.2 (user-approved, item 3): Attach skips the nvngx_dlssg hooks with LiveSwitch=1 and XmxSaveVram=1,
+    # so NVIDIA's generator stays usable for a switch back; unchanged with LiveSwitch=0.
+    'xmx_hook.hpp': '25b5a4dd559fd7d420d10547a88bca83fac27a370db58e926735fd51eb4bf734',
 }
 failed = False
 for name, pinned in PINNED.items():

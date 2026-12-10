@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "dependency_manager.hpp"
 #include "../backend_selection.hpp"
+#include "../streamline_location.hpp"
 #include "../panel_ui.hpp"
 #include "vendor/sha256_util.h"
 #include <nlohmann/json.hpp>
@@ -246,7 +247,9 @@ void RunStreamline(bool repair) noexcept {
     next.checked=true;
     const auto catalog=nlohmann::json::parse(Resource(9013));
     const auto root=FinalPath(backend::Directory());
-    const auto folder=root/L"MFGUnlock-Streamline";
+    // 1.12.2 (item 5): the folder Add frame generation uses (StreamlineFolder, the addon's...); a repair
+    // still installs beside the game.
+    const auto folder=sllocation::Ours().found?sllocation::Ours().folder:root/L"MFGUnlock-Streamline";
     for(const auto& entry:catalog.at("files")) {
       const auto name=entry.at("name").get<std::string>();
       const auto path=folder/std::wstring(name.begin(),name.end());

@@ -11,6 +11,14 @@
 // process with the ceiling chosen in its panel. Nothing is written to the
 // driver profile: the NVIDIA app and other games are unaffected, and closing
 // the game undoes it. Auto (0) leaves the driver's answer unchanged.
+//
+// 1.12.2: the DLSS Frame Generation preset, the same way. NVIDIA's provider
+// reads 0x10E41DF1 (NVAPI's NGX_DLSS_FG_OVERRIDE_RENDER_PRESET_SELECTION_ID,
+// the NVIDIA app's frame generation preset) when it creates its frame
+// generation endpoint, and keeps the value for the session. 1..3 are presets
+// A..C; 0 is the provider's own choice. Its log names what A and B change:
+// "Preset A selected, disabling UIR", "Preset B selected, enabling UIR".
+// The provider caches the read, so a change applies after a restart.
 #include <windows.h>
 #include <intrin.h>
 
@@ -25,24 +33,10 @@
 
 #include <include/reshade.hpp>
 
+#include "./drs_setting.hpp"
 #include "./ngx_hook.hpp"
 
 namespace mfgunlock::drsoverride {
-constexpr uint32_t kGetSettingId = 0x73bf8338;            // NvAPI_DRS_GetSetting
-constexpr uint32_t kDynamicMaxFrameCount = 0x10562D0F;    // max generated frames, Dynamic
-constexpr uint32_t kDlssgMode = 0x10308298;
-constexpr uint32_t kDlssgMultiFrameCount = 0x104D6667;
-constexpr uint32_t kDlssgTargetFrameRate = 0x10CF4125;
-
-// NVDRS_SETTING_V1 (nvapi.h R5xx): version 0x13020, 12320 bytes.
-constexpr size_t kSettingSize = 12320;
-constexpr size_t kSettingIdOffset = 4100;
-constexpr size_t kSettingTypeOffset = 4104;
-constexpr size_t kSettingLocationOffset = 4108;
-constexpr size_t kIsCurrentPredefinedOffset = 4112;
-constexpr size_t kCurrentValueOffset = 8220;
-constexpr uint32_t kSettingVersion1 = static_cast<uint32_t>(kSettingSize) | (1u << 16);
-
 // 0 = Auto (the driver's answer); 2..6 = the highest multiplier.
 inline std::atomic<uint32_t> g_max_multiplier{0};
 // The value the driver profile would give, last seen (UINT32_MAX: not read yet).
@@ -50,10 +44,28 @@ inline std::atomic<uint32_t> g_driver_value{UINT32_MAX};
 inline std::atomic<uint32_t> g_answered_value{UINT32_MAX};
 inline std::atomic_bool g_read_seen{false};
 inline std::atomic_bool g_hooked{false};
+// 1.12.2: NVAPI was found and the hook could not go in (the panel says so).
+inline std::atomic_bool g_install_failed{false};
 
-constexpr bool IsSelectable(uint32_t multiplier) { return multiplier == 0 || (multiplier >= 2 && multiplier <= 6); }
-// The setting counts generated frames, as 0x104D6667 does: 1 = 2x ... 5 = 6x.
-constexpr uint32_t DrsValueFor(uint32_t multiplier) { return multiplier >= 2 ? multiplier - 1 : 0; }
+// 1.12.2: 0 = the game's or driver's preset; 1..3 = A..C.
+inline std::atomic<uint32_t> g_fg_preset{0};
+// The driver profile's value, last read (0 also when the profile has none; UINT32_MAX: not read yet).
+inline std::atomic<uint32_t> g_fg_preset_driver{UINT32_MAX};
+// What the provider was given at its last read (UINT32_MAX: not read yet).
+inline std::atomic<uint32_t> g_fg_preset_read{UINT32_MAX};
+// The preset this session started with (the provider reads it once).
+inline std::atomic<uint32_t> g_fg_preset_startup{0};
+// 1.12.2: SL_DLSS_OVERRIDE for the Streamline runtime selection (0 = untouched, 1 = on, 2 = off),
+// latched at startup like the selection; read by sl.interposer inside slInit.
+inline std::atomic<uint32_t> g_sl_override{0};
+inline std::atomic<uint32_t> g_sl_override_driver{UINT32_MAX};
+inline std::atomic<uint32_t> g_sl_override_read{UINT32_MAX};
+
+// Whether the NvAPI_DRS_GetSetting hook is needed at all.
+inline bool Wanted() {
+  return g_max_multiplier.load(std::memory_order_relaxed) != 0 || g_fg_preset.load(std::memory_order_relaxed) != 0 ||
+         g_sl_override.load(std::memory_order_relaxed) != 0;
+}
 
 using GetSettingFn = int(__cdecl*)(void* session, void* profile, uint32_t setting_id, void* setting);
 inline GetSettingFn g_real_get_setting = nullptr;
@@ -68,11 +80,12 @@ inline std::string CallerModule(void* address) {
   return std::filesystem::path(path).filename().string();
 }
 
-inline void LogRead(uint32_t id, int result, uint32_t value, bool answered, void* caller) {
+inline void LogRead(uint32_t id, int result, uint32_t value, const Answer& answered, void* caller) {
   // One line per setting and value; DRS reads are rare (startup, mode changes).
   static std::mutex lock;
   static uint64_t seen[8]{};
-  const uint64_t key = (static_cast<uint64_t>(id) << 32) ^ value ^ (answered ? 0x80000000ull : 0);
+  const uint64_t key = (static_cast<uint64_t>(id) << 32) ^ value ^ (answered.answer ? 0x80000000ull : 0) ^
+                       (static_cast<uint64_t>(answered.value) << 20);
   {
     std::lock_guard guard(lock);
     for (auto& slot : seen) {
@@ -86,7 +99,7 @@ inline void LogRead(uint32_t id, int result, uint32_t value, bool answered, void
   std::ostringstream text;
   text << "mfgunlock: DRS 0x" << std::hex << id << " read by " << CallerModule(caller) << ": driver "
        << (result == 0 ? "0x" : "status ") << (result == 0 ? value : static_cast<uint32_t>(result));
-  if (answered) text << ", answered 0x" << DrsValueFor(g_max_multiplier.load(std::memory_order_relaxed));
+  if (answered.answer) text << ", answered 0x" << answered.value;
   reshade::log::message(reshade::log::level::info, text.str().c_str());
 }
 
@@ -97,28 +110,30 @@ inline int __cdecl HookedGetSetting(void* session, void* profile, uint32_t setti
   uint32_t version = 0;
   std::memcpy(&version, bytes, sizeof(version));
   if (version != kSettingVersion1) return result;
-  const bool dlssg_setting = setting_id == kDynamicMaxFrameCount || setting_id == kDlssgMode ||
-                             setting_id == kDlssgMultiFrameCount || setting_id == kDlssgTargetFrameRate;
-  if (!dlssg_setting) return result;
+  if (!IsWatched(setting_id)) return result;
   uint32_t driver_value = 0;
-  if (result == 0) std::memcpy(&driver_value, bytes + kCurrentValueOffset, sizeof(driver_value));
-  const uint32_t multiplier = g_max_multiplier.load(std::memory_order_relaxed);
-  const bool answer = setting_id == kDynamicMaxFrameCount && multiplier != 0;
+  if (result == kNvapiOk) std::memcpy(&driver_value, bytes + kCurrentValueOffset, sizeof(driver_value));
+  const Answer answer = Decide(setting_id, result, g_max_multiplier.load(std::memory_order_relaxed),
+                               g_fg_preset.load(std::memory_order_relaxed),
+                               g_sl_override.load(std::memory_order_relaxed));
   if (setting_id == kDynamicMaxFrameCount) {
-    g_driver_value.store(result == 0 ? driver_value : 0, std::memory_order_relaxed);
+    g_driver_value.store(result == kNvapiOk ? driver_value : 0, std::memory_order_relaxed);
     g_read_seen.store(true, std::memory_order_release);
   }
+  if (setting_id == kFgPresetSelection) {
+    g_fg_preset_driver.store(result == kNvapiOk ? driver_value : 0, std::memory_order_relaxed);
+    g_fg_preset_read.store(answer.answer ? answer.value : (result == kNvapiOk ? driver_value : 0),
+                           std::memory_order_release);
+  }
+  if (setting_id == kSlDlssOverride) {
+    g_sl_override_driver.store(result == kNvapiOk ? driver_value : 0, std::memory_order_relaxed);
+    g_sl_override_read.store(answer.answer ? answer.value : (result == kNvapiOk ? driver_value : 0),
+                             std::memory_order_release);
+  }
   LogRead(setting_id, result, driver_value, answer, _ReturnAddress());
-  if (!answer) return result;
-  const uint32_t value = DrsValueFor(multiplier);
-  const uint32_t dword_type = 0, current_profile = 0, not_predefined = 0;
-  std::memcpy(bytes + kSettingIdOffset, &setting_id, sizeof(setting_id));
-  std::memcpy(bytes + kSettingTypeOffset, &dword_type, sizeof(dword_type));
-  if (result != 0) std::memcpy(bytes + kSettingLocationOffset, &current_profile, sizeof(current_profile));
-  std::memcpy(bytes + kIsCurrentPredefinedOffset, &not_predefined, sizeof(not_predefined));
-  std::memcpy(bytes + kCurrentValueOffset, &value, sizeof(value));
-  g_answered_value.store(value, std::memory_order_relaxed);
-  return 0;  // NVAPI_OK
+  if (!answer.answer) return result;
+  if (setting_id == kDynamicMaxFrameCount) g_answered_value.store(answer.value, std::memory_order_relaxed);
+  return AnswerDword(bytes, setting_id, result, answer.value);
 }
 
 // may_load: only outside the loader lock (slInit, device creation). Elsewhere
@@ -134,14 +149,17 @@ inline void TryInstall(bool may_load = false) {
     const auto query = reinterpret_cast<QueryFn>(GetProcAddress(nvapi, "nvapi_QueryInterface"));
     void* target = query ? query(kGetSettingId) : nullptr;
     if (target == nullptr) {
-      reshade::log::message(reshade::log::level::warning, "mfgunlock: NvAPI_DRS_GetSetting not found; the Dynamic MFG ceiling is unavailable.");
+      g_install_failed.store(true, std::memory_order_release);
+      reshade::log::message(reshade::log::level::warning, "mfgunlock: NvAPI_DRS_GetSetting not found; the Dynamic MFG ceiling and the frame generation preset are unavailable.");
       return;
     }
     g_real_get_setting = reinterpret_cast<GetSettingFn>(target);
     if (hook::InstallOne(reinterpret_cast<void**>(&g_real_get_setting), reinterpret_cast<void*>(&HookedGetSetting)))
       g_hooked.store(true, std::memory_order_release);
-    else
-      reshade::log::message(reshade::log::level::warning, "mfgunlock: NvAPI_DRS_GetSetting hook failed; the Dynamic MFG ceiling is unavailable.");
+    else {
+      g_install_failed.store(true, std::memory_order_release);
+      reshade::log::message(reshade::log::level::warning, "mfgunlock: NvAPI_DRS_GetSetting hook failed; the Dynamic MFG ceiling and the frame generation preset are unavailable.");
+    }
   });
 }
 

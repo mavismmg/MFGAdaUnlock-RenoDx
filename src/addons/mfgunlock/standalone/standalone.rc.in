@@ -1,0 +1,4 @@
+// SPDX-License-Identifier: MIT
+// 1.12.2 (item 4, stage 2): the release add-on, embedded unchanged. Configured by CMake.
+#include "standalone_resource.h"
+IDR_MFGUNLOCK_ADDON MFGUNLOCK_ADDON "@MFGUNLOCK_ADDON_RC_PATH@"

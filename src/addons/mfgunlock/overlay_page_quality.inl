@@ -6,10 +6,18 @@
 #endif
 
   if (page == UiPage::Quality) {
-    mfgunlock::ui::Section(T(Str::kImageQuality_d36b),T(Str::kChooseAStableQualityProfile_410c));
-    mfgunlock::ui::Card quality_card("##dlssg_quality_card");
-    if (ImGui::BeginTable("##image_quality_settings", 2,
-                        ImGuiTableFlags_SizingStretchProp)) {
+    // 1.12.2: three groups -- NVIDIA's DLSS presets, which Streamline the game loads, and the
+    // frame generation image quality settings.
+    // A change that applies after a restart, in the warning color under its control.
+    const auto restart_note = [](const char* text) {
+      ImGui::PushStyleColor(ImGuiCol_Text, kUiWarning);
+      ImGui::TextWrapped("%s", text);
+      ImGui::PopStyleColor();
+    };
+    mfgunlock::ui::Section(T(Str::kDlssPresets_n128), T(Str::kDlssPresetsDesc_n129));
+    {
+    mfgunlock::ui::Card presets_card("##dlss_presets_card");
+    if (ImGui::BeginTable("##dlss_presets", 2, ImGuiTableFlags_SizingStretchProp)) {
     ImGui::TableSetupColumn(T(Str::kSetting_754b), ImGuiTableColumnFlags_WidthStretch, 0.5f);
     ImGui::TableSetupColumn(T(Str::kControl_bf3e), ImGuiTableColumnFlags_WidthStretch, 0.5f);
 
@@ -103,6 +111,153 @@
                                   static_cast<int>(kValues[index]));
       }
     }
+    // 1.12.2: DLSS Frame Generation preset, answered to the provider's driver profile read
+    // (drs_override.hpp). The provider reads it once, when it starts frame generation.
+    {
+      namespace drs = mfgunlock::drsoverride;
+      const uint32_t selected = drs::g_fg_preset.load(std::memory_order_relaxed);
+      const uint32_t read = drs::g_fg_preset_read.load(std::memory_order_acquire);
+      const uint32_t driver = drs::g_fg_preset_driver.load(std::memory_order_relaxed);
+      const uint32_t startup = drs::g_fg_preset_startup.load(std::memory_order_relaxed);
+      const auto letter = [](uint32_t preset) { return std::string(1, drs::FgPresetLetter(preset)); };
+      // The provider reads the preset once. A session that started with "Game" never hooked the read, so
+      // once the provider is loaded the read may already have happened unseen: a change needs a restart.
+      const bool provider_loaded =
+          mfgunlock::framecount::g_dlssg_version_seen.load(std::memory_order_acquire);
+      const bool restart = selected != startup && (read != UINT32_MAX || provider_loaded);
+      // The summary describes this session; the restart note, a change for the next one.
+      std::string summary;
+      if (selected != 0 && drs::g_install_failed.load(std::memory_order_acquire))
+        summary = T(Str::kDlssgPresetUnavailable_n116);
+      else if (read == UINT32_MAX)
+        summary = selected != 0 && !restart ? T(Str::kDlssgPresetPending_n115) : T(Str::kDlssgPresetProvider_n111);
+      else if (startup != 0 && read == startup)
+        summary = std::string(T(Str::kDlssgPresetGiven_n113)) + letter(read) + ".";
+      else if (driver != 0 && driver != UINT32_MAX)
+        summary = std::string(T(Str::kDlssgPresetDriverProfile_n112)) + letter(driver) + ".";
+      else
+        summary = T(Str::kDlssgPresetProvider_n111);
+      if ((nvapi_status.ngx.feedback_frame_generation & mfgunlock::nvapistatus::kNgxOverridePreset) != 0)
+        summary += std::string(T(Str::kDlssgPresetRuntimeReports_n117)) +
+                   NgxPresetText(nvapi_status.ngx.frame_generation_preset) + ".";
+      ImGui::TableNextRow();
+      ImGui::TableNextColumn();
+      SettingLabel(T(Str::kDlssgPreset_n109), summary.c_str(), T(Str::kDlssgPresetDesc_n110));
+      ImGui::TableNextColumn();
+      ImGui::SetNextItemWidth(-1.0f);
+      const char* kShort[] = {T(Str::kGame_2327), "A", "B", "C"};
+      int index = selected <= 3 ? static_cast<int>(selected) : 0;
+      if (mfgunlock::ui::Segmented("##dlss_fg_preset", index, kShort, static_cast<int>(std::size(kShort)))) {
+        drs::g_fg_preset.store(static_cast<uint32_t>(index), std::memory_order_relaxed);
+        if (index != 0) drs::TryInstall();  // nvapi64.dll is mapped by now; never loaded from here
+        reshade::set_config_value(nullptr, kConfigSection, "DlssFrameGenerationPreset", index);
+      }
+      if (restart) restart_note(T(Str::kDlssgPresetRestart_n114));
+    }
+    ImGui::EndTable();
+    }
+    }
+
+    mfgunlock::ui::Section(T(Str::kStreamlineRuntimeSection_n130), T(Str::kStreamlineRuntimeSectionDesc_n131));
+    {
+    mfgunlock::ui::Card runtime_card("##streamline_runtime_card");
+    if (ImGui::BeginTable("##streamline_runtime", 2, ImGuiTableFlags_SizingStretchProp)) {
+    ImGui::TableSetupColumn(T(Str::kSetting_754b), ImGuiTableColumnFlags_WidthStretch, 0.5f);
+    ImGui::TableSetupColumn(T(Str::kControl_bf3e), ImGuiTableColumnFlags_WidthStretch, 0.5f);
+    // 1.12.2: Streamline's runtime selection, moved here from Support > Advanced with what it did.
+    // The OTA flags are slInit's (framecount.hpp InitWithPolicy), with the NVIDIA app's Streamline
+    // override answered alongside (drs_override.hpp); no file is touched.
+    {
+      const char* kRuntimeModes[] = {
+          T(Str::kGameDefault_d21e), T(Str::kPreferLocalRuntimeDisableOta_b895),
+          T(Str::kForceNvidiaOtaRuntime_2fd9)};
+      int runtime_mode = static_cast<int>(
+          g_configured_runtime_selection_mode.load(std::memory_order_relaxed));
+      const int active_mode = static_cast<int>(
+          mfgunlock::framecount::g_runtime_selection_mode.load(std::memory_order_relaxed));
+      const bool observed =
+          mfgunlock::framecount::g_runtime_selection_observed.load(std::memory_order_acquire);
+      // The summary describes this session; the restart note, a change for the next one.
+      std::string summary;
+      if (active_mode == 0) {
+        summary = T(Str::kOtaDefault_n118);
+      } else if (observed && mfgunlock::framecount::g_runtime_selection_result.load(std::memory_order_relaxed) !=
+                                 static_cast<unsigned int>(sl::Result::eOk)) {
+        summary = T(Str::kOtaFailed_n121);
+      } else if (observed) {
+        summary = active_mode == 2 ? T(Str::kOtaAppliedOn_n119) : T(Str::kOtaAppliedOff_n120);
+      } else if (GetModuleHandleW(L"sl.dlss_g.dll") != nullptr && !HasEarlyLoadEntry()) {
+        // Streamline loaded its plugins without the addon seeing slInit: the Support page's
+        // Advanced controls offer early loading.
+        summary = std::string(T(Str::kStreamlineInitializedBeforeNormalAddon_f5b9)) + " " +
+                  T(Str::kOtaEarlyLoad_n126);
+      } else {
+        summary = T(Str::kOtaPending_n127);
+      }
+      // Where the DLSS-G plugin came from, which is what the choice is about. The NVIDIA app's override
+      // copy is not named sl.dlss_g.dll (190_E658700.dll in Cyberpunk 2077): the module whose version
+      // was observed first, the name only without it.
+      HMODULE plugin = mfgunlock::framecount::g_active_streamline_module.load(std::memory_order_acquire);
+      if (plugin == nullptr) plugin = GetModuleHandleW(L"sl.dlss_g.dll");
+      if (plugin != nullptr) {
+        wchar_t path[MAX_PATH]{};
+        if (GetModuleFileNameW(plugin, path, MAX_PATH) != 0) {
+          std::wstring lower(path);
+          for (auto& c : lower) c = static_cast<wchar_t>(towlower(c));
+          summary += std::string(T(Str::kOtaPluginFrom_n123)) +
+                     (lower.find(L"\\nvidia\\ngx\\") != std::wstring::npos ? T(Str::kOtaFromDownloads_n124)
+                                                                           : T(Str::kOtaFromGame_n125)) +
+                     ".";
+        }
+      }
+      ImGui::TableNextRow();
+      ImGui::TableNextColumn();
+      SettingLabel(T(Str::kStreamlineRuntimeSelection_7ca9), summary.c_str(),
+                   T(Str::kSelectsWhichCompleteStreamlineRuntime_6095));
+      ImGui::TableNextColumn();
+      ImGui::SetNextItemWidth(-1.0f);
+      if (ImGui::Combo("##runtime_selection", &runtime_mode, kRuntimeModes,
+                       static_cast<int>(std::size(kRuntimeModes)))) {
+        g_configured_runtime_selection_mode.store(static_cast<unsigned int>(runtime_mode),
+                                                  std::memory_order_relaxed);
+        reshade::set_config_value(nullptr, kConfigSection, "RuntimeSelectionMode", runtime_mode);
+      }
+      if (runtime_mode != active_mode) restart_note(T(Str::kOtaRestart_n122));
+    }
+    ImGui::EndTable();
+    }
+    // 1.12.2: the game started Streamline before the addon loaded (TLOU Part II), so a chosen runtime
+    // could not apply: early loading from here, instead of a pointer to the Diagnostics page. Not in the
+    // standalone, which has no ReShade.ini and loads its add-on at device creation.
+    {
+      static int early_state = 0;  // 0 not tried, 1 saved, 2 failed
+      // The same case as the summary's "initialized before normal addon loading".
+      const bool missed = mfgunlock::framecount::g_runtime_selection_mode.load(std::memory_order_relaxed) != 0 &&
+                          !mfgunlock::framecount::g_runtime_selection_observed.load(std::memory_order_acquire) &&
+                          GetModuleHandleW(L"sl.dlss_g.dll") != nullptr &&
+                          !mfgunlock::standalone::IsCoreModule(reshade::internal::get_reshade_module_handle());
+      if (missed && (early_state != 0 || !HasEarlyLoadEntry())) {
+        if (early_state == 0) {
+          mfgunlock::ui::ButtonRow early(1);
+          if (early(T(Str::kEnableEarlyAddonLoading_a017), T(Str::kAddsThisAddonToReshade_09f4))) {
+            early_state = EnsureEarlyLoadEntry() ? 1 : 2;
+            reshade::log::message(early_state == 1 ? reshade::log::level::info : reshade::log::level::error,
+                                  early_state == 1 ? "mfgunlock: added this addon to ADDON.LoadFromDllMain for the Streamline runtime choice; restart required."
+                                                   : "mfgunlock: could not update ADDON.LoadFromDllMain; add the addon manually and restart.");
+          }
+        }
+        if (early_state == 1) mfgunlock::ui::Description(T(Str::kSavedRestartTheGame_a1f6));
+        else if (early_state == 2) mfgunlock::ui::Description(T(Str::kReshadeIniCouldNotBe_03d9));
+      }
+    }
+    }
+
+    mfgunlock::ui::Section(T(Str::kImageQuality_d36b),T(Str::kChooseAStableQualityProfile_410c));
+    mfgunlock::ui::Card quality_card("##dlssg_quality_card");
+    if (ImGui::BeginTable("##image_quality_settings", 2,
+                        ImGuiTableFlags_SizingStretchProp)) {
+    ImGui::TableSetupColumn(T(Str::kSetting_754b), ImGuiTableColumnFlags_WidthStretch, 0.5f);
+    ImGui::TableSetupColumn(T(Str::kControl_bf3e), ImGuiTableColumnFlags_WidthStretch, 0.5f);
 
     const char* kHdrModes[] = {
         T(Str::kNativeMostGames_943d), T(Str::kForceUiCompositionAdvanced_71b1),
@@ -210,28 +365,11 @@
         T(Str::kAdaptiveQualityManagesGeometryBoundary_f3ef));
   }
 
-  if (page == UiPage::Support && ImGui::CollapsingHeader(T(Str::kAdvancedCompatibilityControls_ef87))) {
-    const char* kRuntimeModes[] = {
-        T(Str::kGameDefault_d21e), T(Str::kPreferLocalRuntimeDisableOta_b895),
-        T(Str::kForceNvidiaOtaRuntime_2fd9)};
-    int runtime_mode = static_cast<int>(
-        g_configured_runtime_selection_mode.load(std::memory_order_relaxed));
-    SetNextItemWidthWithHelp(T(Str::kStreamlineRuntimeSelection_7ca9));
-    if (ImGui::Combo(T(Str::kStreamlineRuntimeSelection_7ca9), &runtime_mode,
-                     kRuntimeModes,
-                     static_cast<int>(std::size(kRuntimeModes)))) {
-      g_configured_runtime_selection_mode.store(
-          static_cast<unsigned int>(runtime_mode),
-          std::memory_order_relaxed);
-      reshade::set_config_value(nullptr, kConfigSection,
-                                "RuntimeSelectionMode", runtime_mode);
-    }
-    HelpMarker(
-        T(Str::kSelectsWhichCompleteStreamlineRuntime_6095));
-
+  if (page == UiPage::Support && mfgunlock::ui::SectionHeader(T(Str::kAdvancedCompatibilityControls_ef87), false)) {
+    // 1.12.2: Streamline runtime selection moved to the Quality page.
     int count = static_cast<int>(g_max_count.load(std::memory_order_relaxed));
     SetNextItemWidthWithHelp(T(Str::kReportedMultiframecountmax_553b));
-    if (ImGui::SliderInt(T(Str::kReportedMultiframecountmax_553b), &count,
+    if (mfgunlock::ui::SliderInt(T(Str::kReportedMultiframecountmax_553b), &count,
                          static_cast<int>(kMinCount),
                          static_cast<int>(kMaxCount))) {
       count = std::clamp(count, static_cast<int>(kMinCount),

@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 #include "ngx_hook.hpp"
+#include "live_switch.hpp"
 #include "xmx_generator.hpp"
 
 namespace mfgunlock::xmx {
@@ -182,6 +183,12 @@ inline void InstallInThread(HMODULE module, int slot, std::vector<HANDLE>* threa
 // threads, so a short-lived thread installs once that lock is gone.
 inline void Attach(HMODULE module, std::vector<HANDLE>* threads = nullptr) {
   if (module == nullptr || !generator::Enabled() || !generator::Preflight()) return;
+  // 1.12.2 (item 3): hooking nvngx_dlssg stops NVIDIA's generator for the session, so a session that may
+  // switch back to it live relies on XMX's own handle (XmxSaveVram) alone.
+  // With XmxSaveVram=0 XMX needs this hook, and the live switch says it cannot run (kSaveVramOff).
+  static const bool save_vram =
+      GetPrivateProfileIntW(L"DLSSG", L"XmxSaveVram", 1, (backend::Directory() / L"MFGAdaUnlock.ini").c_str()) != 0;
+  if (liveswitch::SettingOn() && save_vram) return;
   // A renamed Vulkan provider has no D3D12 entry and takes no slot.
   if (GetProcAddress(module, "NVSDK_NGX_D3D12_EvaluateFeature") == nullptr) return;
   AcquireSRWLockExclusive(&internal::lock);

@@ -11,7 +11,8 @@
     - fork/main can fast-forward to HEAD (after a fetch; a commit made on
       GitHub means a rebase first);
     - the native addon builds (unless -SkipBuild).
-  Then it writes build/release-<Version>/ with the renamed asset and body.md
+  Then it writes build/release-<Version>/ with the two assets (the renamed
+  .addon64 and, since 1.12.2, the standalone .dll; users need one) and body.md
   (the notes without their title, relative links made absolute), and prints
   the push, tag and gh commands for a person to run after the full gate.
 
@@ -81,33 +82,43 @@ $tagExists = git tag --list $Version
 if ($tagExists) { Stop-Release "tag $Version already exists" }
 
 $asset = Join-Path $root 'build/tests/xemfg/Release/renodx-mfgunlock-native.addon64'
+# 1.12.2: the standalone (ReShade's core with MFG Unlock inside), the second download; users take one of the two.
+$standalone = Join-Path $root 'build/standalone/Release/mfgunlock-standalone.dll'
 if (-not $SkipBuild) {
   Step 'Build'
   cmake --build build/tests --config Release --target mfgunlock_native_xemfg --parallel | Out-Null
   if ($LASTEXITCODE -ne 0) { Stop-Release 'the build failed' }
+  cmake --build build/standalone --config Release --target mfgunlock_standalone --parallel | Out-Null
+  if ($LASTEXITCODE -ne 0) { Stop-Release 'the standalone build failed' }
 }
 if (-not (Test-Path $asset)) { Stop-Release "no build output at $asset" }
+if (-not (Test-Path $standalone)) { Stop-Release "no standalone build output at $standalone" }
+if (-not ([IO.File]::ReadAllText($notes)).Contains('only ONE')) { Stop-Release "docs/releases/$Version.md does not say to download only one of the two files" }
 
 Step 'Release folder'
 $out = Join-Path $root "build/release-$Version"
 New-Item -ItemType Directory -Force $out | Out-Null
 Copy-Item $asset (Join-Path $out 'renodx-mfgunlock.addon64') -Force
+Copy-Item $standalone (Join-Path $out 'mfgunlock-standalone.dll') -Force
 $blob = "https://github.com/$Repository/blob/main"
 $lines = [IO.File]::ReadAllLines($notes)
 $start = 0
 if ($lines.Length -gt 0 -and $lines[0].StartsWith('# ')) { $start = 1 }
 while ($start -lt $lines.Length -and $lines[$start].Trim() -eq '') { $start++ }
 $body = ($lines[$start..($lines.Length - 1)] -join "`n")
-$body = $body.Replace('](../../README.md', "]($blob/README.md")
+$body = $body.Replace('](../../', "]($blob/")
+$body = $body.Replace('](../', "]($blob/docs/")
 $body = [regex]::Replace($body, '\]\((\d+\.\d+\.\d+)\.md\)', "]($blob/docs/releases/`$1.md)")
 [IO.File]::WriteAllText((Join-Path $out 'body.md'), $body, (New-Object Text.UTF8Encoding($false)))
 $relative = $body | Select-String -Pattern '\]\((?!https?://|#)[^)]+\)' -AllMatches
 if ($relative) { Write-Host "Note: body.md still has relative links: $($relative.Matches.Value -join ', ')" -ForegroundColor Yellow }
 $hash = (Get-FileHash (Join-Path $out 'renodx-mfgunlock.addon64') -Algorithm SHA256).Hash
+$standaloneHash = (Get-FileHash (Join-Path $out 'mfgunlock-standalone.dll') -Algorithm SHA256).Hash
 
 Write-Host ''
 Write-Host "Prepared $Version from $branch at $((git rev-parse --short HEAD).Trim())." -ForegroundColor Green
 Write-Host "  asset: $out\renodx-mfgunlock.addon64 (SHA-256 $hash)"
+Write-Host "  asset: $out\mfgunlock-standalone.dll (SHA-256 $standaloneHash)"
 Write-Host "  notes: $out\body.md"
 Write-Host ''
 Write-Host 'Nothing was pushed. After the full gate passes, run:' -ForegroundColor Yellow
@@ -116,4 +127,4 @@ Write-Host "  git push $Remote HEAD:main"
 Write-Host "  git push $Remote HEAD:develop"
 Write-Host "  git tag -a $Version -m `"$Title`""
 Write-Host "  git push $Remote $Version"
-Write-Host "  gh release create $Version -R $Repository --verify-tag --title `"$Title`" --notes-file `"$out\body.md`" `"$out\renodx-mfgunlock.addon64`""
+Write-Host "  gh release create $Version -R $Repository --verify-tag --title `"$Title`" --notes-file `"$out\body.md`" `"$out\renodx-mfgunlock.addon64`" `"$out\mfgunlock-standalone.dll`""

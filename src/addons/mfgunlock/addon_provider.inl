@@ -97,7 +97,14 @@ bool XmxSkipsNvidiaFeature() {
   // retried every 250 ms in DOOM: The Dark Ages ("failed to install hooks in _nvngx.dll").
   if (g_render_api.load(std::memory_order_relaxed) == DetectedRenderApi::kVulkan) return false;
   if (g_foreign_ngx_hook.load(std::memory_order_acquire)) return false;
-  return XmxSaveVramWanted() && mfgunlock::xmx::generator::Enabled() && mfgunlock::xmx::generator::Preflight();
+  // 1.12.2 (item 3): the generator in use, which a live switch changes (live_switch.hpp).
+  return XmxSaveVramWanted() && mfgunlock::liveswitch::XmxSelected(mfgunlock::xmx::generator::Enabled()) &&
+         mfgunlock::xmx::generator::Preflight();
+}
+// 1.12.2 (item 3): a session that may switch live needs XMX's NGX hooks from the start, whichever runs first.
+bool LiveSwitchWanted() {
+  return mfgunlock::liveswitch::SettingOn() && XmxSaveVramWanted() && mfgunlock::xmx::generator::Preflight() &&
+         g_render_api.load(std::memory_order_relaxed) != DetectedRenderApi::kVulkan;
 }
 // Whether `module!name` jumps into another module (or into code outside any): someone
 // else's hook. Logged once, and XmxSaveVram stands aside for the session.
@@ -124,6 +131,35 @@ void NoteForeignNgxHook(HMODULE module, const char* name) {
 }
 // NVSDK_NGX_Handle is opaque in these headers; the runtime's own is { unsigned Id; }.
 alignas(8) unsigned int g_xmx_handle_storage[2]{0x584D5801u, 0};  // "XMX" 1
+// 1.12.2 (item 3): NVIDIA's frame generation features alive, and the last time one was evaluated: a live
+// switch waits for none to be left, and confirms NVIDIA's generator by its evaluations.
+SRWLOCK g_nvidia_fg_lock = SRWLOCK_INIT;
+std::vector<const NVSDK_NGX_Handle*> g_nvidia_fg_handles;
+std::atomic<int> g_nvidia_fg_live{0};
+std::atomic<uint64_t> g_nvidia_fg_evaluated_ms{0};
+void NoteNvidiaFgCreate(const NVSDK_NGX_Handle* handle) {
+  if (handle == nullptr) return;
+  AcquireSRWLockExclusive(&g_nvidia_fg_lock);
+  if (std::find(g_nvidia_fg_handles.begin(), g_nvidia_fg_handles.end(), handle) == g_nvidia_fg_handles.end())
+    g_nvidia_fg_handles.push_back(handle);
+  g_nvidia_fg_live.store(static_cast<int>(g_nvidia_fg_handles.size()), std::memory_order_release);
+  ReleaseSRWLockExclusive(&g_nvidia_fg_lock);
+}
+bool IsNvidiaFg(const NVSDK_NGX_Handle* handle) {
+  if (handle == nullptr || g_nvidia_fg_live.load(std::memory_order_acquire) == 0) return false;
+  AcquireSRWLockShared(&g_nvidia_fg_lock);
+  const bool found = std::find(g_nvidia_fg_handles.begin(), g_nvidia_fg_handles.end(), handle) != g_nvidia_fg_handles.end();
+  ReleaseSRWLockShared(&g_nvidia_fg_lock);
+  return found;
+}
+void NoteNvidiaFgRelease(const NVSDK_NGX_Handle* handle) {
+  if (handle == nullptr || g_nvidia_fg_live.load(std::memory_order_acquire) == 0) return;
+  AcquireSRWLockExclusive(&g_nvidia_fg_lock);
+  g_nvidia_fg_handles.erase(std::remove(g_nvidia_fg_handles.begin(), g_nvidia_fg_handles.end(), handle),
+                            g_nvidia_fg_handles.end());
+  g_nvidia_fg_live.store(static_cast<int>(g_nvidia_fg_handles.size()), std::memory_order_release);
+  ReleaseSRWLockExclusive(&g_nvidia_fg_lock);
+}
 NVSDK_NGX_Handle* XmxHandle() { return reinterpret_cast<NVSDK_NGX_Handle*>(&g_xmx_handle_storage); }
 std::atomic<int> g_xmx_handles_live{0}, g_xmx_handles_created{0};
 using NgxEvaluateFn = NVSDK_NGX_Result(NVSDK_CONV*)(ID3D12GraphicsCommandList*, const NVSDK_NGX_Handle*,
@@ -147,6 +183,8 @@ NVSDK_NGX_Result NVSDK_CONV HookedCoreEvaluate(ID3D12GraphicsCommandList* list, 
   if (handle == XmxHandle()) return mfgunlock::xmx::EvaluateWithoutNvidia(list, params);
   if (real == nullptr) return NVSDK_NGX_Result_Fail;
   const NVSDK_NGX_Result result = real(list, handle, params, callback);
+  if (!NgxFailed(result) && IsNvidiaFg(handle))  // 1.12.2 (item 3)
+    g_nvidia_fg_evaluated_ms.store(GetTickCount64(), std::memory_order_release);
   // 1.10.0 (sl_host.hpp): the game's DLSS SR inputs and output, tagged for its hosted Streamline.
   if (!NgxFailed(result)) {
     mfgunlock::slhost::AfterEvaluate(list, handle, params);
@@ -164,6 +202,7 @@ NVSDK_NGX_Result NVSDK_CONV HookedCoreRelease(NVSDK_NGX_Handle* handle) {
                           ("mfgunlock: xmx released its NGX handle (" + std::to_string(left) + " left)").c_str());
     return NVSDK_NGX_Result_Success;
   }
+  NoteNvidiaFgRelease(handle);  // 1.12.2 (item 3)
   mfgunlock::slhost::ObserveRelease(handle);
   mfgunlock::nr::upscaler::Released(handle);
   if (real == nullptr) return NVSDK_NGX_Result_Fail;
@@ -235,6 +274,8 @@ NVSDK_NGX_Result NVSDK_CONV HookedCreateFeature(ID3D12GraphicsCommandList* list,
   // Reached through a hook this copy did not install (see hook::JumpsIntoSelf).
   if (g_real_create_feature == nullptr) return NVSDK_NGX_Result_Fail;
   const NVSDK_NGX_Result result = g_real_create_feature(list, feature, parameters, handle);
+  if (feature == NVSDK_NGX_Feature_FrameGeneration && !NgxFailed(result) && handle != nullptr)
+    NoteNvidiaFgCreate(*handle);  // 1.12.2 (item 3)
   if (feature == NVSDK_NGX_Feature_SuperSampling && !NgxFailed(result) && handle != nullptr)
     mfgunlock::slhost::ObserveCreate(parameters, *handle);
   if (!NgxFailed(result) && handle != nullptr)
@@ -256,7 +297,8 @@ bool EnsureResident();
 
 bool PresetHookWanted() {
   return mfgunlock::dlsspreset::g_selected.load(std::memory_order_relaxed) != 0 ||
-         mfgunlock::xmx::preada::Admitted() || XmxSkipsNvidiaFeature() || mfgunlock::slhost::Wanted() ||
+         mfgunlock::xmx::preada::Admitted() || XmxSkipsNvidiaFeature() || LiveSwitchWanted() ||
+         mfgunlock::slhost::Wanted() ||
          mfgunlock::framecount::internal::g_nr_wanted.load(std::memory_order_relaxed);  // 1.12.0 (DLSS 5)
 }
 
@@ -279,7 +321,7 @@ void TryInstallPresetHook() {
     for (const char* export_name : {"NVSDK_NGX_D3D12_CreateFeature", "NVSDK_NGX_D3D12_EvaluateFeature"})
       NoteForeignNgxHook(mod, export_name);
     // The XMX handle's Evaluate and Release first, so CreateFeature never hands it out unrouted.
-    if ((XmxSkipsNvidiaFeature() || mfgunlock::slhost::Wanted() ||
+    if ((XmxSkipsNvidiaFeature() || LiveSwitchWanted() || mfgunlock::slhost::Wanted() ||
          mfgunlock::framecount::internal::g_nr_wanted.load(std::memory_order_relaxed)) &&
         !g_xmx_core_hooks_installed.load(std::memory_order_relaxed) &&
         mfgunlock::hook::InstallGeneration(mod, kXmxCoreHooks, narrow))
@@ -310,7 +352,7 @@ void CheckNgxHooksStillInstalled() {
     NoteForeignNgxHook(g_ngx_hooked_module, export_name);
   if (g_xmx_core_hooks_installed.load(std::memory_order_acquire)) {
     mfgunlock::hook::Reinstall(g_ngx_hooked_module, kXmxCoreHooks, label);
-  } else if (XmxSkipsNvidiaFeature() || mfgunlock::slhost::Wanted() ||
+  } else if (XmxSkipsNvidiaFeature() || LiveSwitchWanted() || mfgunlock::slhost::Wanted() ||
              mfgunlock::framecount::internal::g_nr_wanted.load(std::memory_order_relaxed)) {
     // 1.12.0: the evaluation hooks did not go in with CreateFeature's (another mod, DLSS5 NR in TLOU2,
     // re-hooks NGX at the same time): again, once a second, until they do.
@@ -1285,14 +1327,32 @@ FrameGenChain DescribeFrameGenChain() {
   HMODULE plugin = mfgunlock::framecount::g_active_streamline_module.load(std::memory_order_acquire);
   if (plugin == nullptr) plugin = GetModuleHandleW(L"sl.dlss_g.dll");
   if (plugin != nullptr && GetModuleFileNameW(plugin, path, MAX_PATH) != 0) {
-    chain.streamline = std::string(mfgunlock::fgchain::Name(mfgunlock::fgchain::ClassifyStreamline(path))) +
-                       ChainVersion(plugin);
+    // 1.12.2 (item 5): a StreamlineFolder of another name is still MFG Unlock's.
+    const auto source = mfgunlock::sllocation::InOurFolder(path) ? mfgunlock::fgchain::Source::kMfgUnlock
+                                                                 : mfgunlock::fgchain::ClassifyStreamline(path);
+    chain.streamline = std::string(mfgunlock::fgchain::Name(source)) + ChainVersion(plugin);
     chain.streamline_health = ChainHealth::kOk;
+    // 1.12.2 (item 5): say in the panel, not only in the log, why 3x and above are not offered.
+    if (mfgunlock::forcepolicy::StreamlineBlocksMultiFrame(
+            mfgunlock::framecount::g_active_streamline_version.load(std::memory_order_acquire), 2)) {
+      chain.streamline += "; older than Streamline 2.7, which added multi-frame generation: 2x at most";
+      chain.streamline_health = ChainHealth::kWarn;
+    }
   } else if (GetModuleHandleW(L"sl.interposer.dll") != nullptr) {
     chain.streamline = "Streamline loaded; DLSS-G plugin not loaded";
     chain.streamline_health = ChainHealth::kWarn;
   } else {
-    chain.streamline = "unknown (Streamline not loaded yet)";
+    // 1.12.2 (item 5): before it loads, say where the game keeps it (Lantern Engine: Out\).
+    static std::wstring found_once;
+    static bool searched_once = false;
+    if (!searched_once) {
+      searched_once = true;
+      const auto file = mfgunlock::sllocation::GameInterposer();
+      if (!file.empty()) found_once = mfgunlock::sllocation::Relative(file);
+    }
+    chain.streamline = found_once.empty() ? std::string("unknown (Streamline not loaded yet)")
+                                          : "not loaded yet; the game's files: " +
+                                                mfgunlock::system::Utf8(found_once.c_str());
   }
   std::vector<HMODULE> providers;
   bool have_providers = false;
@@ -1337,6 +1397,16 @@ FrameGenChain DescribeFrameGenChain() {
       interposer != nullptr && GetProcAddress(interposer, "slGetFeatureFunction") == nullptr) {
     chain.streamline = "Streamline 1.x" + ChainVersion(interposer) +
                        " (not supported: DLSS-G and Add frame generation need Streamline 2)";
+    chain.streamline_health = ChainHealth::kFail;
+  }
+  // 1.12.2 (item 5): DLSS-G does not take an FP16 (scRGB HDR) swap chain (Kingdom Come: Deliverance II): not
+  // something to fix, only to say, with the backend that works there.
+  if (chain.streamline_health != ChainHealth::kUnknown &&
+      // The game's own request: RenoDX's FP16 upgrade happens below Streamline, where DLSS-G does not see it.
+      mfgunlock::scguard::g_requested.load(std::memory_order_acquire) ==
+          mfgunlock::scguard::Typeless(reshade::api::format::r16g16b16a16_float)) {
+    chain.streamline += "; the game's HDR swap chain is FP16 (scRGB), on which DLSS-G generates no frames: "
+                        "frame generation works here with the XeMFG backend, or with the game's HDR off";
     chain.streamline_health = ChainHealth::kFail;
   }
   if (mfgunlock::framecount::internal::g_init_seen.load(std::memory_order_acquire)) {

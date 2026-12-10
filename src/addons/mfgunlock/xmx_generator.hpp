@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 #include "backend_selection.hpp"
+#include "backend_availability.hpp"
 #include "support_files.hpp"
 #include "tag_states.hpp"
 #include "xmx_policy.hpp"
@@ -30,6 +31,7 @@
 namespace mfgunlock::xmx::generator {
 using Microsoft::WRL::ComPtr;
 constexpr DWORD kKnownTimestamp = 0x69CB0F4D;
+static_assert(kKnownTimestamp == ::mfgunlock::backendfiles::kXmxFgTimestamp, "the method selector checks the same libxess_fg.dll");
 constexpr uintptr_t kFactoryRva = 0x1853B0;
 constexpr uintptr_t kContextVtableRva = 0xF45D48;
 constexpr uintptr_t kInitRva = 0x1871C0;
@@ -124,6 +126,9 @@ inline void Log(const std::string& text) {
 }
 // For the panel: nobody may take NVIDIA's generator for XeFG's, or the reverse.
 inline std::atomic<uint64_t> g_last_generated_tick{0};
+// 1.12.2 (item 3): set by a live switch to XMX; the next Generate starts its history again (frames kept
+// from before NVIDIA's turn would interpolate across it).
+inline std::atomic_bool g_reset_history{false};
 inline std::mutex g_failure_lock;
 inline std::string g_failure;
 inline void Fail(const std::string& reason) {
@@ -617,10 +622,48 @@ inline void Summarize(const NVSDK_NGX_Parameter* params, bool generated, policy:
   summary.lines = lines;
   summary.since = now;
 }
+// 1.12.2 (item 3): once a live switch to NVIDIA's DLSS-G is confirmed, the copies and outputs (170 MiB at
+// 1440p in Cyberpunk) go; the next Generate makes them again. Safe then: XMX's NGX handle is released, so
+// Generate no longer runs, and NVIDIA has generated frames since, so the GPU no longer reads them. XeFG's own
+// context has no known destroy function (kMaxContexts): it stays, and a switch back reuses it. Returns bytes.
+inline uint64_t FreeCopies() {
+  auto& state = Get();
+  uint64_t bytes = 0;
+  uint32_t count = 0;
+  const auto drop = [&](ComPtr<ID3D12Resource>& resource) {
+    if (!resource) return;
+    if (state.device) {
+      const auto desc = resource->GetDesc();
+      bytes += state.device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+    }
+    ++count;
+    resource.Reset();
+  };
+  for (auto& frame : state.frames) {
+    drop(frame.backbuffer);
+    drop(frame.depth);
+    drop(frame.motion);
+    drop(frame.hudless);
+    frame = {};
+  }
+  for (auto& texture : state.outputs) drop(texture);
+  state.retired.Drain(drop);
+  state.lastGenerated = false;
+  state.lastCaptureMs = 0;
+  const auto had = g_copy_bytes.load(std::memory_order_relaxed);
+  g_copy_bytes.store(had > bytes ? had - bytes : 0, std::memory_order_relaxed);
+  const auto resources = g_copy_resources.load(std::memory_order_relaxed);
+  g_copy_resources.store(resources > count ? resources - count : 0, std::memory_order_relaxed);
+  return bytes;
+}
 // True when this call produced what NGX expects.
 inline bool Generate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* params) {
   auto& state = Get();
   if (state.failed) return false;
+  if (g_reset_history.exchange(false, std::memory_order_acq_rel)) {
+    for (auto& frame : state.frames) frame.valid = false;
+    state.lastGenerated = false;
+  }
   auto* backbuffer = Resource(params, "DLSSG.Backbuffer");
   auto* interpolated = Resource(params, "DLSSG.OutputInterpolated");
   auto* real = Resource(params, "DLSSG.OutputReal");

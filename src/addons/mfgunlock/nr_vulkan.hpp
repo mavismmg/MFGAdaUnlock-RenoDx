@@ -406,20 +406,7 @@ class Runtime {
       RetireExtras();
       look_ = look;
       reset_ = true;
-      params_.Set("DLSSNR.Enabled", 1);
-      params_.Set("DLSSNR.Width", low_.width);
-      params_.Set("DLSSNR.Height", low_.height);
-      params_.Set("CreationNodeMask", 1u);
-      params_.Set("VisibilityNodeMask", 1u);
-      params_.Set("DLSSNR.Hint.Render.Preset", look.preset);
-      params_.Set("DLSSNR.Style", look.style);
-      params_.Set("DLSSNR.Intensity", look.intensity / 100.f);
-      params_.Set("DLSSNR.LocalToneStrength", look.tone / 100.f);
-      params_.Set("DLSSNR.LocalStructureStrength", look.structure / 100.f);
-      params_.Set("DLSSNR.SkinStructureStrength", look.skin / 100.f);
-      params_.Set("DLSSNR.UseAutoMask", look.automask ? 1u : 0u);
-      params_.Set("DLSSNR.UICorrection", 0u);
-      params_.Set("DLSSNR.DepthInverted", 0);
+      SetCreation(params_, low_.width, low_.height, look.Pass(0), look.automask, false);
       const int r = create_(create_fn_, native, 18, &params_, &feature_);
       if (r != 1 || !feature_) {
         char t[64];
@@ -431,7 +418,9 @@ class Runtime {
       created_passes_ = 1;
       for (int i = 0; i + 1 < passes; ++i) {
         if (!chain_[i].res.handle && !Allocate(chain_[i], low_.width, low_.height, resource_usage::unordered_access)) break;
-        if (create_(create_fn_, native, 18, &params_, &extra_[i]) != 1 || !extra_[i]) {
+        // 1.12.2 (item 2): its own look, in its own block.
+        SetCreation(extra_params_[i], low_.width, low_.height, look.Pass(i + 1), look.automask, false);
+        if (create_(create_fn_, native, 18, &extra_params_[i], &extra_[i]) != 1 || !extra_[i]) {
           extra_[i] = nullptr;
           break;
         }
@@ -445,6 +434,9 @@ class Runtime {
       std::snprintf(t, sizeof(t), "NR feature created at %ux%u, %d pass%s", low_.width, low_.height, created_passes_,
                     created_passes_ > 1 ? "es" : "");
       Log(t);
+      Log(("pass 1: " + Describe(look.Pass(0))).c_str());
+      for (int i = 1; i < created_passes_; ++i)
+        Log(("pass " + std::to_string(i + 1) + ": " + Describe(look.Pass(i))).c_str());
     }
     float paper_value = paper;
     uint32_t push[4] = {mode, 0, compare ? 1u : 0u, 0};
@@ -458,21 +450,27 @@ class Runtime {
     cmd->barrier(low_.res, U::unordered_access, U::general);
     cmd->barrier(enhanced_.res, U::unordered_access, U::general);
     for (int i = 0; i + 1 < created_passes_; ++i) cmd->barrier(chain_[i].res, U::unordered_access, U::general);
-    params_.Set("DLSSNR.Color", static_cast<void*>(&color_));
-    params_.Set("DLSSNR.Output", static_cast<void*>(&output_));
-    params_.Set("DLSSNR.Width", low_.width);
-    params_.Set("DLSSNR.Height", low_.height);
-    params_.Set("DLSSNR.Enabled", 1);
-    params_.Set("DLSSNR.Reset", reset_ ? 1 : 0);
-    params_.Set("DLSSNR.MVecScaleX", 1.f);
-    params_.Set("DLSSNR.MVecScaleY", 1.f);
-    for (const char* base : {"DLSSNR.Color", "DLSSNR.Output"}) {
-      const std::string b = base;
-      params_.Set((b + "SubrectBaseX").c_str(), 0u);
-      params_.Set((b + "SubrectBaseY").c_str(), 0u);
-      params_.Set((b + "SubrectWidth").c_str(), low_.width);
-      params_.Set((b + "SubrectHeight").c_str(), low_.height);
-    }
+    // 1.12.2 (item 2): the same per-frame values in every pass's block. color_ and output_ are
+    // rewritten before each pass's evaluation; every block points at them.
+    const auto per_frame = [&](Parameters& p) {
+      p.Set("DLSSNR.Color", static_cast<void*>(&color_));
+      p.Set("DLSSNR.Output", static_cast<void*>(&output_));
+      p.Set("DLSSNR.Width", low_.width);
+      p.Set("DLSSNR.Height", low_.height);
+      p.Set("DLSSNR.Enabled", 1);
+      p.Set("DLSSNR.Reset", reset_ ? 1 : 0);
+      p.Set("DLSSNR.MVecScaleX", 1.f);
+      p.Set("DLSSNR.MVecScaleY", 1.f);
+      for (const char* base : {"DLSSNR.Color", "DLSSNR.Output"}) {
+        const std::string b = base;
+        p.Set((b + "SubrectBaseX").c_str(), 0u);
+        p.Set((b + "SubrectBaseY").c_str(), 0u);
+        p.Set((b + "SubrectWidth").c_str(), low_.width);
+        p.Set((b + "SubrectHeight").c_str(), low_.height);
+      }
+    };
+    per_frame(params_);
+    for (int i = 0; i + 1 < created_passes_; ++i) per_frame(extra_params_[i]);
     reset_ = false;
     // Each later pass on the output of the one before.
     for (int i = 0; i < created_passes_; ++i) {
@@ -480,7 +478,8 @@ class Runtime {
       const Image& out = i + 1 == created_passes_ ? enhanced_ : chain_[i];
       color_ = Resource(in, false);
       output_ = Resource(out, true);
-      const int r = evaluate_(evaluate_fn_, native, i == 0 ? feature_ : extra_[i - 1], &params_, nullptr);
+      const int r = evaluate_(evaluate_fn_, native, i == 0 ? feature_ : extra_[i - 1],
+                              i == 0 ? &params_ : &extra_params_[i - 1], nullptr);
       if (r != 1) {
         char t[64];
         std::snprintf(t, sizeof(t), "EvaluateFeature 0x%08x", static_cast<unsigned>(r));
@@ -602,6 +601,7 @@ class Runtime {
   }
   std::vector<Retired> retired_;
   Parameters params_;
+  Parameters extra_params_[2];  // 1.12.2 (item 2): passes 2 and 3
   NVSDK_NGX_Resource_VK color_{}, output_{};
   Look look_{};
   void* feature_ = nullptr;

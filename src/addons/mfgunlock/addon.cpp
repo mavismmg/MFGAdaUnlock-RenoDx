@@ -110,6 +110,8 @@
 #include "binary_patch.hpp"
 #include "backend_selection.hpp"
 #include "panel_ui.hpp"
+#include "panel_backdrop_cs.h"  // 1.12.2 (item 4): the floating panel's HDR blur pass (tests/CMakeLists.txt)
+#include "panel_compose_cs.h"  // 1.12.2 (item 4): the Direct2D panel composed for HDR
 #include "xemfg/backend_api.hpp"
 #ifdef MFGUNLOCK_NATIVE_XEMFG
 #include "xemfg/native_bridge.hpp"
@@ -128,6 +130,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cwchar>
 #include <cstring>
@@ -154,7 +157,13 @@
 #include "vram_timeline.hpp"
 #include "vram_trace.hpp"
 #include "sl_host.hpp"
+#include "fg_conflicts.hpp"  // 1.12.2 (item 5)
+#include "streamline_location.hpp"
+#include "standalone_install.hpp"  // 1.12.2 (item 4, stage 3)
 #include "hud_capture.hpp"
+#ifdef MFGUNLOCK_DWUI
+#include "dwui/dwui.hpp"  // 1.12.2 (item 4): the floating window's Direct2D renderer
+#endif
 #include "nvapi_reflex_guard.hpp"
 #include "session_exit.hpp"
 #include "perf_stats.hpp"
@@ -427,6 +436,12 @@ bool ReShadeIniWritable() {
 }
 void TryAutoEarlyLoad() {
   if (!mfgunlock::xmx::preada::Admitted() || HasEarlyLoadEntry()) return;
+  // 1.12.2 (item 4): the standalone has no ReShade.ini; its add-on loads at device creation.
+  if (mfgunlock::standalone::IsCoreModule(reshade::internal::get_reshade_module_handle())) {
+    reshade::log::message(reshade::log::level::warning,
+        "mfgunlock: RTX 20/30 in the standalone: the add-on loads at device creation, so games that call slInit before it keep DLSS Frame Generation locked. ReShade with the .addon64 and LoadFromDllMain covers those games.");
+    return;
+  }
   if (GetPrivateProfileIntW(L"DLSSG", L"AutoEarlyLoad", 1,
                             (mfgunlock::backend::Directory() / L"MFGAdaUnlock.ini").c_str()) == 0) {
     g_auto_early_load.store(static_cast<int>(AutoEarlyLoad::kTurnedOff), std::memory_order_release);
@@ -676,6 +691,8 @@ void RestoreParameterVTable() {
 
 #include "./addon_provider.inl"
 
+#include "./addon_live_switch.inl"  // 1.12.2 (item 3)
+
 #include "./addon_streamline.inl"
 
 #include "./addon_discovery.inl"
@@ -870,6 +887,7 @@ void OnPresentStartDiscovery(reshade::api::command_queue* /*queue*/,
   CheckDeviceRemoved(swapchain);
   StartDiscoveryWorker();
   RetryPresetHookFromPresent();
+  LiveSwitchOnPresent();  // 1.12.2 (item 3)
   // 1.11.0 (H2): nvapi64.dll is usually mapped before the addon; returns at once once installed.
   if (mfgunlock::slhost::Wanted()) {
     static const auto ini = mfgunlock::backend::Directory() / L"MFGAdaUnlock.ini";
@@ -987,7 +1005,8 @@ void RunCreationMaintenance(const char* event) {
   if (g_force_flip_meter_off.load(std::memory_order_relaxed)) TryPatchFlipMetering();
   mfgunlock::framecount::TryInstall();
   mfgunlock::loadhook::TryInstall();
-  if (mfgunlock::drsoverride::g_max_multiplier.load(std::memory_order_relaxed) != 0)
+  // 1.12.2: also for the frame generation preset, which the provider reads when it creates DLSS-G.
+  if (mfgunlock::drsoverride::Wanted())
     mfgunlock::drsoverride::TryInstall(true);
   QueryPerformanceCounter(&end);
   QueryPerformanceFrequency(&frequency);
@@ -1071,7 +1090,10 @@ using mfgunlock::i18n::Str;
 using mfgunlock::i18n::T;
 #include "./perf_overlay.inl"  // 1.11.0 (O); before the panel, which draws its settings
 #include "./addon_dlss5.inl"   // 1.12.0 (DLSS 5); before the panel, which draws its page
+namespace panelwin { inline void DrawSettings(); }  // 1.12.2: the General page draws its section
+#include "./standalone_card.inl"  // 1.12.2 (item 4, stage 3): the Diagnostics page draws it
 #include "./addon_overlay.inl"
+#include "./panel_window.inl"  // 1.12.2 (item 4, stage 1): the floating window, after the panel it draws
 
 void LoadConfig() {
   int value = 0;
@@ -1310,6 +1332,17 @@ void LoadConfig() {
             mfgunlock::framecount::RuntimeSelectionMode::kForceOta),
         std::memory_order_relaxed);
   }
+  // 1.12.2: the selection also answers SL_DLSS_OVERRIDE, the NVIDIA app's Streamline override, which is
+  // what makes Streamline load NVIDIA's downloaded plugins when the game already sets the OTA flags.
+  {
+    const auto mode = static_cast<mfgunlock::framecount::RuntimeSelectionMode>(
+        mfgunlock::framecount::g_runtime_selection_mode.load(std::memory_order_relaxed));
+    mfgunlock::drsoverride::g_sl_override.store(
+        mode == mfgunlock::framecount::RuntimeSelectionMode::kForceOta     ? 1u
+        : mode == mfgunlock::framecount::RuntimeSelectionMode::kPreferLocal ? 2u
+                                                                           : 0u,
+        std::memory_order_relaxed);
+  }
   g_configured_runtime_selection_mode.store(
       mfgunlock::framecount::g_runtime_selection_mode.load(
           std::memory_order_relaxed),
@@ -1337,6 +1370,13 @@ void LoadConfig() {
   if (!safe_mode && reshade::get_config_value(nullptr, kConfigSection, "DlssRayReconstructionPreset", value) &&
       value >= 0 && mfgunlock::dlsspreset::IsSelectableRr(static_cast<uint32_t>(value)))
     mfgunlock::dlsspreset::g_rr_selected.store(static_cast<uint32_t>(value), std::memory_order_relaxed);
+  // 1.12.2: DLSS Frame Generation preset (0 = the game's or driver's, 1..3 = A..C), answered to the
+  // provider's driver profile read (drs_override.hpp).
+  if (!safe_mode && reshade::get_config_value(nullptr, kConfigSection, "DlssFrameGenerationPreset", value) &&
+      value >= 0 && mfgunlock::drsoverride::IsSelectableFgPreset(static_cast<uint32_t>(value)))
+    mfgunlock::drsoverride::g_fg_preset.store(static_cast<uint32_t>(value), std::memory_order_relaxed);
+  mfgunlock::drsoverride::g_fg_preset_startup.store(
+      mfgunlock::drsoverride::g_fg_preset.load(std::memory_order_relaxed), std::memory_order_relaxed);
   legacy_fixed_output_cap_present = reshade::get_config_value(
       nullptr, kConfigSection, "FixedOutputFpsCap",
       legacy_fixed_output_cap);
@@ -1514,7 +1554,7 @@ void LoadConfig() {
 extern "C" __declspec(dllexport) constexpr const char* NAME = "MFG Unlock";
 extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION =
 #if defined(MFGUNLOCK_NATIVE_XEMFG)
-    "MFG Unlock 1.12.1 - DLSS-G and XeMFG backends";
+    "MFG Unlock 1.12.2 - DLSS-G and XeMFG backends";
 #elif defined(MFGUNLOCK_DUAL_BACKEND)
     "Dual Backend Preview X1 - official 1.4.5 base; DLSS-G and XeMFG via OptiScaler; gameplay validation pending";
 #elif defined(MFGUNLOCK_RELEASE_1_4_5)
@@ -1569,7 +1609,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
             std::memory_order_relaxed);
         // 1.11.0 (F2): MFG Unlock's sl.dlss_g.dll may be lent to a game that ships none.
         mfgunlock::framecount::internal::g_force_fg_our_streamline =
-            (mfgunlock::backend::Directory() / L"MFGUnlock-Streamline").wstring();
+            mfgunlock::sllocation::Ours().folder.wstring();  // 1.12.2 (item 5): wherever it was found
       }
       // 1.10.0 (dashdogy B1): opt-in crash record and dump (crash_record.hpp).
       if (mfgunlock::crash::Enabled(mfgunlock::backend::Directory() / L"MFGAdaUnlock.ini"))
@@ -1663,6 +1703,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           reshade::register_event<reshade::addon_event::destroy_swapchain>(
               [](reshade::api::swapchain*, bool resize) { mfgunlock::sessionexit::OnDestroySwapchain(resize); });
           perfosd::Register();  // 1.11.0 (O)
+          panelwin::Register();  // 1.12.2 (item 4, stage 1)
           dlss5::RegisterXemfg();  // 1.12.1 (D3)
         }
 #endif
@@ -1680,6 +1721,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
               : (HasEarlyLoadEntry() ? "mfgunlock: DLSS-G backend; loaded from ReShade DllMain"
                                      : "mfgunlock: DLSS-G backend; normal addon loading"));
       LoadConfig();
+      standalonecard::Startup();  // 1.12.2 (item 4, stage 3)
       g_is_star_wars_outlaws = CurrentProcessNameIs(L"Outlaws.exe");
       g_is_monster_hunter_wilds =
           CurrentProcessNameIs(L"MonsterHunterWilds.exe");
@@ -1748,6 +1790,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
           },
           std::memory_order_release);
       mfgunlock::framecount::internal::g_before_frame_generation.store(BeforeFrameGeneration, std::memory_order_release);
+      // 1.12.2 (item 3): the live switch's steps, from the game's slSetConstants (addon_live_switch.inl).
+      if (mfgunlock::liveswitch::SettingOn())
+        mfgunlock::framecount::internal::g_live_switch_step.store(&LiveSwitchStep, std::memory_order_release);
       // 1.10.0 (dashdogy A3): Off once NVIDIA's runtime keeps refusing on RTX 20/30.
       mfgunlock::framecount::internal::g_hold_off.store(&mfgunlock::xmx::preada::HoldOff, std::memory_order_release);
       // 1.8.5: RTX 20/30 with XMX. Streamline keeps or drops sl.dlss_g inside
@@ -1756,7 +1801,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       // driver profile while it loads its plugins.
       mfgunlock::framecount::internal::g_init_scope.store(
           [](bool begin) {
-            if (begin && mfgunlock::drsoverride::g_max_multiplier.load(std::memory_order_relaxed) != 0)
+            if (begin && mfgunlock::drsoverride::Wanted())
               mfgunlock::drsoverride::TryInstall(true);
             mfgunlock::xmx::preada::InitScope(begin);
           },
@@ -1769,7 +1814,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                    mfgunlock::framecount::g_force_fg_enabled.load(std::memory_order_relaxed);
           },
           std::memory_order_release);
-      if (mfgunlock::drsoverride::g_max_multiplier.load(std::memory_order_relaxed) != 0)
+      if (mfgunlock::drsoverride::Wanted())
         mfgunlock::drsoverride::TryInstall();
       TryAutoEarlyLoad();
       mfgunlock::loadhook::g_on_dlssg_plugin_loaded = ProcessLoadedStreamlineDlssgPlugin;
@@ -1793,7 +1838,8 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       // 1.10.0 (hud_capture.hpp): the HUD fix of the Streamline host.
       if (mfgunlock::slhost::Wanted()) mfgunlock::hudcapture::Register(mfgunlock::backend::Directory() / L"MFGAdaUnlock.ini");
       // 1.10.1 (plan item 7): the game's swap chain request, before other addons change it.
-      if (mfgunlock::slhost::Wanted()) mfgunlock::scguard::Register();
+      // 1.12.2 (item 5): always, read-only: the panel reports a game's FP16 HDR swap chain under DLSS-G too.
+      mfgunlock::scguard::Register();
 #if defined(MFGUNLOCK_NATIVE_XEMFG) && defined(MFGUNLOCK_XEMFG_VULKAN)
       if (mfgunlock::xemfg::native::vulkan::XmxProviderWanted() || mfgunlock::xemfg::native::vulkan::StreamlineHostWanted())
         reshade::register_event<reshade::addon_event::create_device>(OnCreateDeviceXmxVulkan);
@@ -1803,6 +1849,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::register_event<reshade::addon_event::init_command_queue>(OnInitCommandQueue);
       reshade::register_event<reshade::addon_event::present>(OnPresentStartDiscovery);
       perfosd::Register();  // 1.11.0 (O)
+      panelwin::Register();  // 1.12.2 (item 4, stage 1)
       dlss5::Register();    // 1.12.0 (DLSS 5)
       reshade::register_event<reshade::addon_event::finish_present>(OnFinishPresent);
       break;
@@ -1830,11 +1877,12 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       reshade::unregister_event<reshade::addon_event::finish_present>(OnFinishPresent);
       reshade::unregister_event<reshade::addon_event::present>(OnPresentStartDiscovery);
       perfosd::Unregister();
+      panelwin::Unregister();
       dlss5::Unregister();
       reshade::unregister_event<reshade::addon_event::init_command_queue>(OnInitCommandQueue);
       reshade::unregister_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
       reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);
-      if (mfgunlock::slhost::Wanted()) mfgunlock::scguard::Unregister();
+      mfgunlock::scguard::Unregister();
       reshade::unregister_event<reshade::addon_event::init_device>(OnInitDevice);
       reshade::unregister_overlay("MFG Unlock", OnRegisterOverlay);
       AcquireSRWLockExclusive(&g_reflex_waitable.lock);

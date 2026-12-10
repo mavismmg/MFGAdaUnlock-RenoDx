@@ -479,7 +479,7 @@ void AppendInputDiagnosticsReport(std::ostringstream& report) {
 std::string FrameGenChainGenerator(ChainHealth* health = nullptr) {
   ChainHealth ignored;
   ChainHealth& out = health ? *health : ignored;
-  if (!mfgunlock::xmx::generator::Enabled()) {
+  if (!mfgunlock::liveswitch::XmxSelected(mfgunlock::xmx::generator::Enabled())) {  // 1.12.2 (item 3): live
     const int64_t created = mfgunlock::xmx::preada::g_create_result.load();
     if (mfgunlock::xmx::preada::Admitted() && created >= 0 && NVSDK_NGX_FAILED(static_cast<NVSDK_NGX_Result>(created))) {
       out = ChainHealth::kFail;
@@ -555,7 +555,7 @@ std::string FrameGenChainReport() {
 // 1.10.0 (plan 1.4): what a support report needs to say about this PC and
 // this install, one verdict per line. Closed by default, like the chain card.
 void DrawSystemCheckCard() {
-  if (!ImGui::CollapsingHeader(T(Str::kSystemCheck_6bbc))) return;
+  if (!mfgunlock::ui::SectionHeader(T(Str::kSystemCheck_6bbc), false)) return;
   mfgunlock::ui::Description(T(Str::kWhatFrameGenerationNeedsFrom_b2d8));
   mfgunlock::ui::Card card("##system_check_card");
   using mfgunlock::ui::Readout;
@@ -585,12 +585,32 @@ void DrawSystemCheckCard() {
   Readout("##sys_copies", T(Str::kAddonFiles_4abe), copies_text.c_str(), T(Str::kOnlyOneMfgUnlockAddon_2b2b),
           ChainColor(copies.others.empty() && copies.stale_early.empty() ? ChainHealth::kOk : ChainHealth::kWarn));
 }
+// 1.12.2 (item 5): another frame generation mod in the process (fg_conflicts.hpp), with the way out.
+void DrawFgConflicts() {
+  static std::string names;
+  static uint64_t last_ms = 0;
+  const uint64_t now = GetTickCount64();
+  if (last_ms == 0 || now - last_ms > 5000) {  // module list and version resources: every 5 s at most
+    last_ms = now;
+    names.clear();
+    for (const auto& found : mfgunlock::fgconflicts::Scan()) {
+      if (!names.empty()) names += ", ";
+      names += std::string(mfgunlock::fgconflicts::Name(found.mod)) + " (" +
+               mfgunlock::system::Utf8(found.file.c_str()) + ")";
+    }
+  }
+  if (names.empty()) return;
+  char line[1024];
+  std::snprintf(line, sizeof(line), T(Str::kFgConflict_n139), names.c_str());
+  mfgunlock::ui::StatusChip(line, mfgunlock::ui::Warning);
+}
+
 void DrawFrameGenChainCard() {
   static FrameGenChain shown;
   if (const auto chain = DescribeFrameGenChain(); !chain.streamline.empty()) shown = chain;
   if (shown.streamline.empty()) return;
   // 1.9.0: closed by default, like "Advanced pacing (testing)".
-  if (!ImGui::CollapsingHeader(T(Str::kFrameGenerationChain_660d))) return;
+  if (!mfgunlock::ui::SectionHeader(T(Str::kFrameGenerationChain_660d), false)) return;
   mfgunlock::ui::Description(T(Str::kWhereEachPartOfFrame_3c7b));
   mfgunlock::ui::Card card("##fg_chain_card");
   using mfgunlock::ui::Readout;
@@ -1299,7 +1319,7 @@ void DrawReflexPacingLabControl(reshade::api::effect_runtime* runtime) {
   float headroom_percent = static_cast<float>(basis_points) / 100.0f;
   if (!headroom) ImGui::BeginDisabled();
   SetNextItemWidthWithHelp(T(Str::kVrrHeadroom_c5ae));
-  if (ImGui::SliderFloat(T(Str::kVrrHeadroom_c5ae), &headroom_percent, 0.5f, 3.0f,
+  if (ui::SliderFloat(T(Str::kVrrHeadroom_c5ae), &headroom_percent, 0.5f, 3.0f,
                          "%.1f%%")) {
     basis_points = std::clamp(
         static_cast<int>(std::lround(headroom_percent * 100.0f)), 50, 300);
@@ -1680,13 +1700,40 @@ void ObserveDisplay(reshade::api::effect_runtime* runtime) {
   display.known = true;
 }
 
-void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
+// 1.12.2 (item 4, stage 1): the panel has two hosts, ReShade's tab and MFG Unlock's own floating window
+// (panel_window.inl); each keeps its own page. The window chooses the page in its sidebar.
+enum class UiPage { General, Quality, DlssInfo, Latency, Support, Dlss5 };
+struct PanelNav {
+  UiPage page = UiPage::General;
+  bool runtime_info = false;
+};
+PanelNav g_tab_nav, g_window_nav;
+void DrawPanel(reshade::api::effect_runtime* runtime, bool window);
+void OnRegisterOverlay(reshade::api::effect_runtime* runtime) { DrawPanel(runtime, false); }
+
+void DrawPanel(reshade::api::effect_runtime* runtime, bool window) {
   mfgunlock::ui::Theme panel_theme;
   mfgunlock::ui::BeginLanguageFrame();
   ObserveDisplay(runtime);
   if (mfgunlock::backend::active != mfgunlock::backend::Kind::DlssG) {
 #if defined(MFGUNLOCK_NATIVE_XEMFG)
+    // 1.12.2 (item 4): in the floating window its sidebar picks the page; the standalone's card heads
+    // Diagnostics in both.
+    int xe_page = -1;
+    if (window) {
+      switch (g_window_nav.page) {
+        case UiPage::Quality: xe_page = 1; break;
+        case UiPage::Latency: xe_page = 2; break;
+        case UiPage::Dlss5: xe_page = 3; break;
+        case UiPage::Support:
+        case UiPage::DlssInfo: xe_page = 4; break;
+        default: xe_page = 0; break;
+      }
+    }
+    mfgunlock::xemfg::native::SetPage(xe_page);
+    mfgunlock::xemfg::native::SetDiagnosticsHeader(&standalonecard::DrawCard);
     mfgunlock::xemfg::native::Draw();
+    mfgunlock::xemfg::native::SetPage(-1);
     return;
 #else
     ImGui::TextUnformatted(T(Str::kXemfgUsesOptiscalerSFrame_7be7));
@@ -1956,7 +2003,7 @@ void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
   const char* player_state=runtime_error?T(Str::kCompatibilityIssue_19f4):!enabled?T(Str::kDisabledThisSession_cd7f):mfg_confirmed?T(Str::kGeneratingFrames_c5e5):
       mfg_live?T(Str::kDriverReportsMfgActive_2db6):mfg_request_accepted?T(Str::kMultiplierRequested_fcfe):provider_ready?T(Str::kReadyEnableFgInThe_eb9f):T(Str::kWaitingForFrameGeneration_08ec);
   // 1.8: DLSS-G's presentation, but Intel's model generates; the panel must say so.
-  const bool xmx_selected=mfgunlock::xmx::generator::Enabled();
+  const bool xmx_selected=mfgunlock::liveswitch::XmxSelected(mfgunlock::xmx::generator::Enabled());  // 1.12.2 (item 3): live
   const auto xmx_report=xmx_selected?mfgunlock::xmx::generator::Snapshot():mfgunlock::xmx::generator::Report{};
   // The hook only covers Direct3D 12; elsewhere NVIDIA's generator keeps running.
   const bool xmx_d3d12=strcmp(RenderApiName(render_api),"Direct3D 12")==0;
@@ -1972,7 +2019,7 @@ void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
   }
   const char* xmx_waiting=xmx_bypassed?T(Str::kNvidiaIsGenerating_0bf6):xmx_report.evaluating?T(Str::kWaitingForFrames_9c2f):T(Str::kPausedOrOffInThe_52c7);
   const auto xmx_support_report=[&] {
-    std::string report="MFG Unlock 1.12.1\nmethod=";
+    std::string report="MFG Unlock 1.12.2\nmethod=";
     report+=xmx_selected?"XeMFG DLSS-G":"DLSS-G";
     report+=std::string("\nrenderer=")+RenderApiName(render_api)+"\nstatus="+player_state;
     if(xmx_selected) {
@@ -2152,10 +2199,17 @@ void OnRegisterOverlay(reshade::api::effect_runtime* runtime) {
         T(Str::kToggleFrameGenerationOffAnd_a32a));
   }
 
-  enum class UiPage { General, Quality, DlssInfo, Latency, Support, Dlss5 };
-  static UiPage page=UiPage::General;
-  static bool show_runtime_info=false;
-  if(ImGui::GetContentRegionAvail().x<ImGui::GetFontSize()*26.f) {
+  PanelNav& nav=window?g_window_nav:g_tab_nav;
+  UiPage& page=nav.page;
+  bool& show_runtime_info=nav.runtime_info;
+  if(window) {
+    // The window's sidebar chooses the page; Diagnostics keeps its two views.
+    if(page==UiPage::Support || page==UiPage::DlssInfo) {
+      if(ImGui::RadioButton(T(Str::kStatus_f20f),!show_runtime_info)) show_runtime_info=false;
+      ImGui::SameLine(); if(ImGui::RadioButton(T(Str::kRuntimeInformation_e591),show_runtime_info)) show_runtime_info=true;
+      page=show_runtime_info?UiPage::DlssInfo:UiPage::Support;
+    }
+  } else if(ImGui::GetContentRegionAvail().x<ImGui::GetFontSize()*26.f) {
     int selected=page==UiPage::General?0:page==UiPage::Quality?1:page==UiPage::Latency?2:page==UiPage::Dlss5?3:4;
     ImGui::SetNextItemWidth(-1);
     if(ImGui::Combo("##dlssg_page",&selected,T(Str::kGeneralQualityLatencyDiagnostics_b9c8)))

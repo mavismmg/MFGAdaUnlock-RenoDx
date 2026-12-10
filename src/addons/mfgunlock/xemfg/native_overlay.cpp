@@ -11,6 +11,8 @@ namespace mfgunlock::xemfg::native {
 namespace {
 std::atomic<uint64_t> created{},destroyed{},updates{},failed{};
 std::atomic<uint64_t> keyRequests{};
+std::atomic<const void*> finalRuntime{};
+std::atomic<int> finalSpace{-1};
 class FinalOutput final:public IDXGISwapChain4 {
   std::atomic<ULONG> refs{1};
   ComPtr<IDXGISwapChain4> chain;
@@ -25,11 +27,18 @@ class FinalOutput final:public IDXGISwapChain4 {
   std::unique_ptr<QueueTrace> gpuTrace;
   static thread_local FinalOutput* rendering;
   void Color() {
-    if(!runtime || !colorKnown) return;
+    if(!runtime) return;
+    finalRuntime.store(runtime);
+    if(!colorKnown) { finalSpace.store(-1); return; }
     using Space=reshade::api::color_space;
-    if(color==DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) runtime->set_color_space(Space::hdr10_st2084);
-    else if(color==DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) runtime->set_color_space(Space::extended_srgb_linear);
-    else if(color==DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) runtime->set_color_space(Space::srgb_nonlinear);
+    Space space=Space::unknown;
+    if(color==DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) space=Space::hdr10_st2084;
+    else if(color==DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) space=Space::extended_srgb_linear;
+    else if(color==DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) space=Space::srgb_nonlinear;
+    if(space!=Space::unknown) runtime->set_color_space(space);
+    // 1.12.2 (item 4): the floating panel's HDR blur reads it; the log says what ReShade's overlay got.
+    if(finalSpace.exchange(int(space))!=int(space))
+      xess_mod::WriteLog("native_final_color","\"dxgi\":"+std::to_string(uint32_t(color))+",\"reshade\":"+std::to_string(int(space)));
   }
   void Create() {
     const auto config=(backend::Directory()/L"ReShade.ini").u8string();
@@ -39,6 +48,7 @@ class FinalOutput final:public IDXGISwapChain4 {
   }
   void Destroy() {
     if(!runtime) return;
+    if(const void* expected=runtime;finalRuntime.compare_exchange_strong(expected,nullptr)) finalSpace.store(-1);
     reshade::destroy_effect_runtime(runtime); runtime=nullptr; ++destroyed;
   }
   void Render(UINT flags) {
@@ -139,6 +149,9 @@ public:
   UINT STDMETHODCALLTYPE GetCurrentBackBufferIndex() override { return chain->GetCurrentBackBufferIndex(); }
 };
 thread_local FinalOutput* FinalOutput::rendering{};
+}
+int FinalColorSpace(const void* value) noexcept {
+  return value!=nullptr && value==finalRuntime.load() ? finalSpace.load() : -1;
 }
 OverlayStatus OverlaySnapshot() noexcept { return {created,destroyed,updates,failed}; }
 OverlayInputStatus OverlayInputSnapshot() noexcept { return {keyRequests,0,0}; }

@@ -5,6 +5,7 @@
 #include "../backend_selection.hpp"
 #include "../force_fg.hpp"
 #include "../sl_module.hpp"
+#include "../streamline_location.hpp"
 #include "../swapchain_format_guard.hpp"
 #include <reshade.hpp>
 #include <sl.h>
@@ -160,16 +161,22 @@ bool Start() noexcept {
           if (ec) break;
           if (it.depth() > 2) { it.disable_recursion_pending(); continue; }
           const auto& path = it->path();
-          if (it->is_directory(ec) && _wcsicmp(path.filename().c_str(), L"MFGUnlock-Streamline") == 0) { it.disable_recursion_pending(); continue; }
+          if (it->is_directory(ec) && (_wcsicmp(path.filename().c_str(), L"MFGUnlock-Streamline") == 0 ||
+                                       _wcsicmp(path.c_str(), sllocation::Ours().folder.c_str()) == 0)) { it.disable_recursion_pending(); continue; }
+          if (sllocation::InOurFolder(path.wstring())) continue;  // 1.12.2: a StreamlineFolder inside the game's
           if (_wcsicmp(path.filename().c_str(), L"sl.interposer.dll") == 0) {
             SetReport("the game ships its own Streamline (" + path.parent_path().filename().string() + "); not hosting");
             return;
           }
         }
       }
-      const auto folder = backend::Directory() / L"MFGUnlock-Streamline";
-      if (!std::filesystem::exists(folder / L"sl.interposer.dll") || !std::filesystem::exists(folder / L"sl.dlss_g.dll")) {
-        SetReport("MFGUnlock-Streamline\\sl.interposer.dll or sl.dlss_g.dll is missing beside the addon");
+      // 1.12.2 (item 5): [DLSSG] StreamlineFolder, the exe's, the addon's or a launcher's folder (sllocation).
+      const auto& where = sllocation::Ours();
+      const auto folder = where.folder;
+      if (!where.found) {
+        SetReport(where.override_incomplete
+                      ? "StreamlineFolder has no sl.interposer.dll and sl.dlss_g.dll, nor has MFGUnlock-Streamline beside the game or the addon"
+                      : "MFGUnlock-Streamline\\sl.interposer.dll or sl.dlss_g.dll is missing beside the game and the addon");
         return;
       }
       module = LoadLibraryExW((folder / L"sl.interposer.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);

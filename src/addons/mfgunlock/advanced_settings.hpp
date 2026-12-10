@@ -109,6 +109,12 @@ inline constexpr Option kOverlay[]{
   {L"Overlay",L"PerfOverlayKey",Str::kPerfOverlayKey_o18,Str::kPerfOverlayKeyDesc_o19,L"121",MFGUNLOCK_NUMBER(0,254)},
   {L"Overlay",L"PerfOverlayModifier",Str::kPerfOverlayModifier_o20,Str::kPerfOverlayModifierDesc_o21,L"1",MFGUNLOCK_CHOICES(kOverlayModifiers)},
 };
+// 1.12.2 (item 4, stage 1): MFG Unlock's own floating window (panel_window.inl); read live. 36 = Home, 2 = Ctrl.
+inline constexpr Option kPanelWindow[]{
+  {L"Panel",L"Window",Str::kPanelWindow_w1,Str::kPanelWindowDesc_w2,L"1",MFGUNLOCK_CHOICES(kOnOff)},
+  {L"Panel",L"WindowKey",Str::kPanelWindowKey_w3,Str::kPanelWindowKeyDesc_w4,L"36",MFGUNLOCK_NUMBER(0,254)},
+  {L"Panel",L"WindowModifier",Str::kPanelWindowModifier_w5,Str::kPanelWindowModifierDesc_w6,L"2",MFGUNLOCK_CHOICES(kOverlayModifiers)},
+};
 // 1.12.0 (DLSS 5, addon_dlss5.inl): read live, except AllowUnsigned (when the runtime is first found).
 inline constexpr Choice kDlss5HookPoints[]{{Str::kDlss5HookAuto_n42,L"0"},{Str::kDlss5HookUpscaled_n43,L"1"},{Str::kDlss5HookPresent_n44,L"2"}};
 inline constexpr Choice kDlss5Motion[]{{Str::kDlss5MotionAuto_n49,L"0"},{Str::kDlss5MotionGame_n50,L"1"},{Str::kDlss5MotionOff_n51,L"2"}};
@@ -143,7 +149,25 @@ inline constexpr Option kDlss5[]{
   {L"DLSS5",L"Budget",Str::kDlss5Budget_n103,Str::kDlss5BudgetDesc_n104,L"0",MFGUNLOCK_NUMBER(0,20)},
   // 1.12.1: how much NR's change gives way at silhouettes (0 off), with the game's vectors and depth.
   {L"DLSS5",L"Silhouettes",Str::kDlss5Silhouettes_n107,Str::kDlss5SilhouettesDesc_n108,L"0",MFGUNLOCK_NUMBER(0,100)},
+  // 1.12.2 (item 2): the look of passes 2 and 3 (addon_dlss5.inl kPass2Follow..), each following pass 1
+  // until Follow is turned off; then its own values, which start as pass 1's.
+  {L"DLSS5",L"Pass2Follow",Str::kDlss5PassFollow_n132,Str::kDlss5PassFollowDesc_n133,L"1",MFGUNLOCK_CHOICES(kOnOff)},
+  {L"DLSS5",L"Pass2Network",Str::kDlss5Network_n5,Str::kDlss5NetworkDesc_n6,L"0",MFGUNLOCK_CHOICES(kDlss5Networks)},
+  {L"DLSS5",L"Pass2Style",Str::kDlss5Style_n9,Str::kDlss5StyleDesc_n10,L"0",MFGUNLOCK_CHOICES(kDlss5Styles)},
+  {L"DLSS5",L"Pass2Intensity",Str::kDlss5Intensity_n14,Str::kDlss5IntensityDesc_n15,L"100",MFGUNLOCK_NUMBER(0,200)},
+  {L"DLSS5",L"Pass2LocalTone",Str::kDlss5Tone_n16,Str::kDlss5ToneDesc_n17,L"100",MFGUNLOCK_NUMBER(0,200)},
+  {L"DLSS5",L"Pass2LocalStructure",Str::kDlss5Structure_n18,Str::kDlss5StructureDesc_n19,L"100",MFGUNLOCK_NUMBER(0,200)},
+  {L"DLSS5",L"Pass2Skin",Str::kDlss5Skin_n20,Str::kDlss5SkinDesc_n21,L"100",MFGUNLOCK_NUMBER(0,200)},
+  {L"DLSS5",L"Pass3Follow",Str::kDlss5PassFollow_n132,Str::kDlss5PassFollowDesc_n133,L"1",MFGUNLOCK_CHOICES(kOnOff)},
+  {L"DLSS5",L"Pass3Network",Str::kDlss5Network_n5,Str::kDlss5NetworkDesc_n6,L"0",MFGUNLOCK_CHOICES(kDlss5Networks)},
+  {L"DLSS5",L"Pass3Style",Str::kDlss5Style_n9,Str::kDlss5StyleDesc_n10,L"0",MFGUNLOCK_CHOICES(kDlss5Styles)},
+  {L"DLSS5",L"Pass3Intensity",Str::kDlss5Intensity_n14,Str::kDlss5IntensityDesc_n15,L"100",MFGUNLOCK_NUMBER(0,200)},
+  {L"DLSS5",L"Pass3LocalTone",Str::kDlss5Tone_n16,Str::kDlss5ToneDesc_n17,L"100",MFGUNLOCK_NUMBER(0,200)},
+  {L"DLSS5",L"Pass3LocalStructure",Str::kDlss5Structure_n18,Str::kDlss5StructureDesc_n19,L"100",MFGUNLOCK_NUMBER(0,200)},
+  {L"DLSS5",L"Pass3Skin",Str::kDlss5Skin_n20,Str::kDlss5SkinDesc_n21,L"100",MFGUNLOCK_NUMBER(0,200)},
 };
+// 1.12.2 (item 3, live_switch.hpp): DLSS-G <-> XMX without a restart; drawn under the method selector.
+inline constexpr Option kLiveSwitch{L"DLSSG",L"LiveSwitch",Str::kLiveSwitch_l1,Str::kLiveSwitchDesc_l2,L"0",MFGUNLOCK_CHOICES(kOnOff)};
 inline constexpr Option kXmxSaveVram{L"DLSSG",L"XmxSaveVram",Str::kXmxSaveVram_v1a,Str::kXmxSaveVramDesc_v1b,L"1",MFGUNLOCK_CHOICES(kOnOff)};
 #undef MFGUNLOCK_CHOICES
 #undef MFGUNLOCK_NUMBER
@@ -201,9 +225,12 @@ inline void DrawOption(const Option& option) {
     static std::map<const Option*,int> edited;
     const auto found=edited.find(&option);
     int& number=found!=edited.end()?found->second:(edited[&option]=std::clamp(_wtoi(Current(option).c_str()),option.minimum,option.maximum));
-    ImGui::SliderInt("##advanced_number",&number,option.minimum,option.maximum,"%d",
-        option.maximum>=100000?ImGuiSliderFlags_Logarithmic:ImGuiSliderFlags_None);
-    if(ImGui::IsItemDeactivatedAfterEdit()) {
+    // Stored once the drag ends (the floating window's slider is not an ImGui slider: no "after edit").
+    static std::map<const Option*,bool> dragged;
+    if(SliderInt("##advanced_number",&number,option.minimum,option.maximum,"%d",
+        option.maximum>=100000?ImGuiSliderFlags_Logarithmic:ImGuiSliderFlags_None)) dragged[&option]=true;
+    if(ImGui::IsItemDeactivated() && dragged[&option]) {
+      dragged[&option]=false;
       number=std::clamp(number,option.minimum,option.maximum);
       Store(option,std::to_wstring(number));
     }

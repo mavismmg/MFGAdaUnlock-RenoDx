@@ -135,10 +135,11 @@ Written to your `ReShade.ini` under `[RenoDX.MFGUnlock]`:
 | `FixedOutputFpsCap` | `0` | Legacy fixed-output setting migrated in memory when the current cap key is absent |
 
 | `RaiseFrameCeiling` | `0` | Raises an old Streamline plugin's compiled hard limit to 6x. Off by default because that breaks some games; the stale device-limit bypass needed by STALKER 2 is always applied |
-| `RuntimeSelectionMode` | `0` | `0` preserves the game's runtime policy, `1` disables OTA/downloaded plugins to prefer local files, and `2` forces the NVIDIA OTA flags; restart required |
+| `RuntimeSelectionMode` | `0` | `0` preserves the game's runtime policy, `1` disables OTA/downloaded plugins to prefer local files, and `2` forces the NVIDIA OTA flags so Streamline may load NVIDIA's latest downloaded plugins. slInit's flags change, and NVIDIA's Streamline override (`SL_DLSS_OVERRIDE`, the NVIDIA app's setting) is answered on (`2`) or off (`1`) in this game only; no file is copied or replaced and the driver profile is not changed. On the Quality page since 1.12.2, with where the DLSS-G plugin was loaded from; restart required |
 | `HDRCompatibilityMode` | `0` | `0` is **Native** (default for new configurations), `1` forces UI Composition, `2` enables **Automatic Guard + UI Composition (HDR compatibility)**, and `3` enables Final Color Fallback; existing saved values remain unchanged |
 | `DlssSuperResolutionPreset` | `0` | DLSS Super Resolution preset applied during play: `0` keeps the game's presets; `10`-`13` select J, K, L or M. Streamline games apply it at once; games that create DLSS through NGX use it when they recreate DLSS. An NVIDIA App preset override takes precedence |
 | `DlssRayReconstructionPreset` | `0` | DLSS Ray Reconstruction preset applied during play: `0` keeps the game's presets; `4`-`6` select D, E or F (F is the DLSS 4.5 model). Only games that pass Ray Reconstruction presets to Streamline |
+| `DlssFrameGenerationPreset` | `0` | 1.12.2. DLSS Frame Generation preset: `0` keeps the game's or driver profile's preset; `1`-`3` select A, B or C. Answered to NVIDIA's runtime when it reads the driver profile in this game only; the driver profile is not changed. NVIDIA's runtime logs that A turns UI recomposition off and B turns it on. Read when frame generation starts, so a change applies after a restart |
 | `DepthEdgeGuardLevel` | `0` | Optional depth-edge tuning: `0` keeps the game value; `1`-`4` select progressively lower separation thresholds |
 | `Rtx50QualityFixes` | `0` | RTX 50 only, experimental: `1` applies the validated warp blend (the thin-geometry and HUD-edge quality fix) to the provider's sm_120 kernel. RTX 50 cards otherwise leave the DLSS-G provider untouched, because the other quality fixes target Ada kernels the RTX 50 does not run. Restart required |
 
@@ -189,7 +190,12 @@ the effective downstream request separately.
 | `[Overlay]` | `PerfOverlayOpacity` | `70` | Background opacity in percent; `0` draws the text only |
 | `[Overlay]` | `PerfOverlayKey` | `121` | Windows virtual-key code of the shortcut (`121` = F10); `0` turns the shortcut off |
 | `[Overlay]` | `PerfOverlayModifier` | `1` | Key held with the shortcut: `0` none, `1` Shift, `2` Ctrl, `3` Alt |
+| `[Panel]` | `Window` | `1` | Floating panel (1.12.2): MFG Unlock's own window over the game, outside ReShade's menu, opened with the shortcut below. The ReShade tab stays. Applies at once |
+| `[Panel]` | `WindowKey` | `36` | The floating panel's key, as a Windows virtual-key code (`36` Home, `120` F9); `0` turns the shortcut off |
+| `[Panel]` | `WindowModifier` | `2` | Key held with it: `0` none, `1` Shift, `2` Ctrl, `3` Alt. Ctrl by default (Ctrl+Home), so ReShade's Home does not open its menu too; with none, Shift, Ctrl and Alt must be up |
 | `[DLSSG]` | `HostGameReflex` | `1` | Add frame generation: `0` holds back the game's own NVAPI Reflex calls while MFG Unlock's Streamline runs Reflex. Leave unset unless asked |
+| `[DLSSG]` | `StreamlineFolder` | empty | Add frame generation (1.12.2): the folder of MFG Unlock's own Streamline files, absolute or relative to the game's exe, when it is not `MFGUnlock-Streamline` beside the game's exe, beside the addon, or one or two folders above the exe (a port's launcher folder). The panel shows the folder in use; read at startup |
+| `[DLSSG]` | `LiveSwitch` | `0` | Experimental (1.12.2): changing the method between NVIDIA DLSS-G and XeMFG DLSS-G applies without a restart. Frame generation turns off for a moment while the game's Streamline creates it again with the other generator; if the new one produces no frame within 10 s, it goes back. Needs the game's own DLSS-G on D3D12, XeMFG DLSS-G's files and `XmxSaveVram=1`; XeMFG, Vulkan and RTX 20/30 keep the restart. Back on NVIDIA DLSS-G, XeMFG DLSS-G's copies are freed (about 170 MiB at 1440p), but Intel's XeFG context has no way to be destroyed and stays in video memory until the game restarts (the panel says so). Read at startup |
 | `[Diagnostics]` | `CrashDump` | `0` | Writes `MFGAdaUnlock-crash.txt` and a dump on a crash, and a dump with `MFGAdaUnlock-hang.txt` when the game stops responding inside a call MFG Unlock watches. The hang record's text file is written either way |
 
 ## DLSS 5 neural rendering (MFGAdaUnlock.ini)
@@ -206,6 +212,9 @@ the effective downstream request separately.
 | `[DLSS5]` | `ProtectHud` | `1` | Lets NR mask the HUD it recognizes |
 | `[DLSS5]` | `Scale` | `100` | NR's resolution in percent of the output, `25`–`100`; `50` costs about a quarter |
 | `[DLSS5]` | `Passes` | `1` | NR again on its own result, `1`–`3`; each pass costs about as much as the first |
+| `[DLSS5]` | `Pass2Follow`, `Pass3Follow` | `1` | 1.12.2: pass 2 (3) runs with pass 1's model and look. `0` gives it its own, from the keys below; the panel copies pass 1's values into them when Follow is turned off |
+| `[DLSS5]` | `Pass2Network`, `Pass2Style`, `Pass3Network`, `Pass3Style` | `0` | 1.12.2: the model and style of pass 2 (3), as `Network` and `Style`. Read only while its Follow is `0` |
+| `[DLSS5]` | `Pass2Intensity`, `Pass2LocalTone`, `Pass2LocalStructure`, `Pass2Skin` (and `Pass3…`) | `100` | 1.12.2: the strengths of pass 2 (3), `0`–`200` percent, as pass 1's. A lower `Intensity` and `LocalTone` on the later pass keep two passes from oversaturating |
 | `[DLSS5]` | `Budget` | `0` | 1.12.1: a GPU time for NR in ms, `0`–`20`; NR's resolution follows it (down to 50%, up to `Scale`). `0` off |
 | `[DLSS5]` | `Silhouettes` | `0` | 1.12.1: how much NR's change gives way at the edges of things moving against what is behind them (trails, halos), `0`–`100`. Needs the game's motion vectors and depth. `0` off |
 | `[DLSS5]` | `HookPoint` | `0` | Where NR runs: `0` Auto, `1` after the game's upscaler only, `2` Present |

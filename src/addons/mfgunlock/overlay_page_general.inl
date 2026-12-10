@@ -15,6 +15,15 @@
     {
     ui::Card generation_card("##dlssg_general_card");
     ui::BackendSelector();
+    // 1.12.2 (item 3): DLSS-G <-> XMX without a restart (live_switch.hpp); read at startup.
+    if (mfgunlock::backend::active == mfgunlock::backend::Kind::DlssG) {
+      namespace adv = mfgunlock::ui::advanced;
+      bool live = adv::Current(adv::kLiveSwitch) == L"1";
+      ui::Setting("##live_switch_row", T(Str::kLiveSwitch_l1), T(adv::kLiveSwitch.help), [&] {
+        if (ui::Toggle("##live_switch", live)) adv::Store(adv::kLiveSwitch, live ? L"1" : L"0");
+      });
+      if (live != mfgunlock::liveswitch::SettingOn()) ui::StatusChip(T(Str::kRestartTheGameToApply_r1b), ui::Warning);
+    }
 
     int force = static_cast<int>(mfgunlock::framecount::g_force_multiplier.load(std::memory_order_relaxed));
     int force_choice = force == 0 ? 0 : force - 1;
@@ -29,7 +38,11 @@
     });
     if (mfgunlock::forcepolicy::StreamlineBlocksMultiFrame(
             mfgunlock::framecount::g_active_streamline_version.load(std::memory_order_acquire), 2))
+    {
       ui::StatusChip(T(Str::kThisGameSStreamlineIs_9679), ui::Warning);
+      ui::Description(T(Str::kSlOldFix_n138));  // 1.12.2 (item 5): what to do about it
+    }
+    DrawFgConflicts();  // 1.12.2 (item 5)
 
     bool dynamic_mfg = dynamic_enabled && !dynamic_game_blocked;
     // 1.8.5: name the missing piece instead of a generic "waiting".
@@ -263,7 +276,12 @@
             mfgunlock::dependencies::InspectStreamline();
           }
           const auto files = mfgunlock::dependencies::StreamlineSnapshot();
-          ui::Readout("##streamline_files", T(Str::kStreamlineFiles_s1), "MFGUnlock-Streamline", T(Str::kStreamlineFilesDesc_s2));
+          // 1.12.2 (item 5): the folder actually used, wherever it was found.
+          const auto& where = mfgunlock::sllocation::Ours();
+          static const std::string where_text = mfgunlock::system::Utf8(mfgunlock::sllocation::Relative(where.folder).c_str());
+          ui::Readout("##streamline_files", T(Str::kStreamlineFiles_s1), where_text.c_str(), T(Str::kStreamlineFilesDesc_s2));
+          if (where.from_override) ui::Description(T(Str::kStreamlineFolderOverride_n141));
+          else if (where.override_incomplete) ui::StatusChip(T(Str::kStreamlineFolderOverrideMissing_n142), ui::Warning);
           if (files.checked && files.missing == 0 && files.different == 0 && !files.helperRunning) {
             ui::StatusChip(T(Str::kStreamlineFilesOk_s3), ui::Accent);
           } else if (files.checked) {
@@ -281,6 +299,18 @@
 #endif
         using H = mfgunlock::slhost::State;
         const H host = vk_host != 0 ? static_cast<H>(vk_host) : mfgunlock::slhost::Current();
+        // 1.12.2 (item 5): the game (or a port) started its own Streamline: say where, and the way out.
+        if (add_wanted && add_wanted == add_running && host == H::kGameStreamline) {
+          static std::string game_sl;
+          if (game_sl.empty()) {
+            const auto file = mfgunlock::sllocation::GameInterposer();
+            game_sl = file.empty() ? std::string("sl.interposer.dll")
+                                   : mfgunlock::system::Utf8(mfgunlock::sllocation::Relative(file).c_str());
+          }
+          char line[1024];
+          std::snprintf(line, sizeof(line), T(Str::kGameOwnStreamline_n140), game_sl.c_str());
+          ui::Description(line);
+        }
         if (add_wanted != add_running) {
           ui::StatusChip(T(Str::kRestartTheGameToApply_r1b), ui::Warning);
         } else if (add_running && (vk_host != 0 || mfgunlock::slhost::Wanted()) && host != H::kGameStreamline && host != H::kOff) {
@@ -369,6 +399,7 @@
 
     // 1.11.0 (O): the performance overlay; its settings apply at once.
     perfosd::DrawSettings();
+    panelwin::DrawSettings();  // 1.12.2 (item 4, stage 1)
 
     // The add-on itself: rarely changed, applies on the next launch.
     if (ui::SectionHeader(T(Str::kAddonSection_p4), false)) {

@@ -40,6 +40,7 @@
 #include "backend_selection.hpp"
 #include "force_fg.hpp"
 #include "sl_module.hpp"
+#include "streamline_location.hpp"
 #include "swapchain_format_guard.hpp"
 #include "ngx_hook.hpp"
 #include "hang_watch.hpp"
@@ -476,10 +477,14 @@ inline void OnDevice(ID3D12Device* device) {
     SetReport("the game has its own Streamline; not hosting");
     return;
   }
-  const auto folder = backend::Directory() / kFolder;
-  if (!std::filesystem::exists(folder / L"sl.interposer.dll") || !std::filesystem::exists(folder / L"sl.dlss_g.dll")) {
+  // 1.12.2 (item 5): [DLSSG] StreamlineFolder, the exe's, the addon's or a launcher's folder (sllocation).
+  const auto& where = sllocation::Ours();
+  const auto folder = where.folder;
+  if (!where.found) {
     state = State::kMissingFiles;
-    SetReport("MFGUnlock-Streamline\\sl.interposer.dll or sl.dlss_g.dll is missing beside the addon");
+    SetReport(where.override_incomplete
+                  ? "StreamlineFolder has no sl.interposer.dll and sl.dlss_g.dll, nor has MFGUnlock-Streamline beside the game or the addon"
+                  : "MFGUnlock-Streamline\\sl.interposer.dll or sl.dlss_g.dll is missing beside the game and the addon");
     return;
   }
   // The addon must outlive the detours and Streamline's callbacks.

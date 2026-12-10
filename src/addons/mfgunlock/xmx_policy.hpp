@@ -31,6 +31,12 @@ class RetireQueue {
                   entries.end());
   }
   size_t Size() const { return entries.size(); }
+  // Everything now, once nothing on the GPU can still use them.
+  template <class F>
+  void Drain(F&& each) {
+    for (auto& entry : entries) each(entry.item);
+    entries.clear();
+  }
 };
 
 struct ContextShape {

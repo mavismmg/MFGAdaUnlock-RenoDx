@@ -26,8 +26,18 @@ inline mfgunlock::nr::Encoding CurrentEncoding() { return static_cast<mfgunlock:
 enum Index : size_t {
   kEnabled, kNetwork, kStyle, kIntensity, kTone, kStructure, kSkin, kProtectHud, kScale, kStability, kHookPoint,
   kPaperWhite, kMotion, kTaaFinder, kToggleKey, kCompareKey, kKeyModifier, kVramMargin, kCoexist, kAllowUnsigned,
-  kPasses, kBudget, kSilhouettes
+  kPasses, kBudget, kSilhouettes,
+  // 1.12.2 (item 2): per later pass, in this order (kPassFields apart).
+  kPass2Follow, kPass2Network, kPass2Style, kPass2Intensity, kPass2Tone, kPass2Structure, kPass2Skin,
+  kPass3Follow, kPass3Network, kPass3Style, kPass3Intensity, kPass3Tone, kPass3Structure, kPass3Skin
 };
+inline constexpr size_t kPassFields = kPass3Follow - kPass2Follow;
+// Pass n's (2 or 3) field `offset` from kPass2Follow's (0 Follow .. 6 Skin).
+inline constexpr Index PassField(int pass, size_t offset) {
+  return static_cast<Index>(kPass2Follow + (pass - 2) * kPassFields + offset);
+}
+// Pass 1's settings, in the order of a later pass's fields after Follow.
+inline constexpr Index kPass1Look[6] = {kNetwork, kStyle, kIntensity, kTone, kStructure, kSkin};
 inline int Setting(Index i) { return _wtoi(adv::Current(adv::kDlss5[i]).c_str()); }
 // Off by the on/off key: until pressed again, the session runs without NR (the setting stays).
 inline std::atomic_bool g_bypassed{false};
@@ -46,6 +56,20 @@ inline mfgunlock::nr::Look CurrentLook() {
   look.structure = std::clamp(Setting(kStructure), 0, 200);
   look.skin = std::clamp(Setting(kSkin), 0, 200);
   look.automask = Setting(kProtectHud) != 0;
+  // 1.12.2 (item 2): passes 2 and 3, pass 1's look while they follow it.
+  for (int pass = 2; pass <= 3; ++pass) {
+    auto& l = look.later[pass - 2];
+    if (Setting(PassField(pass, 0)) != 0) {
+      l = look.Pass(0);
+      continue;
+    }
+    l.preset = Setting(PassField(pass, 1)) == 1 ? 1u : 0u;
+    l.style = static_cast<unsigned>(std::clamp(Setting(PassField(pass, 2)), 0, 2));
+    l.intensity = std::clamp(Setting(PassField(pass, 3)), 0, 200);
+    l.tone = std::clamp(Setting(PassField(pass, 4)), 0, 200);
+    l.structure = std::clamp(Setting(PassField(pass, 5)), 0, 200);
+    l.skin = std::clamp(Setting(PassField(pass, 6)), 0, 200);
+  }
   return look;
 }
 // Once, on the first frame with DLSS 5 on: where the runtime is and whether it may run.
@@ -308,7 +332,7 @@ inline bool LocateFiles(std::wstring& runtime, std::wstring& shim) {
 inline const char* SlFlag(int v) { return v < 0 ? "unknown" : v ? "yes" : "no"; }
 inline bool GameFrameGeneration() {
   return mfgunlock::framecount::g_actual_frames_presented.load(std::memory_order_relaxed) > 1 ||
-         (mfgunlock::xmx::generator::Enabled() && mfgunlock::xmx::generator::Snapshot().generating);
+         (mfgunlock::liveswitch::XmxSelected(mfgunlock::xmx::generator::Enabled()) && mfgunlock::xmx::generator::Snapshot().generating);
 }
 inline void Run(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, mfgunlock::nr::Encoding encoding,
                 const mfgunlock::nr::GameGuides* game = nullptr) {
@@ -1010,6 +1034,26 @@ inline void DrawPage() {
     ui::Card card("##dlss5_quality_card");
     for (Index i : {kScale, kBudget, kPasses, kHookPoint, kMotion, kTaaFinder, kStability, kProtectHud, kSilhouettes})
       adv::DrawOption(adv::kDlss5[i]);
+  }
+  // 1.12.2 (item 2): later passes, each with its own look once it stops following pass 1.
+  if (ui::SectionHeader(T(Str::kDlss5SectionPasses_n134), Setting(kPasses) > 1)) {
+    ui::Card card("##dlss5_passes_card");
+    const int passes = std::clamp(Setting(kPasses), 1, 3);
+    if (passes < 2) ui::Description(T(Str::kDlss5PassesNote_n135));
+    for (int pass = 2; pass <= passes; ++pass) {
+      ImGui::PushID(pass);
+      ImGui::SeparatorText(T(pass == 2 ? Str::kDlss5PassTwo_n136 : Str::kDlss5PassThree_n137));
+      const bool followed = Setting(PassField(pass, 0)) != 0;
+      adv::DrawOption(adv::kDlss5[PassField(pass, 0)]);
+      if (followed && Setting(PassField(pass, 0)) == 0) {
+        // Turned off: its own values start as pass 1's, so nothing changes until one moves.
+        for (size_t f = 0; f < 6; ++f)
+          adv::Store(adv::kDlss5[PassField(pass, f + 1)], adv::Current(adv::kDlss5[kPass1Look[f]]));
+      }
+      if (Setting(PassField(pass, 0)) == 0)
+        for (size_t f = 1; f <= 6; ++f) adv::DrawOption(adv::kDlss5[PassField(pass, f)]);
+      ImGui::PopID();
+    }
   }
   const bool hdr = CurrentEncoding() != mfgunlock::nr::Encoding::kSdr;
   if (ui::SectionHeader(T(Str::kDlss5SectionHdr_n69), hdr)) {

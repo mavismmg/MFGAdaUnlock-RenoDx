@@ -648,6 +648,9 @@ using ReflexSetOptionsFn = PFun_slReflexSetOptions*;
 using ReflexSleepFn = PFun_slReflexSleep*;
 
 inline std::atomic<SetOptionsFn> g_real_set_options{nullptr};
+// 1.12.2 (item 3): the live switch's steps (addon_live_switch.inl), run from the game's slSetConstants on
+// its render thread, where Streamline expects calls; ReShade's Present may run inside Streamline's own.
+inline std::atomic<void (*)()> g_live_switch_step{nullptr};
 // 1.10.0 (force_fg.hpp): the game called slDLSSGSetOptions itself; the addon's forced calls are not the game's.
 inline std::atomic_bool g_game_set_options{false};
 inline thread_local bool g_force_fg_calling = false;
@@ -2367,6 +2370,7 @@ inline sl::Result HookedSetConstants(const sl::Constants& values,
                                      const sl::FrameToken& frame,
                                      const sl::ViewportHandle& viewport) {
   if (g_real_set_constants == nullptr) return sl::Result::eErrorNotInitialized;
+  if (const auto step = g_live_switch_step.load(std::memory_order_acquire)) step();  // 1.12.2 (item 3)
   // 1.12.0 (DLSS 5): how the game's motion vectors scale to the screen and which way its depth runs,
   // for NR before frame generation (nr_runtime.hpp, upscaler::BeforeEvaluate).
   g_sl_mvec_scale_x.store(values.mvecScale.x, std::memory_order_relaxed);
@@ -2567,6 +2571,35 @@ inline std::atomic<bool (*)()> g_hold_off{nullptr};
 // 1.11.0 (X4): the game's DLSS-G viewport, for the addon's own Dynamic MFG support query.
 inline std::atomic<uint32_t> g_game_viewport{0};
 inline std::atomic_bool g_game_viewport_seen{false};
+
+// 1.12.2 (item 3, live_switch.hpp): the game's last DLSS-G On, to send again after a live switch, and the
+// hold that keeps its On calls Off while Streamline lets go of the feature.
+inline std::atomic_bool g_switch_hold{false};
+inline thread_local bool g_switch_calling = false;
+inline SRWLOCK g_game_options_lock = SRWLOCK_INIT;
+inline sl::DLSSGOptions g_game_options{};  // a copy of the game's own, `next` cleared
+inline uint32_t g_game_options_viewport = 0;
+inline std::atomic_bool g_game_options_valid{false};  // an On in this SDK's struct version (or newer)
+inline std::atomic_bool g_game_options_old{false};    // an On in an older struct version: not copied
+inline std::atomic_bool g_game_fg_on{false};          // the game's last call turned frame generation on
+inline void RecordGameOptions(const sl::ViewportHandle& viewport, const sl::DLSSGOptions& options) {
+  const bool on = options.mode != sl::DLSSGMode::eOff;
+  g_game_fg_on.store(on, std::memory_order_release);
+  if (!on) return;
+  if (options.structVersion < sl::DLSSGOptions{}.structVersion) {
+    // Fields past an older struct's end are not the game's to read.
+    g_game_options_old.store(true, std::memory_order_release);
+    return;
+  }
+  AcquireSRWLockExclusive(&g_game_options_lock);
+  // Only this SDK's fields: a newer game struct's extra fields stay behind.
+  g_game_options = options;  // this SDK's fields only
+  g_game_options.next = nullptr;
+  g_game_options.structVersion = sl::DLSSGOptions{}.structVersion;
+  g_game_options_viewport = static_cast<uint32_t>(viewport);
+  ReleaseSRWLockExclusive(&g_game_options_lock);
+  g_game_options_valid.store(true, std::memory_order_release);
+}
 inline sl::Result HookedSetOptions(const sl::ViewportHandle& viewport,
                                    const sl::DLSSGOptions& options) {
   const auto real = g_real_set_options.load(std::memory_order_acquire);
@@ -2577,6 +2610,13 @@ inline sl::Result HookedSetOptions(const sl::ViewportHandle& viewport,
     g_game_viewport_seen.store(true, std::memory_order_release);
   }
   if (!g_force_fg_calling) g_game_set_options.store(true, std::memory_order_release);
+  if (!g_force_fg_calling && !g_switch_calling) RecordGameOptions(viewport, options);
+  // 1.12.2 (item 3): while a live switch waits for Streamline to release frame generation.
+  if (options.mode != sl::DLSSGMode::eOff && !g_switch_calling && g_switch_hold.load(std::memory_order_acquire)) {
+    sl::DLSSGOptions off{};
+    off.mode = sl::DLSSGMode::eOff;
+    return real(viewport, off);
+  }
   if (options.mode != sl::DLSSGMode::eOff) {
     const auto hold_off = g_hold_off.load(std::memory_order_acquire);
     if (hold_off != nullptr && hold_off()) {
@@ -3156,6 +3196,42 @@ inline void ProbeDynamicSupport() {
 // 1.6 (plan B): the DLSS Super Resolution preset selected in the panel.
 using DlssSetOptionsFn = sl::Result (*)(const sl::ViewportHandle&, const sl::DLSSOptions&);
 inline std::atomic<DlssSetOptionsFn> g_real_dlss_set_options{nullptr};
+
+// 1.12.2 (item 3, addon_live_switch.inl): the live switch's calls, on the game's viewport.
+// Off, then slFreeResources for DLSS-G; eOk only if both were accepted.
+inline sl::Result SwitchSendOffAndFree() {
+  const auto real = g_real_set_options.load(std::memory_order_acquire);
+  if (real == nullptr || !g_game_options_valid.load(std::memory_order_acquire)) return sl::Result::eErrorNotInitialized;
+  AcquireSRWLockShared(&g_game_options_lock);
+  const sl::ViewportHandle viewport(g_game_options_viewport);
+  ReleaseSRWLockShared(&g_game_options_lock);
+  sl::DLSSGOptions off{};
+  off.mode = sl::DLSSGMode::eOff;
+  g_switch_calling = true;
+  sl::Result result = real(viewport, off);
+  g_switch_calling = false;
+  if (result != sl::Result::eOk) return result;
+  HMODULE interposer = g_hooked_interposer.load(std::memory_order_acquire);
+  if (interposer == nullptr) interposer = slmodule::Interposer();
+  const auto free_resources =
+      interposer != nullptr ? reinterpret_cast<PFun_slFreeResources*>(GetProcAddress(interposer, "slFreeResources")) : nullptr;
+  if (free_resources == nullptr) return sl::Result::eErrorMissingOrInvalidAPI;
+  return free_resources(sl::kFeatureDLSS_G, viewport);
+}
+// The game's last On again, through the addon's own path (its multiplier and Dynamic MFG apply).
+inline sl::Result SwitchSendOn() {
+  if (!g_game_options_valid.load(std::memory_order_acquire)) return sl::Result::eErrorNotInitialized;
+  AcquireSRWLockShared(&g_game_options_lock);
+  const sl::DLSSGOptions options = g_game_options;
+  const sl::ViewportHandle viewport(g_game_options_viewport);
+  ReleaseSRWLockShared(&g_game_options_lock);
+  g_switch_calling = true;
+  g_force_fg_calling = true;
+  const sl::Result result = HookedSetOptions(viewport, options);
+  g_force_fg_calling = false;
+  g_switch_calling = false;
+  return result;
+}
 
 inline sl::Result HookedDlssSetOptions(const sl::ViewportHandle& viewport,
                                        const sl::DLSSOptions& options) {

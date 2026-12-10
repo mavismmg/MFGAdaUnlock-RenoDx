@@ -28,6 +28,7 @@ struct Key {
 // Names as the NVIDIA app and NVIDIA Profile Inspector describe them.
 inline constexpr Key kKeys[] = {
     {0x10E41E03, "DLSS-FG override enabled"},
+    {0x10E41DF1, "DLSS-FG preset (1..3 = A..C)"},
     {0x10E41E06, "Streamline override enabled"},
     {0x10308298, "DLSS-G mode (4 = Dynamic)"},
     {0x104D6667, "multi-frame count (generated frames)"},

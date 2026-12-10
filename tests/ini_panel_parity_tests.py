@@ -18,7 +18,10 @@ INI_EXEMPT = {('XeFG.Learned', 'Executable'),
               # Escape hatch (1.11.0, H2): lets a game's own NVAPI Reflex through while the host runs.
               ('DLSSG', 'HostGameReflex'),
               # A path (1.12.0, DLSS 5): the runtime's location when it is not in one of the usual places.
-              ('DLSS5', 'RuntimePath')}
+              ('DLSS5', 'RuntimePath'),
+              # A path (1.12.2, item 5): MFG Unlock's Streamline folder when not beside the game or the addon;
+              # the panel shows the folder in use.
+              ('DLSSG', 'StreamlineFolder')}
 RESHADE_EXEMPT = {
     'DisocclusionGuardLevel',   # migrated to DepthEdgeGuardLevel
     'DynamicReflexSourceCap',   # migrated to ReflexSourceFpsCap

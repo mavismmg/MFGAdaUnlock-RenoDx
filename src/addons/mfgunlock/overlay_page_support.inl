@@ -5,6 +5,9 @@
 #error "overlay page files are included only by addon_overlay.inl"
 #endif
 
+  // 1.12.2 (item 4, stage 3): in the standalone, its file name and uninstall (standalone_card.inl).
+  if (page == UiPage::Support) standalonecard::DrawCard();
+
   if (page == UiPage::Support && mfgunlock::ui::Expander(T(Str::kAllSettingsAdvanced_cf72))) {
     mfgunlock::ui::Description(T(Str::kAppliesAfterAGameRestart_e6f3));
     mfgunlock::ui::advanced::Draw(mfgunlock::ui::advanced::kDlssG);

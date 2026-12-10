@@ -8,20 +8,28 @@
   <a href="https://ko-fi.com/mavismmg"><b>Ko-fi</b></a> helps keep the fixes and new game support coming. Thank you!
 </p>
 
+> [!IMPORTANT]
+> ### Download only ONE file
+>
+> Since 1.12.2 each release has two downloads. **You need only one of them; do not install both.**
+>
+> - **Already using ReShade (or RenoDX)?** Download **`renodx-mfgunlock.addon64`** and put it beside the game's exe.
+> - **No ReShade?** Download **`mfgunlock-standalone.dll`** and put it beside the game's exe renamed to
+>   `dxgi.dll` (or `winmm.dll`, `dinput8.dll`, `version.dll`). It has ReShade's core and MFG Unlock inside.
+
 > [!NOTE]
-> ### New in 1.12.1
+> ### New in 1.12.2
 >
-> - **DLSS 5 with less ghosting:** camera cuts reset NR's history, the HUD no longer
->   drags with the camera in games that give an image without it, and a new
->   **Protect silhouettes** option softens trails at a moving character's outline.
-> - **The game's own motion before Present** in games with their own Streamline:
->   about half the cost and less flicker (CONTROL: 10.6 ms to 5.2 ms).
-> - **DLSS 5 with XeMFG**, a **GPU budget** for NR, and the runtime checked before it loads.
-> - Fixes: a GPU hang in CONTROL Resonant when frame generation was toggled in the menu,
->   and a notice when another add-on (GITC Uplift) takes the swap chain from Add frame generation.
+> - **Floating panel:** MFG Unlock's own window over the game, outside ReShade's menu (**Ctrl+Home**),
+>   with a sidebar of pages and a blurred glass background, the same in SDR and HDR.
+> - **Switch between NVIDIA DLSS-G and XeMFG DLSS-G without a restart** (experimental, off by default).
+> - **Standalone:** MFG Unlock in a single DLL, no separate ReShade install needed.
+> - **DLSS Frame Generation preset** (A, B, C) for this game only, the NVIDIA app's Streamline override
+>   answered with the OTA choice, Add frame generation's Streamline folder found in more places (ports),
+>   and DLSS 5 passes with their own look.
 >
-> See the [1.12.1 release notes](docs/releases/1.12.1.md) (and the
-> [1.12.0 release notes](docs/releases/1.12.0.md) for DLSS 5 itself).
+> See the [1.12.2 release notes](docs/releases/1.12.2.md) (and the
+> [1.12.1](docs/releases/1.12.1.md) and [1.12.0](docs/releases/1.12.0.md) notes for DLSS 5).
 
 > [!IMPORTANT]
 > ### 1.10.0: XMX is now called XeMFG DLSS-G
@@ -346,6 +354,7 @@ through [my Ko-fi](https://ko-fi.com/mavismmg).
 - [Selecting the Streamline Runtime](docs/add-frame-generation.md#selecting-the-streamline-runtime)
 - [Verifying Operation](docs/add-frame-generation.md#verifying-operation)
 - [Experimental Vulkan Support](docs/add-frame-generation.md#experimental-vulkan-support)
+- [PC Ports and Recompilations](docs/ports-compatibility.md)
 - [Frame-generation Input Quality](docs/quality.md#frame-generation-input-quality)
 - [Experimental Thin-geometry Interpolation](docs/quality.md#experimental-thin-geometry-interpolation)
 - [Dynamic Multi Frame Generation](docs/quality.md#dynamic-multi-frame-generation)
@@ -419,6 +428,8 @@ These requirements are for the **DLSS-G backend**. For XeMFG, see
 1. Install [ReShade](https://reshade.me/) with addon support, or install the
    appropriate [RenoDX](https://github.com/clshortfuse/renodx) mod for the game.
 2. Download the [latest release from this fork](https://github.com/mavismmg/MFGAdaUnlock-RenoDx/releases/latest).
+   **Only `renodx-mfgunlock.addon64` is needed here;** the release's `mfgunlock-standalone.dll` is the
+   alternative for games without ReShade (see the [1.12.2 release notes](docs/releases/1.12.2.md)), not a second file to add.
 3. Place `renodx-mfgunlock.addon64` in the ReShade addon location used by the
    game. This is commonly the directory containing the game executable, but a
    game-specific RenoDX package may use its own addon folder.
@@ -495,6 +506,10 @@ How to confirm frame generation is running. See [docs/add-frame-generation.md](d
 
 What works on Vulkan and what is Direct3D 12 only. See [docs/add-frame-generation.md](docs/add-frame-generation.md#experimental-vulkan-support).
 
+## PC Ports and Recompilations
+
+What to expect in Bloodborne, The Last Guardian, Shadow of the Colossus and other ports (from their repositories, untested). See [docs/ports-compatibility.md](docs/ports-compatibility.md).
+
 ## Frame-generation Input Quality
 
 Quality options for the frame generator inputs. See [docs/quality.md](docs/quality.md#frame-generation-input-quality).
@@ -569,6 +584,10 @@ Building the addon and the XeMFG backend. See [docs/architecture.md](docs/archit
   motion-consistency variant were developed independently in this fork. The
   underlying DLSS-G kernels remain NVIDIA technology and are not claimed as
   original project code.
+- The layout of MFG Unlock's floating panel (a sidebar of pages with icons beside the page, opened with
+  a shortcut outside ReShade's menu) is inspired by **Lecram**'s DLSS 5 panel. Thanks to Lecram for the
+  idea. The panel is drawn by this project's own code; no code, icons or other assets from Lecram's mod
+  are included.
 - Special thanks to [mugensc](https://next.nexusmods.com/profile/mugensc) for the
   RenoDX DLSS5 compatibility testing and known-good runtime combination.
 - Special thanks to Artur from DLSS Enabler for the valuable debugging insights

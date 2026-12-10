@@ -176,7 +176,7 @@ inline std::string MethodLine(unsigned int& multiplier, double measured) {
   const unsigned int status = framecount::g_dlssg_status.load(std::memory_order_relaxed);
   const unsigned int measured_x = measured >= 1.5 ? static_cast<unsigned int>(measured + 0.5) : 0;
   multiplier = presented > 1 ? presented : measured_x;
-  const bool xmx_on = xmx::generator::Enabled();
+  const bool xmx_on = mfgunlock::liveswitch::XmxSelected(mfgunlock::xmx::generator::Enabled());  // 1.12.2 (item 3): live
   std::string method = xmx_on ? "XeMFG DLSS-G" : "DLSS-G";
   if (slhost::Hosting()) method += " (Add frame generation)";
   if (xmx_on) {
@@ -333,9 +333,11 @@ inline bool ShortcutPressed() {
 }
 }  // namespace internal
 
-// ReShade's present event (both backends): the output ring, the shortcut, and the overlay's event.
-inline void OnPresent(reshade::api::command_queue*, reshade::api::swapchain*, const reshade::api::rect*,
-                      const reshade::api::rect*, uint32_t, const reshade::api::rect*) {
+// Once a presented frame: the output ring, the shortcut, and the overlay's event. From ReShade's present
+// event, or, where none comes (the XeMFG backend presents through XeFG and drives ReShade's runtime by
+// hand), from that runtime's present.
+inline std::atomic<uint64_t> g_present_event_ms{0};
+inline void Frame() {
   using namespace internal;
   g_output.Push(Qpc());
   if (ShortcutPressed()) SetEnabled(!Enabled());
@@ -344,15 +346,26 @@ inline void OnPresent(reshade::api::command_queue*, reshade::api::swapchain*, co
     reshade::log::message(reshade::log::level::info, "mfgunlock: performance overlay on.");
   }
 }
+inline void OnPresent(reshade::api::command_queue*, reshade::api::swapchain*, const reshade::api::rect*,
+                      const reshade::api::rect*, uint32_t, const reshade::api::rect*) {
+  g_present_event_ms.store(GetTickCount64(), std::memory_order_relaxed);
+  Frame();
+}
+inline void OnRuntimePresent(reshade::api::effect_runtime*) {
+  if (GetTickCount64() - g_present_event_ms.load(std::memory_order_relaxed) < 250) return;  // counted there
+  Frame();
+}
 inline void Register() {
   slhost::internal::on_game_frame.store(&internal::GameFrame, std::memory_order_release);
   framecount::internal::g_on_reflex_sleep.store(&internal::ReflexSleep, std::memory_order_release);
   reshade::register_event<reshade::addon_event::present>(&OnPresent);
+  reshade::register_event<reshade::addon_event::reshade_present>(&OnRuntimePresent);
 }
 inline void Unregister() {
   slhost::internal::on_game_frame.store(nullptr, std::memory_order_release);
   framecount::internal::g_on_reflex_sleep.store(nullptr, std::memory_order_release);
   reshade::unregister_event<reshade::addon_event::present>(&OnPresent);
+  reshade::unregister_event<reshade::addon_event::reshade_present>(&OnRuntimePresent);
   if (internal::g_registered.exchange(false))
     reshade::unregister_event<reshade::addon_event::reshade_overlay>(&internal::OnOverlay);
 }

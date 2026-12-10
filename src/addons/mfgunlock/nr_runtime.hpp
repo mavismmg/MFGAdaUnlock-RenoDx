@@ -43,18 +43,11 @@
 
 #include "hang_watch.hpp"
 #include "nr_parameters.hpp"
+#include "nr_look.hpp"  // 1.12.2 (item 2)
 
 namespace mfgunlock::nr {
 
 using Microsoft::WRL::ComPtr;
-
-// The look, read at feature creation; a change recreates the feature.
-struct Look {
-  unsigned preset = 0, style = 0;
-  int intensity = 100, tone = 100, structure = 100, skin = 100;  // percent
-  bool automask = true;
-  bool operator==(const Look&) const = default;
-};
 
 // How the back buffer is encoded: NR runs on SDR, HDR is mapped there and back (nr_runtime shaders).
 enum class Encoding : int { kSdr = 0, kPq = 1, kScRgb = 2, kLinear = 3 };
@@ -1136,20 +1129,7 @@ class Runtime {
       look_ = look;
       created_inverted_ = inverted;
       reset_ = true;
-      params_.Set("DLSSNR.Enabled", 1);
-      params_.Set("DLSSNR.Width", low_w_);
-      params_.Set("DLSSNR.Height", low_h_);
-      params_.Set("CreationNodeMask", 1u);
-      params_.Set("VisibilityNodeMask", 1u);
-      params_.Set("DLSSNR.Hint.Render.Preset", look.preset);
-      params_.Set("DLSSNR.Style", look.style);
-      params_.Set("DLSSNR.Intensity", look.intensity / 100.f);
-      params_.Set("DLSSNR.LocalToneStrength", look.tone / 100.f);
-      params_.Set("DLSSNR.LocalStructureStrength", look.structure / 100.f);
-      params_.Set("DLSSNR.SkinStructureStrength", look.skin / 100.f);
-      params_.Set("DLSSNR.UseAutoMask", look.automask ? 1u : 0u);
-      params_.Set("DLSSNR.UICorrection", 0u);
-      params_.Set("DLSSNR.DepthInverted", inverted ? 1 : 0);
+      SetCreation(params_, low_w_, low_h_, look.Pass(0), look.automask, inverted);
       const int r = create_(create_fn_, l, 18, &params_, &feature_);
       if (r != 1 || feature_ == nullptr) return Fail(("CreateFeature 0x" + Hex(r)).c_str());
       // The later passes: their own features (history) and the textures between them.
@@ -1158,7 +1138,9 @@ class Runtime {
         if (!chain_[i]) chain_[i] = Texture(low_w_, low_h_, DXGI_FORMAT_R16G16B16A16_FLOAT,
                                             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         if (!chain_[i]) break;
-        const int c = create_(create_fn_, l, 18, &params_, &extra_[i]);
+        // 1.12.2 (item 2): its own look, in its own block.
+        SetCreation(extra_params_[i], low_w_, low_h_, look.Pass(i + 1), look.automask, inverted);
+        const int c = create_(create_fn_, l, 18, &extra_params_[i], &extra_[i]);
         if (c != 1 || extra_[i] == nullptr) {
           extra_[i] = nullptr;
           Log("a later NR pass could not be created (0x" + Hex(c) + "): fewer passes");
@@ -1177,10 +1159,11 @@ class Runtime {
           Log("about " + std::to_string((now - vram_before_) >> 20) + " MiB of video memory for NR");
         }
       }
-      Log("NR feature created at " + std::to_string(low_w_) + "x" + std::to_string(low_h_) + " (preset " +
-          std::to_string(look.preset) + ", style " + std::to_string(look.style) + ", intensity " +
-          std::to_string(look.intensity) + "%, " + std::to_string(created_passes_) + " pass" +
+      Log("NR feature created at " + std::to_string(low_w_) + "x" + std::to_string(low_h_) + " (" +
+          Describe(look.Pass(0)) + "; " + std::to_string(created_passes_) + " pass" +
           (created_passes_ > 1 ? "es)" : ")"));
+      for (int i = 1; i < created_passes_; ++i)
+        Log("NR pass " + std::to_string(i + 1) + ": " + Describe(look.Pass(i)));
     }
 
     if (applied_ == 0) Log("first frame: recording");
@@ -1347,35 +1330,41 @@ class Runtime {
 
     // 2. NR on the reduced image, with the game's guides where there are some; each later pass on the
     // output of the one before.
-    params_.Set("DLSSNR.MVec", g ? g->mvec : static_cast<ID3D12Resource*>(nullptr));
-    params_.Set("DLSSNR.Depth", g ? g->depth : static_cast<ID3D12Resource*>(nullptr));
-    params_.Set("DLSSNR.Width", low_w_);
-    params_.Set("DLSSNR.Height", low_h_);
-    params_.Set("DLSSNR.Enabled", 1);
-    params_.Set("DLSSNR.Reset", reset_ ? 1 : 0);
-    params_.Set("DLSSNR.MVecScaleX", g ? g->mv_scale_x : 1.f);
-    params_.Set("DLSSNR.MVecScaleY", g ? g->mv_scale_y : 1.f);
-    const auto subrect = [&](const std::string& base, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
-      params_.Set((base + "SubrectBaseX").c_str(), x);
-      params_.Set((base + "SubrectBaseY").c_str(), y);
-      params_.Set((base + "SubrectWidth").c_str(), w);
-      params_.Set((base + "SubrectHeight").c_str(), h);
+    // 1.12.2 (item 2): the same per-frame values in every pass's block.
+    const auto per_frame = [&](Parameters& p) {
+      p.Set("DLSSNR.MVec", g ? g->mvec : static_cast<ID3D12Resource*>(nullptr));
+      p.Set("DLSSNR.Depth", g ? g->depth : static_cast<ID3D12Resource*>(nullptr));
+      p.Set("DLSSNR.Width", low_w_);
+      p.Set("DLSSNR.Height", low_h_);
+      p.Set("DLSSNR.Enabled", 1);
+      p.Set("DLSSNR.Reset", reset_ ? 1 : 0);
+      p.Set("DLSSNR.MVecScaleX", g ? g->mv_scale_x : 1.f);
+      p.Set("DLSSNR.MVecScaleY", g ? g->mv_scale_y : 1.f);
+      const auto subrect = [&](const std::string& base, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+        p.Set((base + "SubrectBaseX").c_str(), x);
+        p.Set((base + "SubrectBaseY").c_str(), y);
+        p.Set((base + "SubrectWidth").c_str(), w);
+        p.Set((base + "SubrectHeight").c_str(), h);
+      };
+      subrect("DLSSNR.Color", 0, 0, low_w_, low_h_);
+      subrect("DLSSNR.Output", 0, 0, low_w_, low_h_);
+      if (g) {
+        subrect("DLSSNR.MVec", g->mv_x, g->mv_y, g->mv_w, g->mv_h);
+        subrect("DLSSNR.Depth", g->depth_x, g->depth_y, g->depth_w, g->depth_h);
+      }
     };
-    subrect("DLSSNR.Color", 0, 0, low_w_, low_h_);
-    subrect("DLSSNR.Output", 0, 0, low_w_, low_h_);
-    if (g) {
-      subrect("DLSSNR.MVec", g->mv_x, g->mv_y, g->mv_w, g->mv_h);
-      subrect("DLSSNR.Depth", g->depth_x, g->depth_y, g->depth_w, g->depth_h);
-    }
+    per_frame(params_);
+    for (int i = 0; i + 1 < created_passes_; ++i) per_frame(extra_params_[i]);
     reset_ = false;
     if (applied_ == 0) Log("first frame: evaluate");
     const int passes = created_passes_;
     for (int i = 0; i < passes; ++i) {
       ID3D12Resource* const in = i == 0 ? low_.Get() : chain_[i - 1].Get();
       ID3D12Resource* const out = i + 1 == passes ? enhanced_.Get() : chain_[i].Get();
-      params_.Set("DLSSNR.Color", in);
-      params_.Set("DLSSNR.Output", out);
-      const int r = evaluate_(evaluate_fn_, l, i == 0 ? feature_ : extra_[i - 1], &params_, nullptr);
+      Parameters& p = i == 0 ? params_ : extra_params_[i - 1];
+      p.Set("DLSSNR.Color", in);
+      p.Set("DLSSNR.Output", out);
+      const int r = evaluate_(evaluate_fn_, l, i == 0 ? feature_ : extra_[i - 1], &p, nullptr);
       if (r != 1) return Fail(("EvaluateFeature 0x" + Hex(r)).c_str());
       if (i + 1 < passes) Barrier(l, out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
@@ -1762,8 +1751,16 @@ class Runtime {
       pinned = true;
     }
     const HMODULE shim = LoadLibraryW(shim_path_.c_str());
+    const DWORD shim_error = shim ? 0 : GetLastError();
     const HMODULE nr = LoadLibraryExW(runtime_path_.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-    if (!shim || !nr) return Fail(!shim ? "mfgunlock_nvngx.dll did not load" : "nvngx_dlssnr.dll did not load");
+    const DWORD nr_error = nr ? 0 : GetLastError();
+    if (!shim || !nr) {
+      // 1.12.2: the path and Windows' reason (TLOU Part II with another DLSS 5 mod: the shim did not load).
+      char t[MAX_PATH + 96];
+      std::snprintf(t, sizeof(t), "%s did not load (error %lu): %ls", !shim ? "mfgunlock_nvngx.dll" : "nvngx_dlssnr.dll",
+                    static_cast<unsigned long>(!shim ? shim_error : nr_error), !shim ? shim_path_.c_str() : runtime_path_.c_str());
+      return Fail(t);
+    }
     const auto init = reinterpret_cast<ShimInit>(GetProcAddress(shim, "MfgNr_Init"));
     create_ = reinterpret_cast<ShimCreate>(GetProcAddress(shim, "MfgNr_Create"));
     evaluate_ = reinterpret_cast<ShimEvaluate>(GetProcAddress(shim, "MfgNr_Evaluate"));
@@ -2344,6 +2341,7 @@ class Runtime {
   ComPtr<ID3D12Resource> full_, low_, enhanced_;
   uint32_t full_w_ = 0, full_h_ = 0, low_w_ = 0, low_h_ = 0;
   Parameters params_;
+  Parameters extra_params_[2];  // 1.12.2 (item 2): passes 2 and 3
   Look look_{};
   bool reset_ = true;
   Encoding mode_ = Encoding::kSdr;

@@ -11,12 +11,12 @@
 #if defined(MFGUNLOCK_NATIVE_XEMFG)
     mfgunlock::dlssglatency::Draw();
 #endif
-    if(ImGui::CollapsingHeader(T(Str::kAdvancedPacingTesting_96a2))) DrawReflexPacingLabControl(runtime);
+    if(mfgunlock::ui::SectionHeader(T(Str::kAdvancedPacingTesting_96a2), false)) DrawReflexPacingLabControl(runtime);
     ImGui::Spacing();
     ImGui::TextDisabled(T(Str::kLatencyGuard_e498));
     ImGui::Separator();
     DrawLatencyGuardControl();
-    if(ImGui::CollapsingHeader(T(Str::kLatencyDetails_14bb))) {
+    if(mfgunlock::ui::SectionHeader(T(Str::kLatencyDetails_14bb), false)) {
     const auto latency_view = mfgunlock::framecount::LatencyGuardSnapshot();
     const auto latency_guard_mode =
         static_cast<mfgunlock::pacing::LatencyGuardMode>(

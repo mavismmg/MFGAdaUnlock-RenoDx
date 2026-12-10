@@ -12,6 +12,10 @@
 #include <sstream>
 namespace mfgunlock::xemfg::native {
 static std::atomic<uint64_t> panelDraws{};
+static int externalPage=-1;              // SetPage
+static void (*diagnosticsHeader)()=nullptr;  // SetDiagnosticsHeader
+void SetPage(int value) { externalPage=value; }
+void SetDiagnosticsHeader(void (*draw)()) { diagnosticsHeader=draw; }
 // The folder XeMFG loads the Intel pair from (beside the executable).
 static std::string GameFolder() {
   const auto dir=backend::Directory();
@@ -152,7 +156,11 @@ void Draw() {
   static bool dlss5_page=false;
   const auto dlss5=nrbridge::g_page.load(std::memory_order_acquire);
   if(!dlss5) dlss5_page=false;
-  if(ImGui::GetContentRegionAvail().x<ImGui::GetFontSize()*26.f) {
+  if(externalPage>=0) {
+    // The window's sidebar: DLSS 5 without its page shows General.
+    dlss5_page=externalPage==3 && dlss5;
+    page=externalPage==4?PanelPage::Diagnostics:externalPage<3?PanelPage(externalPage):PanelPage::General;
+  } else if(ImGui::GetContentRegionAvail().x<ImGui::GetFontSize()*26.f) {
     int selected=dlss5_page?3:page==PanelPage::Diagnostics?4:int(page); ImGui::SetNextItemWidth(-1);
     if(ImGui::Combo("##xe_page",&selected,T(Str::kGeneralQualityLatencyDiagnostics_b9c8))) {
       dlss5_page=selected==3 && dlss5;
@@ -171,6 +179,7 @@ void Draw() {
     ui::Footer();
     return;
   }
+  if(page==PanelPage::Diagnostics && diagnosticsHeader) diagnosticsHeader();
   if(page==PanelPage::General) {
     ui::Section(T(Str::kFrameGeneration_83ac),T(Str::kKeepFrameGenerationEnabledIn_1cbc));
     ui::Card card("##xemfg_generation");

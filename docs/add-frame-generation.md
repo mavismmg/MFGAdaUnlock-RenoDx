@@ -57,6 +57,15 @@ XeMFG DLSS-G when it is selected.
   copy from its `bin/x64` folder `sl.interposer.dll`, `sl.common.dll`,
   `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll` and `nvngx_dlssg.dll` into
   `MFGUnlock-Streamline`.
+- Since 1.12.2 the folder is also found beside the addon, or one or two folders
+  above the game's exe (ports that run from a subfolder of their launcher, such as
+  Lantern Engine's `engine\out`). `[DLSSG] StreamlineFolder` in `MFGAdaUnlock.ini`
+  names any other folder. The panel shows the folder in use.
+- When the game or port starts its own Streamline, Add frame generation goes
+  through it. If that gives no frames, turn frame generation off in the game or
+  port and restart, so MFG Unlock's own Streamline can start. When another frame
+  generation mod is loaded (OptiScaler, dlssg-to-fsr3, DLSS Enabler, Uniscaler),
+  the General page names it.
 - Direct3D 12 and Vulkan. Vulkan needs ReShade installed as the Vulkan layer;
   `[DLSSG] HostVulkan=0` turns off the Vulkan route alone.
 - **HUD fix** (on by default, Direct3D 12 only): the addon gives DLSS frame

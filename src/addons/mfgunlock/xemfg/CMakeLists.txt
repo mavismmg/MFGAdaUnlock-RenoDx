@@ -34,7 +34,12 @@ target_link_libraries(mfgunlock_xemfg PRIVATE d3d12 dxgi bcrypt version psapi us
 set_target_properties(mfgunlock_xemfg PROPERTIES PREFIX "" SUFFIX ".asi" OUTPUT_NAME "MFGAdaUnlock.XeMFG"
   MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
+# 1.12.2 (item 4): the floating panel's Direct2D + DirectWrite renderer (dwui/dwui.cmake).
+include("${CMAKE_CURRENT_SOURCE_DIR}/../dwui/dwui.cmake")
+
 add_library(mfgunlock_dual_backend SHARED ../addon.cpp)
+add_dependencies(mfgunlock_dual_backend mfgunlock_panel_shaders)
+mfgunlock_add_dwui(mfgunlock_dual_backend)
 target_compile_definitions(mfgunlock_dual_backend PRIVATE
   $<TARGET_PROPERTY:mfgunlock_release_1_4_5,COMPILE_DEFINITIONS> MFGUNLOCK_DUAL_BACKEND)
 target_compile_options(mfgunlock_dual_backend PRIVATE /bigobj /utf-8)
@@ -80,6 +85,7 @@ set(XEMFG_GPU_PASS_SOURCES native_dejitter.cpp native_hud_copy.cpp "${XEMFG_SHAD
 add_library(mfgunlock_native_xemfg SHARED ../addon.cpp ${XEMFG_MODEL_SOURCES}
   ${XEMFG_GPU_PASS_SOURCES}
   native_bridge.cpp native_factory.cpp native_continuity.cpp native_reframework.cpp native_streamline.cpp native_frame_packet.cpp native_ffx.cpp native_synthetic.cpp native_ngx.cpp native_swapchain.cpp native_latency.cpp native_ui.cpp native_diagnostics.cpp native_session.cpp native_profiles.cpp native_compatibility.cpp native_trace.cpp native_overlay.cpp native_panel.cpp native_controls.cpp native_window.cpp dependency_manager.cpp "${CMAKE_CURRENT_BINARY_DIR}/native_notices.rc")
+add_dependencies(mfgunlock_native_xemfg mfgunlock_panel_shaders)
 target_compile_definitions(mfgunlock_native_xemfg PRIVATE
   $<TARGET_PROPERTY:mfgunlock_release_1_4_5,COMPILE_DEFINITIONS>
   MFGUNLOCK_DUAL_BACKEND MFGUNLOCK_NATIVE_XEMFG UNICODE _UNICODE)
@@ -93,6 +99,7 @@ target_include_directories(mfgunlock_native_xemfg PRIVATE vendor
 target_include_directories(mfgunlock_native_xemfg SYSTEM PRIVATE
   $<TARGET_PROPERTY:mfgunlock_addon_compile,INCLUDE_DIRECTORIES>)
 target_link_libraries(mfgunlock_native_xemfg PRIVATE ${MFGUNLOCK_NATIVE_LIBRARIES} d3d12 dxgi bcrypt psapi delayimp)
+mfgunlock_add_dwui(mfgunlock_native_xemfg)
 # 1.5.2: the DLLs only XeMFG calls load on first use. The DLSS-G backend then
 # maps the same imports as 1.4.5 (KERNEL32, USER32, VERSION), also when ReShade
 # loads the addon from its own DllMain (ADDON.LoadFromDllMain).
