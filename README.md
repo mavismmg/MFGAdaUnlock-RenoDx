@@ -588,6 +588,9 @@ Building the addon and the XeMFG backend. See [docs/architecture.md](docs/archit
   a shortcut outside ReShade's menu) is inspired by **Lecram**'s DLSS 5 panel. Thanks to Lecram for the
   idea. The panel is drawn by this project's own code; no code, icons or other assets from Lecram's mod
   are included.
+- Thanks to **JaviEM** for sharing reference code for switching the frame generation backend while the
+  game runs, which shaped the live switch in 1.12.2. His code is GPL-3.0 and was used only as a
+  reference; no code from it is included.
 - Special thanks to [mugensc](https://next.nexusmods.com/profile/mugensc) for the
   RenoDX DLSS5 compatibility testing and known-good runtime combination.
 - Special thanks to Artur from DLSS Enabler for the valuable debugging insights
