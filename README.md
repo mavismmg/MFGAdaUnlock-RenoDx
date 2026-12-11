@@ -156,6 +156,13 @@ created by [Dreamt](https://github.com/ImDreamt). Full credit for that original
 addon implementation goes to Dreamt and the contributors already credited in
 this repository.
 
+**About the name.** "RenoDx" is in the name because the original project was
+published as a ReShade add-on for use with RenoDX mods, and the file is still
+called `renodx-mfgunlock.addon64` so existing installs keep working. MFG Unlock
+is not part of RenoDX, is not made or endorsed by the RenoDX team, and contains
+no RenoDX code. It is built against the third-party libraries a RenoDX checkout
+already includes (ReShade, Streamline, Detours), and it runs alongside RenoDX mods.
+
 The underlying technical approach originates from
 [dashdogy's RTX40MFG-Unlock](https://github.com/dashdogy/RTX40MFG-Unlock).
 Dashdogy identified Ada's higher-multiplier midpoint compaction problem and
