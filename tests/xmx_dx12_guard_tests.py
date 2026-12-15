@@ -18,7 +18,9 @@ PINNED = {
     # 1.12.2 (user-approved, item 3, live switch; tested in Cyberpunk 2077): g_reset_history, set by a live
     # switch to XMX, and FreeCopies, called once a live switch back to NVIDIA's DLSS-G is confirmed. Both act
     # only with [DLSSG] LiveSwitch=1 (off by default).
-    'xmx_generator.hpp': '24d832bdd323e6394bfc2c8b0332a4c1f3da0f48a25ffe1d093f04636017742a',
+    # 1.13.0 (user-approved, Frame Warp): g_generated_hudless, a hook that gets each generated frame's picture
+    # before the HUD composition; set only when [FrameWarp] Enabled=1 at load, otherwise null and unchanged.
+    'xmx_generator.hpp': '8c5395d1d14fbe17325affba06c31c6ca4b12bd614b4e9407861701e2db7c65b',
     # 1.10.0 (user-approved): EvaluateWithoutNvidia, NGX's own Evaluate for XMX's handle when
     # NVIDIA's unused feature is not created (addon_provider.inl, [DLSSG] XmxSaveVram).
     # 1.12.2 (user-approved, item 3): Attach skips the nvngx_dlssg hooks with LiveSwitch=1 and XmxSaveVram=1,

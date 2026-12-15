@@ -700,7 +700,7 @@ inline void SystemCard(const char* sync,bool xmxSelected) {
   if(sync) Readout("##system_sync",T(Str::kSync_1bba),sync,nullptr,Accent);
   if(xmxSelected && scrgb) Notice(T(Str::kXmxHasNotBeenTested_6f96));
 }
-inline constexpr const char* kVersionLine="MFG Unlock | 1.12.2 by mavismmg also known as monet, ayase or woni";
+inline constexpr const char* kVersionLine="MFG Unlock | 1.13.0 by mavismmg also known as monet, ayase or woni";
 // Rests on the bottom of the panel when the page leaves room; otherwise follows the page.
 // 1.10.0 (plan 5.2/5.3): the panel's language. Saved in MFGAdaUnlock.ini under
 // [Panel] Language; auto follows ReShade's language, then Windows'.
@@ -756,7 +756,7 @@ inline bool g_language_glyphs_missing=false;
 inline void BeginLanguageFrame() {
   const auto selected=i18n::Selected();
   ImFont* font=ImGui::GetFont();
-  g_language_glyphs_missing=i18n::NeedsCjkFont(selected) && font!=nullptr &&
+  g_language_glyphs_missing=i18n::NeedsGlyphCheck(selected) && font!=nullptr &&
       !font->IsGlyphInFont(static_cast<ImWchar>(i18n::ProbeGlyph(selected)));
   i18n::UseForThisFrame(g_language_glyphs_missing?i18n::Language::kEnglish:selected);
 }
@@ -764,7 +764,7 @@ inline void BeginLanguageFrame() {
 inline const char* LanguageName() {
   const auto& current=i18n::kInfo[static_cast<int>(i18n::Selected())];
   ImFont* font=ImGui::GetFont();
-  const bool drawable=!i18n::NeedsCjkFont(current.language) || font==nullptr ||
+  const bool drawable=!i18n::NeedsGlyphCheck(current.language) || font==nullptr ||
                       font->IsGlyphInFont(static_cast<ImWchar>(i18n::ProbeGlyph(current.language)));
   return drawable?current.name:current.code;
 }
@@ -772,7 +772,7 @@ inline const char* LanguageName() {
 // A language's name when the current font can draw it, otherwise its code.
 inline const char* LanguageLabel(const i18n::Info& info) {
   ImFont* font=ImGui::GetFont();
-  const bool drawable=!i18n::NeedsCjkFont(info.language) || font==nullptr ||
+  const bool drawable=!i18n::NeedsGlyphCheck(info.language) || font==nullptr ||
                       font->IsGlyphInFont(static_cast<ImWchar>(i18n::ProbeGlyph(info.language)));
   return drawable?info.name:info.code;
 }
@@ -827,7 +827,7 @@ inline void LanguageSelector() {
 }
 // 1.10.0 (panel reformulation): the add-on at the left (name and version, the author below,
 // smaller), its actions at the right (language, GitHub), one hint line under both.
-inline constexpr const char* kVersion="1.12.2";
+inline constexpr const char* kVersion="1.13.0";
 inline constexpr const char* kAuthorLine="by mavismmg \xc2\xb7 monet \xc2\xb7 ayase \xc2\xb7 woni";
 inline void Footer(const char* /*note: one hint line now covers restarts*/=nullptr) {
   if(FloatingStyle()) return;  // the floating window has its own footer (panel_window.inl)

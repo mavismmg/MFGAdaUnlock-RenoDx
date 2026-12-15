@@ -165,6 +165,13 @@ std::atomic<int> g_xmx_handles_live{0}, g_xmx_handles_created{0};
 using NgxEvaluateFn = NVSDK_NGX_Result(NVSDK_CONV*)(ID3D12GraphicsCommandList*, const NVSDK_NGX_Handle*,
                                                     const NVSDK_NGX_Parameter*, void*);
 using NgxReleaseFn = NVSDK_NGX_Result(NVSDK_CONV*)(NVSDK_NGX_Handle*);
+// 1.13.0 (Frame Warp): the evaluation hooks also go in for it; it reads which generated frame
+// each NVIDIA frame-generation evaluation makes (addon_framewarp.inl sets the observer).
+bool FrameWarpOrNrWanted() {
+  return mfgunlock::framecount::internal::g_nr_wanted.load(std::memory_order_relaxed) ||
+         mfgunlock::framecount::internal::g_framewarp_wanted.load(std::memory_order_relaxed);
+}
+std::atomic<void (*)(ID3D12GraphicsCommandList*, const NVSDK_NGX_Parameter*)> g_framewarp_fg_evaluated{nullptr};
 // _nvngx.dll exports no EvaluateFeature_C (driver 6xx), so only these two.
 NVSDK_NGX_Result NVSDK_CONV HookedCoreEvaluate(ID3D12GraphicsCommandList*, const NVSDK_NGX_Handle*,
                                                const NVSDK_NGX_Parameter*, void*);
@@ -180,11 +187,19 @@ NVSDK_NGX_Result NVSDK_CONV HookedCoreEvaluate(ID3D12GraphicsCommandList* list, 
   const auto real = reinterpret_cast<NgxEvaluateFn>(mfgunlock::hook::Trampoline(g_core_evaluate_hook, nest.level));
   if (nest.level > 0) return real != nullptr ? real(list, handle, params, callback) : NVSDK_NGX_Result_Fail;
   mfgunlock::nr::upscaler::BeforeEvaluate(list, handle, params);  // 1.12.0 (DLSS 5): NR before frame generation
-  if (handle == XmxHandle()) return mfgunlock::xmx::EvaluateWithoutNvidia(list, params);
+  if (handle == XmxHandle()) {
+    const NVSDK_NGX_Result result = mfgunlock::xmx::EvaluateWithoutNvidia(list, params);
+    // 1.13.0: XMX's generated frames too, so Frame Warp warps each from the camera it shows.
+    if (!NgxFailed(result))
+      if (const auto warp = g_framewarp_fg_evaluated.load(std::memory_order_acquire)) warp(list, params);
+    return result;
+  }
   if (real == nullptr) return NVSDK_NGX_Result_Fail;
   const NVSDK_NGX_Result result = real(list, handle, params, callback);
-  if (!NgxFailed(result) && IsNvidiaFg(handle))  // 1.12.2 (item 3)
+  if (!NgxFailed(result) && IsNvidiaFg(handle)) {  // 1.12.2 (item 3)
     g_nvidia_fg_evaluated_ms.store(GetTickCount64(), std::memory_order_release);
+    if (const auto warp = g_framewarp_fg_evaluated.load(std::memory_order_acquire)) warp(list, params);  // 1.13.0
+  }
   // 1.10.0 (sl_host.hpp): the game's DLSS SR inputs and output, tagged for its hosted Streamline.
   if (!NgxFailed(result)) {
     mfgunlock::slhost::AfterEvaluate(list, handle, params);
@@ -299,7 +314,7 @@ bool PresetHookWanted() {
   return mfgunlock::dlsspreset::g_selected.load(std::memory_order_relaxed) != 0 ||
          mfgunlock::xmx::preada::Admitted() || XmxSkipsNvidiaFeature() || LiveSwitchWanted() ||
          mfgunlock::slhost::Wanted() ||
-         mfgunlock::framecount::internal::g_nr_wanted.load(std::memory_order_relaxed);  // 1.12.0 (DLSS 5)
+         FrameWarpOrNrWanted();  // 1.12.0 (DLSS 5)
 }
 
 void TryInstallPresetHook() {
@@ -322,7 +337,7 @@ void TryInstallPresetHook() {
       NoteForeignNgxHook(mod, export_name);
     // The XMX handle's Evaluate and Release first, so CreateFeature never hands it out unrouted.
     if ((XmxSkipsNvidiaFeature() || LiveSwitchWanted() || mfgunlock::slhost::Wanted() ||
-         mfgunlock::framecount::internal::g_nr_wanted.load(std::memory_order_relaxed)) &&
+         FrameWarpOrNrWanted()) &&
         !g_xmx_core_hooks_installed.load(std::memory_order_relaxed) &&
         mfgunlock::hook::InstallGeneration(mod, kXmxCoreHooks, narrow))
       g_xmx_core_hooks_installed.store(true, std::memory_order_release);
@@ -353,7 +368,7 @@ void CheckNgxHooksStillInstalled() {
   if (g_xmx_core_hooks_installed.load(std::memory_order_acquire)) {
     mfgunlock::hook::Reinstall(g_ngx_hooked_module, kXmxCoreHooks, label);
   } else if (XmxSkipsNvidiaFeature() || LiveSwitchWanted() || mfgunlock::slhost::Wanted() ||
-             mfgunlock::framecount::internal::g_nr_wanted.load(std::memory_order_relaxed)) {
+             FrameWarpOrNrWanted()) {
     // 1.12.0: the evaluation hooks did not go in with CreateFeature's (another mod, DLSS5 NR in TLOU2,
     // re-hooks NGX at the same time): again, once a second, until they do.
     if (mfgunlock::hook::InstallGeneration(g_ngx_hooked_module, kXmxCoreHooks, label))

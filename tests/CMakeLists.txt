@@ -51,6 +51,17 @@ target_compile_definitions(nr_look_tests PRIVATE NOMINMAX)
 target_compile_features(nr_look_tests PRIVATE cxx_std_20)
 target_include_directories(nr_look_tests PRIVATE "${RENODX_SOURCE_DIR}/external/Streamline/external/ngx-sdk/include")
 add_test(NAME nr_look COMMAND nr_look_tests)
+# 1.13.0 (Frame Warp): the warp's arithmetic; and a probe of NVIDIA's runtime outside any game (not a test: it
+# needs nvngx_latewarp.dll and an NVIDIA GPU; latewarp_probe --snippet <path>).
+add_executable(frame_warp_tests frame_warp_tests.cpp)
+target_compile_definitions(frame_warp_tests PRIVATE NOMINMAX)
+target_compile_features(frame_warp_tests PRIVATE cxx_std_20)
+add_test(NAME frame_warp COMMAND frame_warp_tests)
+add_executable(latewarp_probe latewarp_probe.cpp)
+target_compile_definitions(latewarp_probe PRIVATE NOMINMAX UNICODE)
+target_compile_features(latewarp_probe PRIVATE cxx_std_20)
+target_include_directories(latewarp_probe PRIVATE "${RENODX_SOURCE_DIR}/external/Streamline/external/ngx-sdk/include")
+target_link_libraries(latewarp_probe PRIVATE d3d12 dxgi dxguid)
 # 1.12.2 (item 5): MFG Unlock's Streamline folder and the other frame generation mods.
 add_executable(streamline_location_tests streamline_location_tests.cpp)
 target_compile_definitions(streamline_location_tests PRIVATE NOMINMAX)
@@ -442,6 +453,7 @@ find_package(Python3 COMPONENTS Interpreter REQUIRED)
 if(Python3_Interpreter_FOUND)
   add_test(NAME research_workflow COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/research_workflow_tests.py")
   add_test(NAME ini_panel_parity COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/ini_panel_parity_tests.py")
+  add_test(NAME frame_warp_shaders COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/frame_warp_shader_tests.py")
   # 1.10.0 (plan 5): no panel text outside the language tables; tables in step.
   # 1.10.0 (plan XMX/Vulkan/VRAM): the D3D12 XMX files are guarded.
   add_test(NAME xmx_dx12_guard COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/xmx_dx12_guard_tests.py")

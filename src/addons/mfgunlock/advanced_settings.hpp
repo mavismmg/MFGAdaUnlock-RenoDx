@@ -114,6 +114,7 @@ inline constexpr Option kPanelWindow[]{
   {L"Panel",L"Window",Str::kPanelWindow_w1,Str::kPanelWindowDesc_w2,L"1",MFGUNLOCK_CHOICES(kOnOff)},
   {L"Panel",L"WindowKey",Str::kPanelWindowKey_w3,Str::kPanelWindowKeyDesc_w4,L"36",MFGUNLOCK_NUMBER(0,254)},
   {L"Panel",L"WindowModifier",Str::kPanelWindowModifier_w5,Str::kPanelWindowModifierDesc_w6,L"2",MFGUNLOCK_CHOICES(kOverlayModifiers)},
+  {L"Panel",L"WindowScale",Str::kPanelWindowScale_w10,Str::kPanelWindowScaleDesc_w11,L"100",MFGUNLOCK_NUMBER(50,250)},
 };
 // 1.12.0 (DLSS 5, addon_dlss5.inl): read live, except AllowUnsigned (when the runtime is first found).
 inline constexpr Choice kDlss5HookPoints[]{{Str::kDlss5HookAuto_n42,L"0"},{Str::kDlss5HookUpscaled_n43,L"1"},{Str::kDlss5HookPresent_n44,L"2"}};
@@ -169,6 +170,18 @@ inline constexpr Option kDlss5[]{
 // 1.12.2 (item 3, live_switch.hpp): DLSS-G <-> XMX without a restart; drawn under the method selector.
 inline constexpr Option kLiveSwitch{L"DLSSG",L"LiveSwitch",Str::kLiveSwitch_l1,Str::kLiveSwitchDesc_l2,L"0",MFGUNLOCK_CHOICES(kOnOff)};
 inline constexpr Option kXmxSaveVram{L"DLSSG",L"XmxSaveVram",Str::kXmxSaveVram_v1a,Str::kXmxSaveVramDesc_v1b,L"1",MFGUNLOCK_CHOICES(kOnOff)};
+// 1.13.0 (addon_framewarp.inl): NVIDIA's Reflex 2 Frame Warp. Enabled is read at load (its hooks go in then);
+// MaxDegrees, KeepHud, HoldGrowPx, Debug, MaxLeadMs, ThirdPersonHold and HoldMoving are live. [FrameWarp] RuntimePath: nvngx_latewarp.dll elsewhere than the usual places.
+inline constexpr Option kFrameWarp[]{
+  {L"FrameWarp",L"Enabled",Str::kFrameWarpEnabled_w2,Str::kFrameWarpEnabledDesc_w3,L"0",MFGUNLOCK_CHOICES(kOnOff)},
+  {L"FrameWarp",L"MaxDegrees",Str::kFrameWarpMaxDegrees_w4,Str::kFrameWarpMaxDegreesDesc_w5,L"10",MFGUNLOCK_NUMBER(1,30)},
+  {L"FrameWarp",L"KeepHud",Str::kFrameWarpKeepHud_w6,Str::kFrameWarpKeepHudDesc_w7,L"1",MFGUNLOCK_CHOICES(kOnOff)},
+  {L"FrameWarp",L"HoldGrowPx",Str::kFrameWarpHoldGrow_w19,Str::kFrameWarpHoldGrowDesc_w20,L"2",MFGUNLOCK_NUMBER(0,64)},
+  {L"FrameWarp",L"Debug",Str::kFrameWarpDebug_w21,Str::kFrameWarpDebugDesc_w22,L"0",MFGUNLOCK_CHOICES(kOnOff)},
+  {L"FrameWarp",L"MaxLeadMs",Str::kFrameWarpMaxLead_w23,Str::kFrameWarpMaxLeadDesc_w24,L"20",MFGUNLOCK_NUMBER(0,200)},
+  {L"FrameWarp",L"ThirdPersonHold",Str::kFrameWarpThirdHold_w25,Str::kFrameWarpThirdHoldDesc_w26,L"1",MFGUNLOCK_CHOICES(kOnOff)},
+  {L"FrameWarp",L"HoldMoving",Str::kFrameWarpHoldMoving_w27,Str::kFrameWarpHoldMovingDesc_w28,L"1",MFGUNLOCK_CHOICES(kOnOff)},
+};
 #undef MFGUNLOCK_CHOICES
 #undef MFGUNLOCK_NUMBER
 
@@ -188,9 +201,111 @@ inline void Store(const Option& option,const std::wstring& value) {
   if(SaveFailed()) return;
   Current(option)=value; Changed()=true;
 }
+// 1.13.0: shortcuts are set by pressing them, not on a slider of key codes (field request 2026-12-14).
+// A key option is a number up to 254 whose name ends in "Key"; its modifier is the section's option with
+// the Shift/Ctrl/Alt choices (Panel, Overlay, DLSS5), set from what is held with the key.
+inline bool IsKeyOption(const Option& option) {
+  const size_t length=std::wcslen(option.key);
+  return !option.choices && option.maximum==254 && length>=3 && !std::wcscmp(option.key+length-3,L"Key");
+}
+inline const Option* ModifierFor(const Option& option) {
+  const auto find=[&](const auto& options)->const Option* {
+    for(const auto& candidate:options)
+      if(candidate.choices==kOverlayModifiers && !_wcsicmp(candidate.section,option.section)) return &candidate;
+    return nullptr;
+  };
+  if(const Option* found=find(kOverlay)) return found;
+  if(const Option* found=find(kPanelWindow)) return found;
+  return find(kDlss5);
+}
+// "Ctrl+Home": the key's name in the keyboard's layout, in UTF-8 for ImGui.
+inline std::string KeyName(int key,int modifier) {
+  if(key<=0 || key>254) return {};
+  static const char* const kModifiers[]{"","Shift+","Ctrl+","Alt+"};
+  char name[64]{};
+  // Home, End, the arrows...: the extended bit gives their own names, not the keypad's.
+  const bool extended=(key>=VK_PRIOR && key<=VK_DOWN) || key==VK_INSERT || key==VK_DELETE || key==VK_DIVIDE ||
+      key==VK_NUMLOCK || key==VK_RCONTROL || key==VK_RMENU;
+  const UINT scan=MapVirtualKeyW(static_cast<UINT>(key),MAPVK_VK_TO_VSC);
+  wchar_t wide[64]{};
+  if(key>=VK_F1 && key<=VK_F24) std::snprintf(name,sizeof(name),"F%d",key-VK_F1+1);
+  else if(scan && GetKeyNameTextW(static_cast<LONG>((scan<<16)|(extended?1u<<24:0u)),wide,64)>0)
+    WideCharToMultiByte(CP_UTF8,0,wide,-1,name,sizeof(name),nullptr,nullptr);
+  else std::snprintf(name,sizeof(name),"#%d",key);
+  return std::string(kModifiers[std::clamp(modifier,0,3)])+name;
+}
+// The key being set, and who reads the keys: the overlay's runtime (DrawPanel sets it each frame), whose
+// own key state still works while ReShade or the floating window keeps the input from the game.
+struct KeyCapture {
+  const Option* option=nullptr;
+  reshade::api::effect_runtime* runtime=nullptr;
+  ULONGLONG polled_ms=0,ended_ms=0;
+  bool held[256]{};
+};
+inline KeyCapture& Capture() { static KeyCapture value; return value; }
+inline void SetKeyRuntime(reshade::api::effect_runtime* runtime) { Capture().runtime=runtime; }
+// The shortcuts stay quiet while a key is being set and just after, so the new key does not also act
+// (close the window, show the overlay); a capture left behind by a closed panel ends on its own.
+inline bool Capturing() {
+  const KeyCapture& capture=Capture();
+  const ULONGLONG now=GetTickCount64();
+  return (capture.option && now-capture.polled_ms<500) || now-capture.ended_ms<400;
+}
+inline void DrawKeyOption(const Option& option) {
+  KeyCapture& capture=Capture();
+  const Option* modifier=ModifierFor(option);
+  const int key=_wtoi(Current(option).c_str());
+  const int held_modifier=modifier?_wtoi(Current(*modifier).c_str()):0;
+  const ULONGLONG now=GetTickCount64();
+  if(capture.option && now-capture.polled_ms>=500) capture.option=nullptr;  // the panel was closed meanwhile
+  const bool capturing=capture.option==&option;
+  if(capturing) {
+    capture.polled_ms=now;
+    const auto pressed=[&](int vk) {
+      if(capture.runtime) return capture.runtime->is_key_pressed(static_cast<uint32_t>(vk));
+      const bool down=(GetAsyncKeyState(vk)&0x8000)!=0,was=capture.held[vk];
+      capture.held[vk]=down;
+      return down && !was;
+    };
+    const auto down=[&](int vk) {
+      return capture.runtime?capture.runtime->is_key_down(static_cast<uint32_t>(vk)):(GetAsyncKeyState(vk)&0x8000)!=0;
+    };
+    const auto end=[&] { capture.option=nullptr; capture.ended_ms=now; };
+    for(int vk=VK_BACK;vk<=0xFE && capture.option;++vk) {
+      // The modifiers alone are not a shortcut: they go with the key, into the modifier option.
+      if((vk>=VK_SHIFT && vk<=VK_MENU) || (vk>=VK_LSHIFT && vk<=VK_RMENU) || vk==VK_LWIN || vk==VK_RWIN) continue;
+      if(!pressed(vk)) continue;
+      if(vk==VK_ESCAPE) { end(); break; }
+      if(vk==VK_BACK) { Store(option,L"0"); end(); break; }
+      Store(option,std::to_wstring(vk));
+      if(modifier)
+        Store(*modifier,down(VK_CONTROL)?L"2":down(VK_MENU)?L"3":down(VK_SHIFT)?L"1":L"0");
+      end();
+    }
+  } else if(capture.option==nullptr) {
+    for(int vk=0;vk<256;++vk) capture.held[vk]=(GetAsyncKeyState(vk)&0x8000)!=0;
+  }
+  const bool still=capture.option==&option;
+  const std::string shown=still?std::string(T(Str::kKeyCapturePrompt_k1)):
+      key>0?KeyName(key,held_modifier):std::string(T(Str::kNone_o22));
+  if(still) {
+    ImGui::PushStyleColor(ImGuiCol_Button,AccentFill());
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered,AccentFill());
+  }
+  // Clicking again while it waits cancels.
+  if(ImGui::Button((shown+"##advanced_key").c_str(),ImVec2(-FLT_MIN,0))) {
+    if(still) { capture.option=nullptr; capture.ended_ms=now; }
+    else {
+      capture.option=&option; capture.polled_ms=now;
+      for(int vk=0;vk<256;++vk) capture.held[vk]=(GetAsyncKeyState(vk)&0x8000)!=0;
+    }
+  }
+  if(still) ImGui::PopStyleColor(2);
+}
 inline void DrawOption(const Option& option) {
   ImGui::PushID(&option);
   Setting("##advanced_row",T(option.label),T(option.help),[&] {
+    if(IsKeyOption(option)) { DrawKeyOption(option); return; }
     if(option.choices==kOnOff) {
       bool on=Current(option)==L"1";
       if(Toggle("##advanced_switch",on)) Store(option,on?L"1":L"0");

@@ -28,19 +28,7 @@ inline bool NoKeyHeld() {
   return true;
 }
 
-inline std::string ShortcutName() {
-  const int key = Setting(1);
-  if (key <= 0 || key > 254) return {};
-  static const char* const kModifiers[] = {"", "Shift+", "Ctrl+", "Alt+"};
-  char name[64]{};
-  const UINT scan = MapVirtualKeyW(static_cast<UINT>(key), MAPVK_VK_TO_VSC);
-  // Home, End, the arrows...: the extended bit gives their own names, not the keypad's.
-  const bool extended = (key >= VK_PRIOR && key <= VK_DOWN) || key == VK_INSERT || key == VK_DELETE;
-  if (key >= VK_F1 && key <= VK_F24) std::snprintf(name, sizeof(name), "F%d", key - VK_F1 + 1);
-  else if (!scan || !GetKeyNameTextA(static_cast<LONG>((scan << 16) | (extended ? 1u << 24 : 0u)), name, sizeof(name)))
-    std::snprintf(name, sizeof(name), "#%d", key);
-  return std::string(kModifiers[std::clamp(Setting(2), 0, 3)]) + name;
-}
+inline std::string ShortcutName() { return adv::KeyName(Setting(1), Setting(2)); }
 
 // The shortcut's modifier, exactly: with none set, none of Shift, Ctrl and Alt may be held (Shift+F10 is
 // the performance overlay's).
@@ -65,6 +53,7 @@ inline std::atomic_bool g_shortcut_down{false};
 // then the runtime's own key state, which it keeps while blocking, tells.
 inline bool RuntimeShortcutPressed(reshade::api::effect_runtime* runtime) {
   const int key = Setting(1);
+  if (adv::Capturing()) return false;  // a shortcut being set in the panel
   if (key <= 0 || key > 254 || !runtime->is_key_pressed(static_cast<uint32_t>(key))) return false;
   if (!ModifierMatches([runtime](int vk) { return runtime->is_key_down(static_cast<uint32_t>(vk)); })) return false;
   g_shortcut_down.store(true);
@@ -74,7 +63,7 @@ inline bool ShortcutPressed() {
   const int key = Setting(1);
   if (key <= 0 || key > 254) return false;
   const bool down = (GetAsyncKeyState(key) & 0x8000) != 0;
-  if (g_shortcut_down.exchange(down) || !down) return false;
+  if (g_shortcut_down.exchange(down) || !down || adv::Capturing()) return false;
   DWORD owner = 0;
   GetWindowThreadProcessId(GetForegroundWindow(), &owner);
   if (owner != GetCurrentProcessId()) return false;
@@ -1045,6 +1034,7 @@ inline const wchar_t* LocaleFor(mfgunlock::i18n::Language language) {
     case mfgunlock::i18n::Language::kJapanese: return L"ja-JP";
     case mfgunlock::i18n::Language::kKorean: return L"ko-KR";
     case mfgunlock::i18n::Language::kChineseSimplified: return L"zh-CN";
+    case mfgunlock::i18n::Language::kRussian: return L"ru-RU";
     default: return L"en-US";
   }
 }
@@ -1179,7 +1169,7 @@ inline void OnOverlay(reshade::api::effect_runtime* runtime) {
 #ifdef MFGUNLOCK_DWUI
       typing = g_dw_state > 0 && dw::WantsTextInput();
 #endif
-      const bool esc = runtime->is_key_pressed(VK_ESCAPE) && !ImGui::IsAnyItemActive() && !typing;
+      const bool esc = runtime->is_key_pressed(VK_ESCAPE) && !ImGui::IsAnyItemActive() && !typing && !adv::Capturing();
       if (esc || RuntimeShortcutPressed(runtime)) {
         reshade::log::message(reshade::log::level::info, esc ? "mfgunlock: floating panel closed (Esc)."
                                                              : "mfgunlock: floating panel closed (shortcut).");
@@ -1194,7 +1184,8 @@ inline void OnOverlay(reshade::api::effect_runtime* runtime) {
   // The design is drawn at 13 px text: everything is in its pixels, at ReShade's font size.
   // At 70 % of that (80 % until 1.12.2): the design's proportions, more compact over the game.
   constexpr float kCompact = .70f;
-  const float scale = ImGui::GetFontSize() / 13.f * kCompact;
+  // [Panel] WindowScale: larger for a TV across the room (field request, 2026-12-14).
+  const float scale = ImGui::GetFontSize() / 13.f * kCompact * float(std::clamp(Setting(3), 50, 250)) / 100.f;
   bool open = true;
 #ifdef MFGUNLOCK_DWUI
   if (DwReady()) {

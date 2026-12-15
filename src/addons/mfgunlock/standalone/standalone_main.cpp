@@ -41,7 +41,7 @@ BOOL APIENTRY ReShadeCoreDllMain(HMODULE module, DWORD reason, LPVOID reserved);
 
 // The add-on finds out it runs in the standalone by this export of the module it registered with
 // (the panel's standalone card, standalone_install.hpp). Never "ReShade...": see hide_exports.py.
-extern "C" __declspec(dllexport) const char *MFGUnlockCoreVersion = "1.12.2";
+extern "C" __declspec(dllexport) const char *MFGUnlockCoreVersion = "1.13.0";
 namespace reshade {
 std::filesystem::path mfgunlock_embedded_addon_folder();
 std::vector<std::filesystem::path> mfgunlock_core_addon_files();
@@ -217,10 +217,19 @@ std::filesystem::path UnpackAddon() {
   wchar_t hex[17];
   swprintf_s(hex, L"%016llx", static_cast<unsigned long long>(hash));
 
+  // 1.13.0: from the environment first, as EnableVulkanLayer does: this also runs in DllMain (LoadEarly), where
+  // the shell is not safe to call. The same folder as SHGetKnownFolderPath gives.
   std::filesystem::path root;
-  PWSTR local = nullptr;
-  if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) root = local;
-  CoTaskMemFree(local);
+  std::wstring environment(32767, L'\0');
+  const DWORD length = GetEnvironmentVariableW(L"LOCALAPPDATA", environment.data(), DWORD(environment.size()));
+  if (length != 0 && length < environment.size()) {
+    environment.resize(length);
+    root = environment;
+  } else {
+    PWSTR local = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &local))) root = local;
+    CoTaskMemFree(local);
+  }
   if (root.empty()) {
     wchar_t temp[MAX_PATH];
     const DWORD n = GetTempPathW(MAX_PATH, temp);
@@ -405,6 +414,26 @@ void EnableVulkanLayer() {
         "MFG Unlock core: the game runs as administrator; the Vulkan loader ignores layer paths from the environment then, so a Vulkan game is not hooked.");
 }
 
+// 1.13.0: [MFGUNLOCK] EarlyLoad=1 in the core's ini (MFGUnlock-Core.ini beside the exe), which the add-on
+// sets on RTX 20/30: the embedded add-on is loaded here, in DllMain, as ReShade loads its LoadFromDllMain list.
+// RTX 20/30 need it in place before the game starts Streamline; loaded at device creation it came after
+// Monster Hunter Wilds' slInit, and DLSS Frame Generation stayed locked (RTX 2070, 2026-12-14). ReShade's
+// add-on manager finds it registered when it loads add-ons, and skips the file then.
+void LoadEarly() {
+  const auto ini = ExeFolder() / L"MFGUnlock-Core.ini";
+  if (GetPrivateProfileIntW(L"MFGUNLOCK", L"EarlyLoad", 0, ini.c_str()) == 0) return;
+  g_addon_folder = UnpackAddon();
+  if (g_addon_folder.empty()) {
+    reshade::log::message(reshade::log::level::warning, "MFG Unlock core: the embedded add-on could not be unpacked for early loading; it loads at device creation.");
+    return;
+  }
+  const auto addon = g_addon_folder / L"renodx-mfgunlock.addon64";
+  reshade::log::message(reshade::log::level::info, "MFG Unlock core: loading the embedded add-on early ([MFGUNLOCK] EarlyLoad=1) ...");
+  if (LoadLibraryExW(addon.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS) == nullptr)
+    reshade::log::message(reshade::log::level::error, "MFG Unlock core: early loading of '%s' failed with error %lu; it loads at device creation.",
+                          addon.u8string().c_str(), GetLastError());
+}
+
 }  // namespace
 
 // The function behind an export: the core's, or the system DLL's when the core is off or the export is
@@ -516,6 +545,7 @@ BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID reserved) {
         return TRUE;
       }
       EnableVulkanLayer();
+      LoadEarly();
       return TRUE;
     }
     case DLL_PROCESS_DETACH:

@@ -74,7 +74,7 @@ int main() {
       if (info.language != Language::kEnglish && kTables[static_cast<int>(info.language)][i] != nullptr) ++translated;
     }
   }
-  CHECK(translated == static_cast<int>(count) * 5);  // 1.10.0: complete in every language
+  CHECK(translated == static_cast<int>(count) * (static_cast<int>(Language::kCount) - 1));  // complete in every language
   for (const auto list : kComboLists) {
     const size_t items = Items(Language::kEnglish, list);
     CHECK(items >= 2);
@@ -119,6 +119,11 @@ int main() {
   CHECK(FontToSet(Language::kEnglish, "D:\\Fonts\\MyFont.ttf", cascadia, all) == nullptr);  // the player's choice
   CHECK(NeedsCjkFont(Language::kJapanese) && !NeedsCjkFont(Language::kSpanish));
   CHECK(ProbeGlyph(Language::kChineseSimplified) == 0x4E2D);
+  // 1.13.0: Russian.
+  CHECK(FromCode("ru-RU") == Language::kRussian && FromCode("ru") == Language::kRussian);
+  CHECK(NeedsGlyphCheck(Language::kRussian) && !NeedsCjkFont(Language::kRussian) && ProbeGlyph(Language::kRussian) == 0x0416);
+  CHECK(std::string(FontToSet(Language::kRussian, "", cascadia, all)) == cascadia);        // ReShade's own font: no Cyrillic
+  CHECK(FontToSet(Language::kRussian, "C:\\Windows\\Fonts\\arial.ttf", cascadia, all) == nullptr); // the player's font stays
   std::cout << "i18n tests passed: " << count << " strings in " << std::size(kInfo) << " languages\n";
   return 0;
 }

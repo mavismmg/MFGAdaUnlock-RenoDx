@@ -671,7 +671,7 @@ inline bool Pressed(int key, bool& was_down) {
   const bool down = (GetAsyncKeyState(key) & 0x8000) != 0;
   const bool pressed = down && !was_down;
   was_down = down;
-  if (!pressed) return false;
+  if (!pressed || adv::Capturing()) return false;
   DWORD owner = 0;
   GetWindowThreadProcessId(GetForegroundWindow(), &owner);
   if (owner != GetCurrentProcessId()) return false;

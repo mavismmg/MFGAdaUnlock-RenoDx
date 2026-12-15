@@ -162,6 +162,10 @@ inline std::atomic<ID3D12Resource*> g_own_hudless{nullptr};
 inline std::atomic<uint64_t> g_own_hudless_seq{0};
 // 1.10.0: XeFG interpolates the HUD-less color and the real frame's HUD goes over
 // each generated frame (xmx_hud_composite.hpp); the panel's HUD fix ([DLSSG] HudFix=0) turns it off.
+// 1.13.0 (Frame Warp, addon_framewarp.inl): each generated frame's picture without the HUD, XeFG's output before
+// the real frame's HUD goes over it, recorded on the evaluation's list (`state` is the picture's state, kept).
+inline std::atomic<void (*)(ID3D12GraphicsCommandList*, ID3D12Resource*, D3D12_RESOURCE_STATES)> g_generated_hudless{
+    nullptr};
 inline bool HudCompositeWanted() {
   static const bool wanted =
       GetPrivateProfileIntW(L"DLSSG", L"HudFix", 1, (backend::Directory() / L"MFGAdaUnlock.ini").c_str()) != 0;
@@ -796,6 +800,9 @@ inline bool Generate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter*
       }
     } else {
       generated = result == 0;
+      if (generated && composite && !from_backbuffer)
+        if (const auto seen = g_generated_hudless.load(std::memory_order_acquire))
+          seen(list, outputs[frameIndex - 1], kOutputState);
       if (generated && composite &&
           !hudcomposite::Apply(list, device, outputs[frameIndex - 1], next.backbuffer.Get(), next.hudless.Get(), hud_debug)) {
         static std::atomic_flag logged = ATOMIC_FLAG_INIT;

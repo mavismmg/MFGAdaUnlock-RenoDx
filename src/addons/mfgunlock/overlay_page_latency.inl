@@ -11,6 +11,7 @@
 #if defined(MFGUNLOCK_NATIVE_XEMFG)
     mfgunlock::dlssglatency::Draw();
 #endif
+    framewarp::DrawSection();  // 1.13.0 (Frame Warp)
     if(mfgunlock::ui::SectionHeader(T(Str::kAdvancedPacingTesting_96a2), false)) DrawReflexPacingLabControl(runtime);
     ImGui::Spacing();
     ImGui::TextDisabled(T(Str::kLatencyGuard_e498));

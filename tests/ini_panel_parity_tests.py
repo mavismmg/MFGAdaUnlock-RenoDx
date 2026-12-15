@@ -19,9 +19,24 @@ INI_EXEMPT = {('XeFG.Learned', 'Executable'),
               ('DLSSG', 'HostGameReflex'),
               # A path (1.12.0, DLSS 5): the runtime's location when it is not in one of the usual places.
               ('DLSS5', 'RuntimePath'),
+              # A path (1.13.0, Frame Warp): nvngx_latewarp.dll when not in one of the usual places.
+              ('FrameWarp', 'RuntimePath'),
+              ('FrameWarp', 'HoldNearCm'),
+              # Tuning while Frame Warp is tested (1.13.0): how far past the camera drawn a frame is turned.
+              # The lead while the camera circles the player, and the holes behind near things (1.13.0, tuning).
+              ('FrameWarp', 'ThirdPersonLeadMs'),
+              ('FrameWarp', 'GeneratedMouseOnly'),
+              ('FrameWarp', 'Background'),
+              ('FrameWarp', 'Holes'),
+              # The weapon as a layer over the warp, and a trace of each present (1.13.0, tuning while tested).
+              ('FrameWarp', 'ViewModel'),
+              ('FrameWarp', 'TraceCsv'),
               # A path (1.12.2, item 5): MFG Unlock's Streamline folder when not beside the game or the addon;
               # the panel shows the folder in use.
-              ('DLSSG', 'StreamlineFolder')}
+              ('DLSSG', 'StreamlineFolder'),
+              # The standalone's early loading (1.13.0): in MFGUnlock-Core.ini, set by the add-on itself
+              # (RTX 20/30) or by the panel's early-loading button.
+              ('MFGUNLOCK', 'EarlyLoad')}
 RESHADE_EXEMPT = {
     'DisocclusionGuardLevel',   # migrated to DepthEdgeGuardLevel
     'DynamicReflexSourceCap',   # migrated to ReflexSourceFpsCap

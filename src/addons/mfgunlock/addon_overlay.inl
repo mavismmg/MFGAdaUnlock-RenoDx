@@ -1714,6 +1714,7 @@ void OnRegisterOverlay(reshade::api::effect_runtime* runtime) { DrawPanel(runtim
 void DrawPanel(reshade::api::effect_runtime* runtime, bool window) {
   mfgunlock::ui::Theme panel_theme;
   mfgunlock::ui::BeginLanguageFrame();
+  mfgunlock::ui::advanced::SetKeyRuntime(runtime);  // the shortcuts' "press a key" reads its key state
   ObserveDisplay(runtime);
   if (mfgunlock::backend::active != mfgunlock::backend::Kind::DlssG) {
 #if defined(MFGUNLOCK_NATIVE_XEMFG)
@@ -2019,7 +2020,7 @@ void DrawPanel(reshade::api::effect_runtime* runtime, bool window) {
   }
   const char* xmx_waiting=xmx_bypassed?T(Str::kNvidiaIsGenerating_0bf6):xmx_report.evaluating?T(Str::kWaitingForFrames_9c2f):T(Str::kPausedOrOffInThe_52c7);
   const auto xmx_support_report=[&] {
-    std::string report="MFG Unlock 1.12.2\nmethod=";
+    std::string report="MFG Unlock 1.13.0\nmethod=";
     report+=xmx_selected?"XeMFG DLSS-G":"DLSS-G";
     report+=std::string("\nrenderer=")+RenderApiName(render_api)+"\nstatus="+player_state;
     if(xmx_selected) {
@@ -2043,6 +2044,7 @@ void DrawPanel(reshade::api::effect_runtime* runtime, bool window) {
     report+="\nother_hooks="+mfgunlock::foreignhooks::Describe();
     // 1.12.0: DLSS 5 (neural rendering), only when turned on.
     if(dlss5::internal::Enabled()) report+="\ndlss5="+dlss5::Describe();
+    if(framewarp::internal::Enabled()) report+="\nframewarp="+framewarp::Describe();  // 1.13.0
     report+=CapabilityReport();
     // 1.9.0: the driver profile, read only, and only now: this runs when
     // the report is saved or copied.

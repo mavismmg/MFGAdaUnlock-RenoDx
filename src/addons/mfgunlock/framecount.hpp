@@ -651,6 +651,30 @@ inline std::atomic<SetOptionsFn> g_real_set_options{nullptr};
 // 1.12.2 (item 3): the live switch's steps (addon_live_switch.inl), run from the game's slSetConstants on
 // its render thread, where Streamline expects calls; ReShade's Present may run inside Streamline's own.
 inline std::atomic<void (*)()> g_live_switch_step{nullptr};
+// 1.13.0 (Frame Warp, addon_framewarp.inl): [FrameWarp] Enabled at load. The game's cameras (slSetConstants),
+// its tagged depth and HUD layers (slSetTag), and its frame markers (slPCLSetMarker) go to Frame Warp too.
+inline std::atomic_bool g_framewarp_wanted{false};
+inline std::atomic<void (*)(const sl::Constants&, uint32_t)> g_framewarp_constants{nullptr};
+// The tags, the frame they are for (-1: slSetTag, which names none), and the game's command list.
+inline std::atomic<void (*)(const sl::ResourceTag*, uint32_t, sl::CommandBuffer*, int64_t)> g_framewarp_tags{nullptr};
+inline std::atomic<void (*)(sl::PCLMarker, uint32_t)> g_framewarp_marker{nullptr};
+using PclSetMarkerFn = PFun_slPCLSetMarker*;
+inline std::atomic<PclSetMarkerFn> g_real_pcl_set_marker{nullptr};
+inline sl::Result HookedPclSetMarker(sl::PCLMarker marker, const sl::FrameToken& frame) {
+  if (const auto seen = g_framewarp_marker.load(std::memory_order_acquire)) seen(marker, static_cast<uint32_t>(frame));
+  const auto real = g_real_pcl_set_marker.load(std::memory_order_acquire);
+  return real != nullptr ? real(marker, frame) : sl::Result::eErrorNotInitialized;
+}
+// Before the game's Streamline shuts down (and unloads its plugins): NVIDIA's warp runtime is shut down and
+// unloaded first. It logs through the sinks Streamline gave NGX; at the game's exit, a sink of an unloaded plugin
+// ended the game (Cyberpunk 2077, 2026-12-13: a DEP fault called from nvngx_latewarp.dll).
+inline std::atomic<void (*)()> g_framewarp_sl_shutdown{nullptr};
+using SlShutdownFn = sl::Result (*)();
+inline SlShutdownFn g_real_sl_shutdown = nullptr;
+inline sl::Result HookedSlShutdown() {
+  if (const auto before = g_framewarp_sl_shutdown.load(std::memory_order_acquire)) before();
+  return g_real_sl_shutdown != nullptr ? g_real_sl_shutdown() : sl::Result::eErrorNotInitialized;
+}
 // 1.10.0 (force_fg.hpp): the game called slDLSSGSetOptions itself; the addon's forced calls are not the game's.
 inline std::atomic_bool g_game_set_options{false};
 inline thread_local bool g_force_fg_calling = false;
@@ -2025,6 +2049,7 @@ inline sl::Result HookedSetTag(const sl::ViewportHandle& viewport,
   if (g_real_set_tag == nullptr) return sl::Result::eErrorNotInitialized;
   RecordTagStates(tags, count);
   ::mfgunlock::nr::slguides::Observe(tags, count, command_buffer);  // 1.12.1 (D1, DLSS 5)
+  if (const auto warp = g_framewarp_tags.load(std::memory_order_acquire)) warp(tags, count, command_buffer, -1);  // 1.13.0
   inputdiag::ObserveTags(static_cast<uint32_t>(viewport), tags, count, false, 0,
                          static_cast<uint32_t>(g_format_api.load(
                              std::memory_order_relaxed)));
@@ -2040,6 +2065,8 @@ inline sl::Result HookedSetTagForFrame(const sl::FrameToken& frame,
   if (g_real_set_tag_for_frame == nullptr) return sl::Result::eErrorNotInitialized;
   RecordTagStates(tags, count);
   ::mfgunlock::nr::slguides::Observe(tags, count, command_buffer);  // 1.12.1 (D1, DLSS 5)
+  if (const auto warp = g_framewarp_tags.load(std::memory_order_acquire))  // 1.13.0
+    warp(tags, count, command_buffer, static_cast<int64_t>(static_cast<uint32_t>(frame)));
   inputdiag::ObserveTags(static_cast<uint32_t>(viewport), tags, count, true,
                          static_cast<uint32_t>(frame),
                          static_cast<uint32_t>(g_format_api.load(
@@ -2371,6 +2398,8 @@ inline sl::Result HookedSetConstants(const sl::Constants& values,
                                      const sl::ViewportHandle& viewport) {
   if (g_real_set_constants == nullptr) return sl::Result::eErrorNotInitialized;
   if (const auto step = g_live_switch_step.load(std::memory_order_acquire)) step();  // 1.12.2 (item 3)
+  if (const auto warp = g_framewarp_constants.load(std::memory_order_acquire))      // 1.13.0 (Frame Warp)
+    warp(values, static_cast<uint32_t>(frame));
   // 1.12.0 (DLSS 5): how the game's motion vectors scale to the screen and which way its depth runs,
   // for NR before frame generation (nr_runtime.hpp, upscaler::BeforeEvaluate).
   g_sl_mvec_scale_x.store(values.mvecScale.x, std::memory_order_relaxed);
@@ -3337,6 +3366,14 @@ inline sl::Result HookedGetFeatureFunction(sl::Feature feature, const char* func
                                            void*& function) {
   const sl::Result result = g_real_get_feature_function(feature, function_name, function);
   if (result != sl::Result::eOk || function_name == nullptr || function == nullptr) return result;
+  // 1.13.0 (Frame Warp): which frame the game simulates and presents.
+  if (feature == sl::kFeaturePCL && std::strcmp(function_name, "slPCLSetMarker") == 0 &&
+      g_framewarp_wanted.load(std::memory_order_relaxed) && function != reinterpret_cast<void*>(&HookedPclSetMarker)) {
+    g_real_pcl_set_marker.store(reinterpret_cast<PclSetMarkerFn>(function), std::memory_order_release);
+    function = reinterpret_cast<void*>(&HookedPclSetMarker);
+    reshade::log::message(reshade::log::level::info, "mfgunlock: Frame Warp: wrapped slPCLSetMarker.");
+    return result;
+  }
   if (feature == sl::kFeatureDLSS && std::strcmp(function_name, "slDLSSSetOptions") == 0 &&
       function != reinterpret_cast<void*>(&HookedDlssSetOptions)) {
     g_real_dlss_set_options.store(reinterpret_cast<DlssSetOptionsFn>(function),
@@ -3604,6 +3641,10 @@ inline void TryInstall() {
         {"slSetConstants", reinterpret_cast<void**>(&internal::g_real_set_constants),
          reinterpret_cast<void*>(&internal::HookedSetConstants)});
   }
+  // 1.13.0 (Frame Warp): its runtime goes before Streamline does.
+  if (internal::g_framewarp_wanted.load(std::memory_order_relaxed) && GetProcAddress(interposer, "slShutdown") != nullptr)
+    hooks.push_back({"slShutdown", reinterpret_cast<void**>(&internal::g_real_sl_shutdown),
+                     reinterpret_cast<void*>(&internal::HookedSlShutdown)});
   // 1.10.1 (plan item 2): Route A's Reflex needs the game's Present on Streamline's proxy.
   // 1.12.0 (DLSS 5): also for neural rendering before the game's frame generation.
   if ((g_force_fg_enabled.load(std::memory_order_relaxed) || internal::g_nr_wanted.load(std::memory_order_relaxed)) &&

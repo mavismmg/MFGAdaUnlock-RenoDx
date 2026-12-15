@@ -53,6 +53,13 @@ inline void SetEnabled(bool on) {
     adv::Current(option) = value;
 }
 inline std::atomic_bool g_registered{false};
+// 1.13.0: Frame Warp's latency, written by addon_framewarp.inl (included after this file) a present: how long after
+// the mouse its camera was read each frame turned was shown, as drawn (`before`) and as warped (`after`), averaged.
+struct WarpLatency {
+  std::atomic<float> before_ms{0}, after_ms{0};
+  std::atomic<uint64_t> tick{0};
+};
+inline WarpLatency g_warp_latency;
 void OnOverlay(reshade::api::effect_runtime* runtime);
 
 // Statistics, refreshed 4 times a second.
@@ -275,6 +282,15 @@ inline void OnOverlay(reshade::api::effect_runtime* runtime) {
       ImGui::TextUnformatted(line);
     }
     ImGui::TextDisabled("%s", method.c_str());
+    // 1.13.0: Frame Warp's latency in a turn, from the mouse read to the frame shown, as drawn and as warped; the
+    // last turn's for a few seconds after it.
+    if (GetTickCount64() - g_warp_latency.tick.load(std::memory_order_relaxed) < 5000) {
+      const float before = g_warp_latency.before_ms.load(std::memory_order_relaxed);
+      const float after = g_warp_latency.after_ms.load(std::memory_order_relaxed);
+      std::snprintf(line, sizeof(line), "Reflex 2 Frame Warp, turning: latency %.1f -> %.1f ms (-%.1f)", before, after,
+                    (std::max)(0.f, before - after));
+      ImGui::TextUnformatted(line);
+    }
     // 1.12.0 (DLSS 5): neural rendering's route, motion and cost while it runs.
     const auto& nr = mfgunlock::nr::g_status;
     if (nr.route.load(std::memory_order_relaxed) != 0) {
@@ -323,7 +339,7 @@ inline bool ShortcutPressed() {
   const bool down = (GetAsyncKeyState(key) & 0x8000) != 0;
   const bool pressed = down && !was_down;
   was_down = down;
-  if (!pressed) return false;
+  if (!pressed || adv::Capturing()) return false;
   DWORD owner = 0;
   GetWindowThreadProcessId(GetForegroundWindow(), &owner);
   if (owner != GetCurrentProcessId()) return false;

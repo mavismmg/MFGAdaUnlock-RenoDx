@@ -189,6 +189,9 @@
 #include "./blackwell.hpp"
 #include "./gpu_arch.hpp"
 #include "./fg_chain.hpp"
+#include <deque>
+#include "./frame_warp_input.hpp"    // 1.13.0 (Frame Warp)
+#include "./frame_warp_runtime.hpp"  // 1.13.0 (Frame Warp)
 
 // The addon_*.inl fragments below are parts of this file (plan 6.2-6.6).
 #define MFGUNLOCK_ADDON_FRAGMENTS
@@ -379,7 +382,18 @@ std::vector<std::string> ReadConfigArray(const char* section, const char* key) {
   return values;
 }
 
+// 1.13.0: the standalone loads its embedded add-on in its own DllMain when [MFGUNLOCK] EarlyLoad=1 is in its
+// ini (MFGUnlock-Core.ini, standalone_main.cpp). A LoadFromDllMain entry there named a file beside the game,
+// not the embedded add-on: the core loaded it at start, a stale copy with error 126 (Monster Hunter Wilds on an
+// RTX 2070, 2026-12-14), while the embedded one still came at device creation, after the game's slInit.
+bool InStandalone() { return mfgunlock::standalone::IsCoreModule(reshade::internal::get_reshade_module_handle()); }
+
 bool HasEarlyLoadEntry() {
+  if (InStandalone()) {
+    int early = 0;
+    reshade::get_config_value(nullptr, "MFGUNLOCK", "EarlyLoad", early);
+    return early != 0;
+  }
   const std::string self = SelfModuleFileName();
   for (const auto& entry : ReadConfigArray("ADDON", "LoadFromDllMain")) {
     const char* slash = std::strrchr(entry.c_str(), '\\');
@@ -395,6 +409,10 @@ bool HasEarlyLoadEntry() {
 
 bool EnsureEarlyLoadEntry() {
   if (HasEarlyLoadEntry()) return true;
+  if (InStandalone()) {
+    reshade::set_config_value(nullptr, "MFGUNLOCK", "EarlyLoad", 1);
+    return HasEarlyLoadEntry();
+  }
   auto values = ReadConfigArray("ADDON", "LoadFromDllMain");
   values.push_back(SelfModuleFileName());
   std::string serialized;
@@ -436,12 +454,6 @@ bool ReShadeIniWritable() {
 }
 void TryAutoEarlyLoad() {
   if (!mfgunlock::xmx::preada::Admitted() || HasEarlyLoadEntry()) return;
-  // 1.12.2 (item 4): the standalone has no ReShade.ini; its add-on loads at device creation.
-  if (mfgunlock::standalone::IsCoreModule(reshade::internal::get_reshade_module_handle())) {
-    reshade::log::message(reshade::log::level::warning,
-        "mfgunlock: RTX 20/30 in the standalone: the add-on loads at device creation, so games that call slInit before it keep DLSS Frame Generation locked. ReShade with the .addon64 and LoadFromDllMain covers those games.");
-    return;
-  }
   if (GetPrivateProfileIntW(L"DLSSG", L"AutoEarlyLoad", 1,
                             (mfgunlock::backend::Directory() / L"MFGAdaUnlock.ini").c_str()) == 0) {
     g_auto_early_load.store(static_cast<int>(AutoEarlyLoad::kTurnedOff), std::memory_order_release);
@@ -449,7 +461,14 @@ void TryAutoEarlyLoad() {
         "mfgunlock: RTX 20/30 without ADDON.LoadFromDllMain (automatic early loading is off in MFGAdaUnlock.ini); games that call slInit before normal addon loading keep DLSS Frame Generation locked.");
     return;
   }
-  if (ReShadeIniWritable() && EnsureEarlyLoadEntry()) {
+  // 1.13.0: the standalone has no ReShade.ini: its own ini (MFGUnlock-Core.ini) asks it to load early.
+  if (InStandalone() && EnsureEarlyLoadEntry()) {
+    g_auto_early_load.store(static_cast<int>(AutoEarlyLoad::kAdded), std::memory_order_release);
+    reshade::log::message(reshade::log::level::info,
+        "mfgunlock: RTX 20/30 in the standalone: set [MFGUNLOCK] EarlyLoad=1 in MFGUnlock-Core.ini, so the add-on loads before the game starts Streamline. It applies from the next start. [DLSSG] AutoEarlyLoad=0 in MFGAdaUnlock.ini turns this off.");
+    return;
+  }
+  if (!InStandalone() && ReShadeIniWritable() && EnsureEarlyLoadEntry()) {
     g_auto_early_load.store(static_cast<int>(AutoEarlyLoad::kAdded), std::memory_order_release);
     reshade::log::message(reshade::log::level::info,
         ("mfgunlock: RTX 20/30: added " + SelfModuleFileName() +
@@ -1090,6 +1109,7 @@ using mfgunlock::i18n::Str;
 using mfgunlock::i18n::T;
 #include "./perf_overlay.inl"  // 1.11.0 (O); before the panel, which draws its settings
 #include "./addon_dlss5.inl"   // 1.12.0 (DLSS 5); before the panel, which draws its page
+#include "./addon_framewarp.inl"  // 1.13.0 (Frame Warp); before the panel, which draws its section
 namespace panelwin { inline void DrawSettings(); }  // 1.12.2: the General page draws its section
 #include "./standalone_card.inl"  // 1.12.2 (item 4, stage 3): the Diagnostics page draws it
 #include "./addon_overlay.inl"
@@ -1554,7 +1574,7 @@ void LoadConfig() {
 extern "C" __declspec(dllexport) constexpr const char* NAME = "MFG Unlock";
 extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION =
 #if defined(MFGUNLOCK_NATIVE_XEMFG)
-    "MFG Unlock 1.12.2 - DLSS-G and XeMFG backends";
+    "MFG Unlock 1.13.0 - DLSS-G and XeMFG backends";
 #elif defined(MFGUNLOCK_DUAL_BACKEND)
     "Dual Backend Preview X1 - official 1.4.5 base; DLSS-G and XeMFG via OptiScaler; gameplay validation pending";
 #elif defined(MFGUNLOCK_RELEASE_1_4_5)
@@ -1851,6 +1871,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       perfosd::Register();  // 1.11.0 (O)
       panelwin::Register();  // 1.12.2 (item 4, stage 1)
       dlss5::Register();    // 1.12.0 (DLSS 5)
+      framewarp::Register();  // 1.13.0 (Frame Warp); after DLSS 5, so it warps NR's frame
       reshade::register_event<reshade::addon_event::finish_present>(OnFinishPresent);
       break;
     }
@@ -1879,6 +1900,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       perfosd::Unregister();
       panelwin::Unregister();
       dlss5::Unregister();
+      framewarp::Unregister();
       reshade::unregister_event<reshade::addon_event::init_command_queue>(OnInitCommandQueue);
       reshade::unregister_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
       reshade::unregister_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);

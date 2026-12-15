@@ -18,6 +18,20 @@
 >   `dxgi.dll` (or `winmm.dll`, `dinput8.dll`, `version.dll`). It has ReShade's core and MFG Unlock inside.
 
 > [!NOTE]
+> ### New in 1.13.0
+>
+> - **NVIDIA Reflex 2 Frame Warp (WIP, off by default):** each frame is turned to your latest mouse movement just
+>   before it is shown, also with frame generation, in Direct3D 12 games that use DLSS. Up to 20 ms less
+>   mouse-to-screen latency while turning (Cyberpunk 2077: about 37 → 17 ms). Needs NVIDIA's `nvngx_latewarp.dll`
+>   (not included; THE FINALS ships it). Tested in Cyberpunk 2077 and RESIDENT EVIL requiem only, with XeMFG
+>   DLSS-G. Quick turns can smear the screen's edges and around the weapon. Mouse and rotation only. Do not use it in online games with
+>   anti-cheat. See [docs/framewarp.md](docs/framewarp.md).
+> - **Shortcuts are set by pressing the key**, a **panel size** option for TVs, and the panel in **Russian**.
+> - **RTX 20/30 with the standalone** now load early by themselves, for games that start DLSS before the device.
+>
+> See the [1.13.0 release notes](docs/releases/1.13.0.md).
+
+> [!NOTE]
 > ### New in 1.12.2
 >
 > - **Floating panel:** MFG Unlock's own window over the game, outside ReShade's menu (**Ctrl+Home**),
@@ -598,6 +612,12 @@ Building the addon and the XeMFG backend. See [docs/architecture.md](docs/archit
 - Thanks to **JaviEM** for sharing reference code for switching the frame generation backend while the
   game runs, which shaped the live switch in 1.12.2. His code is GPL-3.0 and was used only as a
   reference; no code from it is included.
+- Frame Warp (1.13.0) builds on **chasmlol**'s [reflex2-framewarp-reshade](https://github.com/chasmlol/reflex2-framewarp-reshade)
+  (MIT), which first drove NVIDIA's Reflex 2 Frame Warp runtime from a ReShade add-on, for Cyberpunk 2077. MFG
+  Unlock's mouse calibration (a median of turn-per-count ratios with a trust score) follows it. The rest
+  (the camera taken from the game's Streamline calls, the learned world up, the check against the game's
+  clipToPrevClip, the generated frames told apart by DLSS-G's own frame index) is written for any game.
+  Thanks to chasmlol.
 - Special thanks to [mugensc](https://next.nexusmods.com/profile/mugensc) for the
   RenoDX DLSS5 compatibility testing and known-good runtime combination.
 - Special thanks to Artur from DLSS Enabler for the valuable debugging insights
