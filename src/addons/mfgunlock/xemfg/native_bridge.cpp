@@ -54,11 +54,12 @@ bool Hook(void* entry,void* replacement,void** original) {
   static std::recursive_mutex lock; std::lock_guard guard(lock);
   // Never while the XMX hooks patch (hook_lock.hpp): each suspends the other's threads.
   std::lock_guard transaction(mfgunlock::HookTransactionLock());
-  mfgunlock::ProcessHeapGuard heap;
   static std::set<void*> installed;
   lastHookFailure.clear();
   if(!entry) { lastHookFailure="null entry"; return false; }
   if(installed.contains(entry)) { if(!*original) lastHookFailure="installed earlier without a trampoline"; return *original!=nullptr; }
+  mfgunlock::ProcessHeapGuard heap;
+  if(!heap.locked) { lastHookFailure="the other threads could not be frozen with the heap free"; return false; }
   const auto init=MH_Initialize();
   if(init!=MH_OK && init!=MH_ERROR_ALREADY_INITIALIZED) { lastHookFailure=std::string("MH_Initialize ")+MH_StatusToString(init); return false; }
   if(const auto created=MH_CreateHook(entry,replacement,original); created!=MH_OK) {

@@ -175,6 +175,14 @@ inline bool Install(HMODULE module, const std::vector<HookItem>& hooks,
   for (const auto& [name, real, replacement] : hooks) *real = reinterpret_cast<void*>(GetProcAddress(module, name));
   std::lock_guard transaction(internal::transaction_lock);
   ProcessHeapGuard heap;
+  if (!heap.locked) {
+    clear_resolved();
+    std::stringstream s;
+    s << "mfgunlock::hook: the other threads could not be frozen with the heap free; not hooking "
+      << module_label << ".";
+    reshade::log::message(reshade::log::level::error, s.str().c_str());
+    return false;
+  }
   if (internal::detours.begin() != NO_ERROR) {
     clear_resolved();
     return false;
@@ -233,7 +241,7 @@ inline bool InstallOne(void** real, void* replacement) {
   if (JumpsIntoSelf(*real)) return false;
   std::lock_guard transaction(internal::transaction_lock);
   ProcessHeapGuard heap;
-  if (internal::detours.begin() != NO_ERROR) return false;
+  if (!heap.locked || internal::detours.begin() != NO_ERROR) return false;
   auto threads = internal::OpenOtherThreads();
   bool ok = threads.complete;
   for (HANDLE h : threads.handles) if (internal::detours.update(h) != NO_ERROR) ok = false;
