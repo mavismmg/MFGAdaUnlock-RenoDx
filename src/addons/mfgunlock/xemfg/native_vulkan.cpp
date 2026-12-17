@@ -217,7 +217,7 @@ __declspec(noinline) VkResult VKAPI_CALL Hook_vkCreateDevice(VkPhysicalDevice ph
     const VkAllocationCallbacks* allocator,VkDevice* output) {
   if(Passed(_ReturnAddress())) return original_vkCreateDevice(physical,info,allocator,output);
   Internal internal;
-  if(streamlineMode.load() && slvk::Active()) {
+  if(streamlineMode.load() && slvk::BeforeDevice(info)) {
     xess_vulkan::DeviceEditPtr edit;
     const VkDeviceCreateInfo* used=info;
     if(providerMode.load() && xess_vulkan::RuntimeFilesFound()) { edit=xess_vulkan::PrepareDevice(physical,info); used=xess_vulkan::EditedInfo(edit.get(),info); }
@@ -276,6 +276,7 @@ void ForgetDeviceImages(VkDevice device);
 __declspec(noinline) void VKAPI_CALL Hook_vkDestroyDevice(VkDevice device,const VkAllocationCallbacks* allocator) {
   if(!Passed(_ReturnAddress())) {
     Internal internal;
+    if(streamlineMode.load()) slvk::DeviceDestroying(device);
     xess_vulkan::DeviceDestroying(device);
     ForgetDeviceImages(device);
     VkDevice expected=device;

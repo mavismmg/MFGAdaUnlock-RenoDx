@@ -15,8 +15,10 @@
 #include <sl_helpers_vk.h>
 #include <nvsdk_ngx_vk.h>
 #include <nvsdk_ngx_params.h>
+#include "../sl_host.hpp"
 #include <DirectXMath.h>
 #include <windows.h>
+#include <psapi.h>
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -45,6 +47,9 @@ std::string Quote(const std::string& text) {
 }
 
 std::atomic<bool> active{};
+// 1.13.1: the D3D12 host has Streamline; the Vulkan host takes it if the game creates a Vulkan device that presents.
+std::atomic<bool> waitsForDevice{};
+std::atomic<bool> takenFromD3D12{};
 std::mutex reportLock;
 std::string report = "not started";
 void SetReport(const std::string& text) {
@@ -137,18 +142,14 @@ bool Wanted() noexcept {
 }
 bool Active() noexcept { return active.load(std::memory_order_acquire); }
 
-bool Start() noexcept {
-  // Once, and never waiting: slInit's DLSS-G plugin creates its own Vulkan instance to probe the driver, ReShade's
-  // layer runs the addon's create_device again inside it, and a std::call_once here deadlocked RDR2 at startup.
-  static std::atomic<int> phase{0};  // 0 not started, 1 starting, 2 done
-  int expected = 0;
-  if (!phase.compare_exchange_strong(expected, 1)) return Active();
-  struct Done { ~Done() { phase = 2; } } done;
+namespace {
+void Begin() {
   [] {
     try {
       if (!Wanted()) return;
+      const bool ours = slmodule::StartedByUs();
       // 1.10.1 (plan item 1): only a started Streamline (sl.common.dll mapped) is the game's.
-      if (slmodule::StartedByAnother()) { SetReport("the game has its own Streamline; not hosting"); return; }
+      if (!ours && slmodule::StartedByAnother()) { SetReport("the game has its own Streamline; not hosting"); return; }
       // ReShade's layer loads before a Vulkan game maps its own Streamline (DOOM: The Dark Ages ships it in
       // streamline\production\): a game that ships sl.interposer.dll is never hosted.
       {
@@ -179,6 +180,11 @@ bool Start() noexcept {
                       : "MFGUnlock-Streamline\\sl.interposer.dll or sl.dlss_g.dll is missing beside the game and the addon");
         return;
       }
+      if (ours)
+        if (!(takenFromD3D12 = slhost::HandOverToVulkan())) {
+          SetReport("MFG Unlock's Streamline is in use for D3D12; not hosting");
+          return;
+        }
       module = LoadLibraryExW((folder / L"sl.interposer.dll").c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
       if (!module) { SetReport("sl.interposer.dll did not load (" + std::to_string(GetLastError()) + ")"); return; }
       slmodule::HostLoaded(module);
@@ -216,6 +222,32 @@ bool Start() noexcept {
       SetReport("Streamline 2 started for Vulkan; waiting for the game's device");
     } catch (...) { SetReport("exception while starting Streamline"); }
   }();
+}
+}  // namespace
+
+bool Start() noexcept {
+  // Once, and never waiting: slInit's DLSS-G plugin creates its own Vulkan instance to probe the driver, ReShade's
+  // layer runs the addon's create_device again inside it, and a std::call_once here deadlocked RDR2 at startup.
+  static std::atomic<bool> started{false};
+  if (started.exchange(true)) return Active();
+  // That instance also comes from the D3D12 host's slInit. Streamline stays with D3D12 until the game creates a
+  // Vulkan device that presents: an instance alone is also what a D3D12 game makes to look at the GPU.
+  if (slmodule::StartedByUs()) {
+    waitsForDevice = true;
+    try { SetReport("MFG Unlock's Streamline started for a D3D12 device; it moves here if the game creates a Vulkan device"); } catch (...) {}
+  } else {
+    Begin();
+  }
+  return Active();
+}
+
+bool BeforeDevice(const VkDeviceCreateInfo* info) noexcept {
+  bool presents = false;
+  for (uint32_t i = 0; info && i < info->enabledExtensionCount; ++i)
+    presents = presents || !strcmp(info->ppEnabledExtensionNames[i], VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+  if (!presents) return false;
+  // Any other state of the D3D12 host (inside its slInit, failed, or in use by a D3D12 swap chain) stays as it is.
+  if (slhost::Current() == slhost::State::kReady && waitsForDevice.exchange(false)) Begin();
   return Active();
 }
 
@@ -289,6 +321,18 @@ DeviceEditPtr EditDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo* in
       }
       Raise(want12, sl::getVkPhysicalDeviceVulkan12Features(r.vkNumFeatures12, r.vkFeatures12));
       Raise(want13, sl::getVkPhysicalDeviceVulkan13Features(r.vkNumFeatures13, r.vkFeatures13));
+    }
+    // 1.13.1: Streamline's plugins work out NGX's Vulkan requirements while they load, for the API of that slInit:
+    // after the D3D12 host's they lack these, which the same files ask for when loaded for Vulkan.
+    if (takenFromD3D12.load()) {
+      for (const char* name : {VK_NV_OPTICAL_FLOW_EXTENSION_NAME, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME}) {
+        if (std::any_of(edit->extensions.begin(), edit->extensions.end(), [&](const char* e) { return !strcmp(e, name); })) continue;
+        if (!isSupported(name)) { skipped += std::string(skipped.empty() ? "" : ",") + name; continue; }
+        edit->extensions.push_back(name);
+        added += std::string(added.empty() ? "" : ",") + name;
+      }
+      want12.bufferDeviceAddress = VK_TRUE;
+      want13.synchronization2 = VK_TRUE;
     }
     // Features: raised in the game's own structures when it has them, else added at the head of its chain.
     for (auto* node = static_cast<const VkBaseInStructure*>(info->pNext); node; node = node->pNext) {
@@ -424,6 +468,34 @@ void DeviceCreated(DeviceEdit* edit, VkInstance instance, VkPhysicalDevice physi
     deviceReady = true;
     SetReport("the game's Vulkan device is Streamline's; waiting for its swap chain");
   } catch (...) { SetReport("exception at slSetVulkanInfo"); }
+}
+
+// Streamline must go before the device does: without slShutdown, sl.dlss_g cleaned up when the process ended, with
+// the destroyed device (access violation in nvoglv64 or sl.dlss_g at the game's exit). Its plugins stay mapped: the
+// addon keeps sl.dlss_g.dll for the process (module_session.hpp), and slShutdown alone would unmap the sl.common.dll
+// it still calls at exit. DLSS-G is turned off and its resources freed first: slShutdown with it on crashed in the driver.
+void DeviceDestroying(VkDevice device) noexcept {
+  if (!device || device != slDevice || !active.exchange(false)) return;
+  deviceReady = false;  // the game's calls go to the driver again; a later device of the game is not hosted
+  sl::DLSSGOptions off{};
+  off.mode = sl::DLSSGMode::eOff;
+  if (dlssgOptions) dlssgOptions(sl::ViewportHandle{0}, off);
+  if (const auto freeResources = reinterpret_cast<PFun_slFreeResources*>(GetProcAddress(module, "slFreeResources")))
+    freeResources(sl::kFeatureDLSS_G, sl::ViewportHandle{0});
+  HMODULE modules[1024];
+  DWORD bytes = 0;
+  if (EnumProcessModules(GetCurrentProcess(), modules, sizeof(modules), &bytes))
+    for (DWORD i = 0; i < bytes / sizeof(HMODULE) && i < std::size(modules); ++i) {
+      HMODULE kept{};  // the reference is kept; by its export, since downloaded plugins have other file names
+      if (GetProcAddress(modules[i], "slGetPluginFunction"))
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(modules[i]), &kept);
+    }
+  const auto shutdown = reinterpret_cast<PFun_slShutdown*>(GetProcAddress(module, "slShutdown"));
+  const sl::Result result = shutdown ? shutdown() : sl::Result::eErrorMissingOrInvalidAPI;
+  try {
+    SetReport(result == sl::Result::eOk ? "the game destroyed its Vulkan device; Streamline shut down"
+                                        : "slShutdown (Vulkan) failed (" + std::to_string(int(result)) + ")");
+  } catch (...) {}
 }
 
 // ------------------------------------------------------------- frames (as sl_host.hpp)
@@ -716,11 +788,12 @@ int PanelState() noexcept {
   // sl_host.hpp's State values, so the panel shows both hosts alike.
   enum { kOff, kWaiting, kGameStreamline, kMissingFiles, kFailed, kReady, kSwapChain, kGenerating };
   if (!Wanted()) return kOff;
+  if (waitsForDevice.load()) return kGameStreamline;  // the D3D12 host's status is the one to show
   std::string text;
   try { std::lock_guard guard(reportLock); text = report; } catch (...) { return kWaiting; }
   if (text.find("own Streamline") != std::string::npos) return kGameStreamline;
   if (text.find("missing") != std::string::npos) return kMissingFiles;
-  for (const char* bad : {"failed", "did not", "lacks", "exception", "no room", "no graphics", "gave no"})
+  for (const char* bad : {"failed", "did not", "lacks", "exception", "no room", "no graphics", "gave no", "not hosting"})
     if (text.find(bad) != std::string::npos) return kFailed;
   if (!Active()) return text == "not started" ? kWaiting : kFailed;
   if (!Routing() || !swapchainSeen.load()) return kReady;

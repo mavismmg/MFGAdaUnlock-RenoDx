@@ -31,6 +31,9 @@ inline bool StartedByAnother() {
   return GetModuleHandleW(L"sl.interposer.dll") != nullptr && GetModuleHandleW(L"sl.common.dll") != nullptr;
 }
 
+// 1.13.1: the Streamline that is started is one of our hosts', not the game's.
+inline bool StartedByUs() { return g_host.load(std::memory_order_acquire) != nullptr; }
+
 // Called by a host once its copy is loaded.
 inline void HostLoaded(HMODULE module) {
   const HMODULE before = GetModuleHandleW(L"sl.interposer.dll");

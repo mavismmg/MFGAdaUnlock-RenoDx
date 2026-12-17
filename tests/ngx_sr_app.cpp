@@ -19,6 +19,10 @@
 #include <sl.h>
 #include <nvsdk_ngx.h>
 #include <nvsdk_ngx_defs.h>
+#if __has_include(<vulkan/vulkan.h>)
+#include <vulkan/vulkan.h>
+#endif
+#include "assume_focus.hpp"
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -162,6 +166,8 @@ int main(int argc, char** argv) {
   bool windowed = false;
   bool allocate = false;
   bool debug = false;
+  bool assume = false;
+  bool vulkan_probe = false;  // 1.13.1: a Vulkan instance comes and goes between the device and the swap chain
   int sl_mode = 0;
   bool sl_factory = false;  // 1.11.0 (R4): the swap chain on the hosted Streamline's factory, as RenoDX DLSS does
   UINT chain_flags = 0;  // --waitable 0x40, --tearing 0x800 (games' usual flags)
@@ -173,6 +179,8 @@ int main(int argc, char** argv) {
     else if (a == "--height" && i + 1 < argc) height = static_cast<UINT>(std::stoul(argv[++i]));
     else if (a == "--windowed") windowed = true;
     else if (a == "--verbose") g_verbose = true;
+    else if (a == "--assume-focus") assume = true;
+    else if (a == "--vulkan-probe") vulkan_probe = true;
     else if (a == "--allocate-params") allocate = true;
     else if (a == "--d3d-debug") debug = true;
     else if (a == "--sl") sl_mode = 1;
@@ -198,7 +206,8 @@ int main(int argc, char** argv) {
   AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE);
   HWND window = CreateWindowW(wc.lpszClassName, L"NGX DLSS SR app", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 40, 40,
                               rect.right - rect.left, rect.bottom - rect.top, nullptr, nullptr, wc.hInstance, nullptr);
-  TakeFocus(window);
+  if (!assume) TakeFocus(window);
+  else if (!assume_focus::Install(window)) Fail("--assume-focus");
 
   if (debug) {
     ComPtr<ID3D12Debug> layer;
@@ -228,6 +237,21 @@ int main(int argc, char** argv) {
         std::printf("ngx_sr_app: D3D12 %s\n", m->pDescription);
     }
   };
+
+  if (vulkan_probe) {
+#if __has_include(<vulkan/vulkan.h>)
+    const HMODULE loader = LoadLibraryW(L"vulkan-1.dll");
+    const auto make = loader ? reinterpret_cast<PFN_vkCreateInstance>(GetProcAddress(loader, "vkCreateInstance")) : nullptr;
+    const auto destroy = loader ? reinterpret_cast<PFN_vkDestroyInstance>(GetProcAddress(loader, "vkDestroyInstance")) : nullptr;
+    VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    VkInstance instance = VK_NULL_HANDLE;
+    if (!make || !destroy || make(&info, nullptr, &instance) != VK_SUCCESS) Fail("--vulkan-probe", 0, 77);
+    destroy(instance, nullptr);
+    Step("Vulkan probe instance came and went");
+#else
+    Fail("--vulkan-probe: built without the Vulkan headers", 0, 77);
+#endif
+  }
 
   DXGI_SWAP_CHAIN_DESC1 sc{};
   sc.Width = width;
@@ -425,7 +449,7 @@ int main(int argc, char** argv) {
       TranslateMessage(&msg);
       DispatchMessageW(&msg);
     }
-    if (frames % 120 == 0) TakeFocus(window);
+    if (frames % 120 == 0 && !assume) TakeFocus(window);
     if (waitable) WaitForSingleObjectEx(waitable, 1000, TRUE);
     Check(allocator->Reset(), "allocator reset");
     Check(list->Reset(allocator.Get(), pso.Get()), "list reset");

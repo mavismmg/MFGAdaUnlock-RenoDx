@@ -100,6 +100,10 @@ inline std::atomic<void (*)()> on_game_frame{nullptr};
 inline std::atomic<void (*)(IDXGISwapChain*, ID3D12CommandQueue*)> on_game_frame_nr{nullptr};
 inline ID3D12CommandQueue* game_queue = nullptr;  // kept for the process
 inline std::atomic_bool options_on{false};
+// 1.13.1: who uses the Streamline OnDevice started: nobody yet, the game's D3D12 swap chain (AttachDevice),
+// or the Vulkan host (HandOverToVulkan). Decided once.
+enum : int { kFree = 0, kUsedByD3D12, kGivenToVulkan };
+inline std::atomic<int> user{kFree};
 inline IDXGIFactory2* proxy_factory = nullptr;  // kept alive with the swap chain
 inline ID3D12Device* game_device = nullptr;
 inline bool above_reshade = false;
@@ -216,6 +220,7 @@ inline ID3D12Device* GameDevice(ID3D12Device* native) {
 inline bool AttachDevice(IUnknown* queue) {
   static bool attached = false;
   if (attached) return true;
+  if (int expected = kFree; !user.compare_exchange_strong(expected, kUsedByD3D12)) return false;
   attached = true;
   // The device of the queue the swap chain presents with, not the first one
   // the game created: RDR2 creates and destroys a device before its real one,
@@ -474,7 +479,8 @@ inline void OnDevice(ID3D12Device* device) {
   // game's. Shadow of the Tomb Raider had an interposer mapped by RenoDX's DLSS addon, never started.
   if (slmodule::StartedByAnother()) {
     state = State::kGameStreamline;
-    SetReport("the game has its own Streamline; not hosting");
+    SetReport(slmodule::StartedByUs() ? "Streamline already runs for the game's Vulkan device; not hosting for D3D12"
+                                      : "the game has its own Streamline; not hosting");
     return;
   }
   // 1.12.2 (item 5): [DLSSG] StreamlineFolder, the exe's, the addon's or a launcher's folder (sllocation).
@@ -549,6 +555,23 @@ inline void OnDevice(ID3D12Device* device) {
   // XeFG's UI composition (uiComposition=1) left XMX's frames uninterpolated in KCD2; it stays opt-in
   // ([DLSSG] XmxUiComposition=1), and the HUD-less color is tagged for NVIDIA's generator alone.
   SetReport("Streamline 2 started; the game's device goes to it when the game creates its swap chain");
+}
+
+// 1.13.1: RDR2 in Vulkan creates a D3D12 device first, to look at the GPU. The standalone sees it (it is the
+// game's dxgi/winmm), OnDevice starts Streamline for D3D12, and the Vulkan host took that Streamline for the
+// game's own: no generated frames. Streamline only settles on an API when it gets a device (slSetD3DDevice or
+// slSetVulkanInfo -> initializePlugins), and until then a second slInit is accepted (loadPlugins: "already loaded
+// everything"), so the Vulkan host goes on with it as it is. Not shut down and started again: the addon keeps
+// sl.dlss_g.dll mapped for the process (module_session.hpp), and a plugin that stays mapped does not start twice.
+// Called when the game creates a Vulkan device that presents; a D3D12 game that only looks at Vulkan keeps its
+// host. False when the game's D3D12 swap chain has it, or it never started.
+inline bool HandOverToVulkan() {
+  using namespace internal;
+  if (Current() != State::kReady) return false;
+  if (int expected = kFree; !user.compare_exchange_strong(expected, kGivenToVulkan)) return false;
+  state = State::kWaiting;
+  SetReport("the game uses Vulkan: Streamline goes to its Vulkan device");
+  return true;
 }
 
 // ------------------------------------------------------------------ frames

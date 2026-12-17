@@ -720,4 +720,13 @@ if(EXISTS "${XEMFG_VULKAN_HEADERS}/vulkan/vulkan.h" AND EXISTS "${XEMFG_XVK_PROG
   add_executable(xemfg_vulkan_queue_tests "${CMAKE_SOURCE_DIR}/xemfg_vulkan_queue_tests.cpp")
   set_target_properties(xemfg_vulkan_queue_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
   add_test(NAME xemfg_vulkan_queue COMMAND xemfg_vulkan_queue_tests)
+  # 1.13.1: a Vulkan game with DLSS SR only that looks at the GPU through D3D12 first (RDR2).
+  add_executable(ngx_sr_vk_app "${CMAKE_SOURCE_DIR}/ngx_sr_vk_app.cpp")
+  target_compile_definitions(ngx_sr_vk_app PRIVATE NOMINMAX UNICODE _UNICODE)
+  target_include_directories(ngx_sr_vk_app PRIVATE "${XEMFG_VULKAN_HEADERS}"
+    "${RENODX_SOURCE_DIR}/external/Streamline/include"
+    "${RENODX_SOURCE_DIR}/external/Streamline/external/ngx-sdk/include")
+  target_compile_features(ngx_sr_vk_app PRIVATE cxx_std_20)
+  target_link_libraries(ngx_sr_vk_app PRIVATE d3d12 dxgi dxguid user32 advapi32 winmm)
+  target_include_directories(ngx_sr_app PRIVATE "${XEMFG_VULKAN_HEADERS}")  # --vulkan-probe
 endif()
