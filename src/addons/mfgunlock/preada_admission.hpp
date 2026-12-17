@@ -181,27 +181,34 @@ inline int __cdecl HookedArchInfo(void* gpu, ArchInfo* info) {
 // may_load: only outside the loader lock. From a loader callback the hook goes
 // in only once nvapi64.dll is already mapped; the loadhook calls again when
 // it maps. 1.10.0: no longer once-only, so that retry can happen.
+// 1.13.0 (bug report, RTX 3070): LoadLibraryExW notifies the loadhook on this
+// same thread, which calls back here through OnNvapiLoaded. SRW locks are not
+// recursive, so loading nvapi64.dll while holding g_arch_lock hung slInit.
+// The module is now resolved before the lock and the state checked again
+// under it, after any nested installer ran.
 inline SRWLOCK g_arch_lock = SRWLOCK_INIT;
-inline bool g_arch_tried_with_load = false;
+inline std::atomic_bool g_arch_tried_with_load{false};
 inline void EnsureArchHook(bool may_load = true) {
-  if (g_arch_hooked.load(std::memory_order_acquire)) return;
-  AcquireSRWLockExclusive(&g_arch_lock);
-  struct Unlock {
-    ~Unlock() { ReleaseSRWLockExclusive(&g_arch_lock); }
-  } unlock;
-  if (g_arch_hooked.load(std::memory_order_relaxed) || g_arch_tried_with_load) return;
+  if (g_arch_hooked.load(std::memory_order_acquire) ||
+      g_arch_tried_with_load.load(std::memory_order_acquire)) return;
   HMODULE nvapi = GetModuleHandleW(L"nvapi64.dll");
   if (nvapi == nullptr) {
     if (!may_load) return;  // the loadhook retries when nvapi64.dll maps
     nvapi = LoadLibraryExW(L"nvapi64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
   }
-  if (may_load) g_arch_tried_with_load = true;
+  AcquireSRWLockExclusive(&g_arch_lock);
+  struct Unlock {
+    ~Unlock() { ReleaseSRWLockExclusive(&g_arch_lock); }
+  } unlock;
+  if (g_arch_hooked.load(std::memory_order_relaxed) ||
+      g_arch_tried_with_load.load(std::memory_order_relaxed)) return;
+  if (may_load) g_arch_tried_with_load.store(true, std::memory_order_release);
   using QueryFn = void*(__cdecl*)(uint32_t);
   const auto query = nvapi ? reinterpret_cast<QueryFn>(GetProcAddress(nvapi, "nvapi_QueryInterface")) : nullptr;
   void* target = query ? query(0xd8265d24) : nullptr;  // NvAPI_GPU_GetArchInfo
   if (target == nullptr) {
     if (nvapi != nullptr) {
-      g_arch_tried_with_load = true;
+      g_arch_tried_with_load.store(true, std::memory_order_release);
       Log("NVAPI architecture query not found; admission relies on the other answers", true);
     }
     return;
@@ -211,7 +218,7 @@ inline void EnsureArchHook(bool may_load = true) {
     g_arch_hooked.store(true, std::memory_order_release);
     Log("NVAPI architecture hook installed");
   } else {
-    g_arch_tried_with_load = true;
+    g_arch_tried_with_load.store(true, std::memory_order_release);
     Log("NVAPI architecture hook failed", true);
   }
 }

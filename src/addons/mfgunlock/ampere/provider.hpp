@@ -702,8 +702,13 @@ inline bool PrepareProviderImpl(HMODULE module,
   // selection when the same structural contract exists at different RVAs.
   endpoint::StructuralPlan endpoint_plan;
   std::string endpoint_reason;
-  const bool turing_endpoint = profile->architecture == Architecture::kTuring &&
-      FindTuringEndpointPlan(module, endpoint_plan, endpoint_reason);
+  // 1.13.0 (bug report, RTX 3070, driver 621.01): Ampere too. The driver
+  // refused the retargeted native networks (NvAPI_D3D12_CreateCuModule -1,
+  // then bad00002) and NVIDIA's runtime evaluated an empty network slot.
+  const bool ptx_wanted = profile->architecture == Architecture::kTuring ||
+                          profile->architecture == Architecture::kAmpere;
+  const bool ptx_endpoint = ptx_wanted && FindTuringEndpointPlan(module, endpoint_plan, endpoint_reason);
+  if (ptx_wanted && !ptx_endpoint) Log("PTX endpoint plan unavailable: " + endpoint_reason, true);
 
   struct Block {
     unsigned char* address;
@@ -800,21 +805,21 @@ inline bool PrepareProviderImpl(HMODULE module,
         exact_inventory = false;
     }
   }
-  if (turing_endpoint) {
+  if (ptx_endpoint) {
     for (const auto& payload : endpoint_plan.payloads) {
       const auto found = std::find_if(blocks.begin(), blocks.end(), [&](const Block& block) {
         return block.address == image.base + payload.rva;
       });
       if (found == blocks.end() || found->before.size() != payload.bytes ||
           (!found->external && found->after.size() != payload.bytes) ||
-          !endpoint::structural::PtxHasEntry(found->after,75,payload.entry_name))
-        return reject("Turing endpoint requires every referenced network payload in SM75");
+          !endpoint::structural::PtxHasEntry(found->after,profile->target_sm,payload.entry_name))
+        return reject("PTX endpoint requires all network payloads for the selected SM");
     }
   }
   internal::Provider candidate{module, {}, false, 0, 0, identity, path, {}, profile->architecture};
   candidate.exact_inventory = exact_inventory;
-  candidate.endpoint_selected = turing_endpoint;
-  if (turing_endpoint) {
+  candidate.endpoint_selected = ptx_endpoint;
+  if (ptx_endpoint) {
     candidate.endpoint_selectors.assign(endpoint_plan.selectors.begin(),endpoint_plan.selectors.end());
     candidate.endpoint_loaders.assign(endpoint_plan.loaders.begin(),endpoint_plan.loaders.end());
     candidate.endpoint_payloads = endpoint_plan.payloads.size();
@@ -865,12 +870,12 @@ inline bool PrepareProviderImpl(HMODULE module,
       }
     }
   }
-  if (turing_endpoint) {
+  if (ptx_endpoint) {
     for(const auto& witness:endpoint_plan.witnesses)
       if(!internal::IsReadable(image.base+witness.rva,witness.bytes.size(),module))
-        return reject("Turing endpoint: host witness became unreadable");
+        return reject("PTX endpoint: host witness became unreadable");
     if(!internal::IsCurrent(module,identity)||!endpoint::WitnessesMatch({image.base,image.bytes},endpoint_plan))
-      return reject("Turing endpoint: host witnesses changed before commit");
+      return reject("PTX endpoint: host witnesses changed before commit");
     // Select the existing PTX classes with the plan's branch semantics.
     // Native loader cubins bypass fatbin retargeting. Publish a redirect only
     // with every referenced network payload prepared for SM75.
@@ -944,8 +949,8 @@ inline bool PrepareProviderImpl(HMODULE module,
       : "ProviderProfile structural trial PATCHABLE (no registry requirement; target preparation committed; GPU execution not yet observed)");
   if (!saved.overflow_storage.empty())
     Log("SM75StorageT2: retained out-of-line payloads=" + std::to_string(saved.overflow_storage.size()));
-  if (turing_endpoint)
-    Log(std::string("TuringEndpointSM75: selected=1 family=") + endpoint::FamilyName(endpoint_plan.family) +
+  if (ptx_endpoint)
+    Log(std::string("PTX endpoint selected=1 family=") + endpoint::FamilyName(endpoint_plan.family) +
         " network0=" + std::to_string(endpoint_plan.network_counts[0]) +
         " network1=" + std::to_string(endpoint_plan.network_counts[1]) +
         " payloads=" + std::to_string(endpoint_plan.payloads.size()));
