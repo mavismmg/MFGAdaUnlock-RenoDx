@@ -618,7 +618,7 @@ Building the addon and the XeMFG backend. See [docs/architecture.md](docs/archit
   (the camera taken from the game's Streamline calls, the learned world up, the check against the game's
   clipToPrevClip, the generated frames told apart by DLSS-G's own frame index) is written for any game.
   Thanks to chasmlol.
-- Thanks to **Edward** for the RTX 30 fix in 1.13.0: with recent drivers, NVIDIA's frame generation crashed on
+- Thanks to **Edward** for the RTX 30 fix in 1.13.1: with recent drivers, NVIDIA's frame generation crashed on
   RTX 30 cards, and his patch moved them to the networks the driver builds from NVIDIA's portable code.
 - Special thanks to [mugensc](https://next.nexusmods.com/profile/mugensc) for the
   RenoDX DLSS5 compatibility testing and known-good runtime combination.
