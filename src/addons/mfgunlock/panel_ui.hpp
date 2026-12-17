@@ -827,7 +827,11 @@ inline void LanguageSelector() {
 }
 // 1.10.0 (panel reformulation): the add-on at the left (name and version, the author below,
 // smaller), its actions at the right (language, GitHub), one hint line under both.
+#if defined(MFGUNLOCK_BUILD_LABEL)  // a tester build (xemfg/CMakeLists.txt)
+inline constexpr const char* kVersion=MFGUNLOCK_BUILD_LABEL;
+#else
 inline constexpr const char* kVersion="1.13.0";
+#endif
 inline constexpr const char* kAuthorLine="by mavismmg \xc2\xb7 monet \xc2\xb7 ayase \xc2\xb7 woni";
 inline void Footer(const char* /*note: one hint line now covers restarts*/=nullptr) {
   if(FloatingStyle()) return;  // the floating window has its own footer (panel_window.inl)

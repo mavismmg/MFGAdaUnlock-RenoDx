@@ -89,6 +89,12 @@ add_dependencies(mfgunlock_native_xemfg mfgunlock_panel_shaders)
 target_compile_definitions(mfgunlock_native_xemfg PRIVATE
   $<TARGET_PROPERTY:mfgunlock_release_1_4_5,COMPILE_DEFINITIONS>
   MFGUNLOCK_DUAL_BACKEND MFGUNLOCK_NATIVE_XEMFG UNICODE _UNICODE)
+# 1.13.1: a tester build names itself in the log, the panel and the report. Empty for a release
+# (tools/Prepare-Release.ps1 refuses one with a label).
+set(MFGUNLOCK_BUILD_LABEL "" CACHE STRING "Test build label, for example 1.13.1-test2; empty for a release")
+if(MFGUNLOCK_BUILD_LABEL)
+  target_compile_definitions(mfgunlock_native_xemfg PRIVATE "MFGUNLOCK_BUILD_LABEL=\"${MFGUNLOCK_BUILD_LABEL}\"")
+endif()
 target_compile_options(mfgunlock_native_xemfg PRIVATE /bigobj /utf-8 $<$<COMPILE_LANGUAGE:CXX>:/Zi>)
 target_include_directories(mfgunlock_native_xemfg PRIVATE vendor
   "${RENODX_SOURCE_DIR}/external/Streamline/external/ngx-sdk/include"

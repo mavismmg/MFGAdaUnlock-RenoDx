@@ -2021,6 +2021,9 @@ void DrawPanel(reshade::api::effect_runtime* runtime, bool window) {
   const char* xmx_waiting=xmx_bypassed?T(Str::kNvidiaIsGenerating_0bf6):xmx_report.evaluating?T(Str::kWaitingForFrames_9c2f):T(Str::kPausedOrOffInThe_52c7);
   const auto xmx_support_report=[&] {
     std::string report="MFG Unlock 1.13.0\nmethod=";
+#if defined(MFGUNLOCK_BUILD_LABEL)
+    report.insert(0,"Test build " MFGUNLOCK_BUILD_LABEL "\n");
+#endif
     report+=xmx_selected?"XeMFG DLSS-G":"DLSS-G";
     report+=std::string("\nrenderer=")+RenderApiName(render_api)+"\nstatus="+player_state;
     if(xmx_selected) {

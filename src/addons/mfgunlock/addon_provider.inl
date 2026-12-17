@@ -160,6 +160,35 @@ void NoteNvidiaFgRelease(const NVSDK_NGX_Handle* handle) {
   g_nvidia_fg_live.store(static_cast<int>(g_nvidia_fg_handles.size()), std::memory_order_release);
   ReleaseSRWLockExclusive(&g_nvidia_fg_lock);
 }
+// 1.13.1 (RTX 20/30): what NVIDIA's generator does there, in the log. The line before the first evaluation
+// tells a crash inside it (RTX 3070, 2026-12-16: the feature was created, then its first evaluation crashed)
+// from one elsewhere; then a count every 10 s. Evaluations recorded, not frames seen on the display.
+void LogPreAdaFgEvaluate(bool before, NVSDK_NGX_Result result) {
+  static std::atomic_bool started{false}, finished{false};
+  static std::atomic<uint64_t> ok{0}, failed{0}, last{0};
+  if (before) {
+    if (!started.exchange(true, std::memory_order_relaxed))
+      reshade::log::message(reshade::log::level::info,
+                            "mfgunlock: pre-Ada NVIDIA's frame generation: first evaluation starting");
+    return;
+  }
+  (NgxFailed(result) ? failed : ok).fetch_add(1, std::memory_order_relaxed);
+  const uint64_t now = GetTickCount64();
+  char text[200];
+  if (!finished.exchange(true, std::memory_order_relaxed)) {
+    last.store(now, std::memory_order_relaxed);
+    snprintf(text, sizeof(text), "mfgunlock: pre-Ada NVIDIA's frame generation: first evaluation returned 0x%x",
+             static_cast<unsigned>(result));
+  } else {
+    uint64_t previous = last.load(std::memory_order_relaxed);
+    if (previous == 0 || now < previous + 10000 || !last.compare_exchange_strong(previous, now, std::memory_order_relaxed)) return;
+    const uint64_t good = ok.exchange(0, std::memory_order_relaxed), bad = failed.exchange(0, std::memory_order_relaxed);
+    snprintf(text, sizeof(text),
+             "mfgunlock: pre-Ada NVIDIA's frame generation: %llu evaluations succeeded, %llu failed in %.1f s",
+             static_cast<unsigned long long>(good), static_cast<unsigned long long>(bad), double(now - previous) / 1000.0);
+  }
+  reshade::log::message(NgxFailed(result) ? reshade::log::level::warning : reshade::log::level::info, text);
+}
 NVSDK_NGX_Handle* XmxHandle() { return reinterpret_cast<NVSDK_NGX_Handle*>(&g_xmx_handle_storage); }
 std::atomic<int> g_xmx_handles_live{0}, g_xmx_handles_created{0};
 using NgxEvaluateFn = NVSDK_NGX_Result(NVSDK_CONV*)(ID3D12GraphicsCommandList*, const NVSDK_NGX_Handle*,
@@ -170,6 +199,11 @@ using NgxReleaseFn = NVSDK_NGX_Result(NVSDK_CONV*)(NVSDK_NGX_Handle*);
 bool FrameWarpOrNrWanted() {
   return mfgunlock::framecount::internal::g_nr_wanted.load(std::memory_order_relaxed) ||
          mfgunlock::framecount::internal::g_framewarp_wanted.load(std::memory_order_relaxed);
+}
+// Who needs the Evaluate and Release hooks. 1.13.1: RTX 20/30 too, to say whether NVIDIA's generator runs.
+bool CoreHooksWanted() {
+  return XmxSkipsNvidiaFeature() || LiveSwitchWanted() || mfgunlock::slhost::Wanted() || FrameWarpOrNrWanted() ||
+         mfgunlock::xmx::preada::Admitted();
 }
 std::atomic<void (*)(ID3D12GraphicsCommandList*, const NVSDK_NGX_Parameter*)> g_framewarp_fg_evaluated{nullptr};
 // _nvngx.dll exports no EvaluateFeature_C (driver 6xx), so only these two.
@@ -195,8 +229,13 @@ NVSDK_NGX_Result NVSDK_CONV HookedCoreEvaluate(ID3D12GraphicsCommandList* list, 
     return result;
   }
   if (real == nullptr) return NVSDK_NGX_Result_Fail;
+  const bool nvidia_fg = IsNvidiaFg(handle);
+  const bool pre_ada_fg = nvidia_fg && mfgunlock::xmx::preada::Admitted() &&
+                          !mfgunlock::xmx::generator::Enabled();  // 1.13.1
+  if (pre_ada_fg) LogPreAdaFgEvaluate(true, NVSDK_NGX_Result_Success);
   const NVSDK_NGX_Result result = real(list, handle, params, callback);
-  if (!NgxFailed(result) && IsNvidiaFg(handle)) {  // 1.12.2 (item 3)
+  if (pre_ada_fg) LogPreAdaFgEvaluate(false, result);
+  if (!NgxFailed(result) && nvidia_fg) {  // 1.12.2 (item 3)
     g_nvidia_fg_evaluated_ms.store(GetTickCount64(), std::memory_order_release);
     if (const auto warp = g_framewarp_fg_evaluated.load(std::memory_order_acquire)) warp(list, params);  // 1.13.0
   }
@@ -257,6 +296,9 @@ NVSDK_NGX_Result NVSDK_CONV HookedCreateFeature(ID3D12GraphicsCommandList* list,
     mfgunlock::ampere::provider::g_create_seen.store(true, std::memory_order_release);
     const NVSDK_NGX_Result result = g_real_create_feature(list, feature, parameters, handle);
     mfgunlock::xmx::preada::ObserveCreate(result);
+    // 1.13.1: this return skipped it, so NVIDIA's generated frames were never recognized on RTX 20/30:
+    // Frame Warp took each for a real frame.
+    if (!NgxFailed(result) && handle != nullptr) NoteNvidiaFgCreate(*handle);
     return result;
   }
   if (feature == NVSDK_NGX_Feature_SuperSampling && parameters != nullptr &&
@@ -336,8 +378,7 @@ void TryInstallPresetHook() {
     for (const char* export_name : {"NVSDK_NGX_D3D12_CreateFeature", "NVSDK_NGX_D3D12_EvaluateFeature"})
       NoteForeignNgxHook(mod, export_name);
     // The XMX handle's Evaluate and Release first, so CreateFeature never hands it out unrouted.
-    if ((XmxSkipsNvidiaFeature() || LiveSwitchWanted() || mfgunlock::slhost::Wanted() ||
-         FrameWarpOrNrWanted()) &&
+    if (CoreHooksWanted() &&
         !g_xmx_core_hooks_installed.load(std::memory_order_relaxed) &&
         mfgunlock::hook::InstallGeneration(mod, kXmxCoreHooks, narrow))
       g_xmx_core_hooks_installed.store(true, std::memory_order_release);
@@ -367,8 +408,7 @@ void CheckNgxHooksStillInstalled() {
     NoteForeignNgxHook(g_ngx_hooked_module, export_name);
   if (g_xmx_core_hooks_installed.load(std::memory_order_acquire)) {
     mfgunlock::hook::Reinstall(g_ngx_hooked_module, kXmxCoreHooks, label);
-  } else if (XmxSkipsNvidiaFeature() || LiveSwitchWanted() || mfgunlock::slhost::Wanted() ||
-             FrameWarpOrNrWanted()) {
+  } else if (CoreHooksWanted()) {
     // 1.12.0: the evaluation hooks did not go in with CreateFeature's (another mod, DLSS5 NR in TLOU2,
     // re-hooks NGX at the same time): again, once a second, until they do.
     if (mfgunlock::hook::InstallGeneration(g_ngx_hooked_module, kXmxCoreHooks, label))

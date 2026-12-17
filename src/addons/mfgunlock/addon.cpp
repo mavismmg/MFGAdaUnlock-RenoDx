@@ -1740,6 +1740,9 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
                                      : "mfgunlock: DLSS-G backend (saved backend preference invalid; DLSS-G used); normal addon loading")
               : (HasEarlyLoadEntry() ? "mfgunlock: DLSS-G backend; loaded from ReShade DllMain"
                                      : "mfgunlock: DLSS-G backend; normal addon loading"));
+#if defined(MFGUNLOCK_BUILD_LABEL)
+      reshade::log::message(reshade::log::level::info, "mfgunlock: build " MFGUNLOCK_BUILD_LABEL " (test build, not a release)");
+#endif
       LoadConfig();
       standalonecard::Startup();  // 1.12.2 (item 4, stage 3)
       g_is_star_wars_outlaws = CurrentProcessNameIs(L"Outlaws.exe");
