@@ -1632,7 +1632,14 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
             mfgunlock::sllocation::Ours().folder.wstring();  // 1.12.2 (item 5): wherever it was found
       }
       // 1.10.0 (dashdogy B1): opt-in crash record and dump (crash_record.hpp).
+#if defined(MFGUNLOCK_BUILD_LABEL)
+      // 1.13.1: a tester build records crashes unless [Diagnostics] CrashDump=0: the Frame Warp crash on an
+      // RTX 3050 (Miles Morales) ended the log in silence, with nothing to say where.
+      if (GetPrivateProfileIntW(L"Diagnostics", L"CrashDump", 1,
+                                (mfgunlock::backend::Directory() / L"MFGAdaUnlock.ini").c_str()) != 0)
+#else
       if (mfgunlock::crash::Enabled(mfgunlock::backend::Directory() / L"MFGAdaUnlock.ini"))
+#endif
         mfgunlock::crash::Install(mfgunlock::backend::Directory());
       // 1.10.0: Streamline's own log, before the game can call slInit. Every
       // ReShade startup copy runs this; the second finds the variables set.

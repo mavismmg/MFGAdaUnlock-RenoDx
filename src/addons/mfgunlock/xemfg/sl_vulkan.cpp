@@ -143,16 +143,50 @@ bool Wanted() noexcept {
 bool Active() noexcept { return active.load(std::memory_order_acquire); }
 
 namespace {
-void Begin() {
-  [] {
+std::string Utf8(const std::wstring& text) {
+  const int n = WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+  std::string out(n > 0 ? n : 0, '\0');
+  if (n > 0) WideCharToMultiByte(CP_UTF8, 0, text.c_str(), static_cast<int>(text.size()), out.data(), n, nullptr, nullptr);
+  return out;
+}
+
+// 1.13.1: a sl.interposer.dll mapped in the process that is not MFG Unlock's (its host's module or its folder).
+bool ForeignInterposerLoaded() {
+  HMODULE modules[1024]{};
+  DWORD bytes = 0;
+  if (!EnumProcessModules(GetCurrentProcess(), modules, sizeof(modules), &bytes)) return false;
+  const DWORD count = (std::min)(static_cast<DWORD>(bytes / sizeof(HMODULE)), static_cast<DWORD>(std::size(modules)));
+  for (DWORD i = 0; i < count; ++i) {
+    wchar_t path[MAX_PATH]{};
+    if (!GetModuleFileNameW(modules[i], path, MAX_PATH)) continue;
+    const wchar_t* leaf = wcsrchr(path, L'\\');
+    leaf = leaf ? leaf + 1 : path;
+    if (_wcsicmp(leaf, L"sl.interposer.dll") != 0) continue;
+    if (modules[i] == module || sllocation::InOurFolder(path)) continue;
+    std::wstring lower = path;
+    for (auto& c : lower) c = static_cast<wchar_t>(towlower(c));
+    if (lower.find(L"\\mfgunlock-streamline\\") != std::wstring::npos) continue;
+    return true;
+  }
+  return false;
+}
+
+// `atDevice`: called when the game creates its Vulkan device, Streamline handed over from the D3D12 host.
+void Begin(bool atDevice) {
+  [atDevice] {
     try {
       if (!Wanted()) return;
       const bool ours = slmodule::StartedByUs();
       // 1.10.1 (plan item 1): only a started Streamline (sl.common.dll mapped) is the game's.
       if (!ours && slmodule::StartedByAnother()) { SetReport("the game has its own Streamline; not hosting"); return; }
+      // 1.13.1: at the game's vkCreateDevice a game's own Vulkan Streamline is already mapped (its interposer
+      // makes the instance and the device), so what is loaded decides and the disk is not looked at: a stray
+      // sl.interposer.dll left in Red Dead Redemption 2's folder (the game has no Streamline) stopped hosting.
+      if (atDevice && ForeignInterposerLoaded()) { SetReport("the game has its own Streamline loaded; not hosting"); return; }
       // ReShade's layer loads before a Vulkan game maps its own Streamline (DOOM: The Dark Ages ships it in
-      // streamline\production\): a game that ships sl.interposer.dll is never hosted.
-      {
+      // streamline\production\): a game that ships sl.interposer.dll is never hosted. 1.13.1: only with
+      // sl.common.dll beside it, as a Streamline that can start has; a lone interposer is a leftover.
+      if (!atDevice) {
         wchar_t exe[MAX_PATH]{};
         GetModuleFileNameW(nullptr, exe, MAX_PATH);
         const auto gameDir = std::filesystem::path(exe).parent_path();
@@ -166,7 +200,11 @@ void Begin() {
                                        _wcsicmp(path.c_str(), sllocation::Ours().folder.c_str()) == 0)) { it.disable_recursion_pending(); continue; }
           if (sllocation::InOurFolder(path.wstring())) continue;  // 1.12.2: a StreamlineFolder inside the game's
           if (_wcsicmp(path.filename().c_str(), L"sl.interposer.dll") == 0) {
-            SetReport("the game ships its own Streamline (" + path.parent_path().filename().string() + "); not hosting");
+            if (!std::filesystem::is_regular_file(path.parent_path() / L"sl.common.dll", ec)) {
+              Log("sl_vulkan_ignored", "\"file\":" + Quote(Utf8(path.wstring())) + ",\"reason\":\"no sl.common.dll beside it\"");
+              continue;
+            }
+            SetReport("the game ships its own Streamline (" + Utf8(path.wstring()) + "); not hosting");
             return;
           }
         }
@@ -236,7 +274,7 @@ bool Start() noexcept {
     waitsForDevice = true;
     try { SetReport("MFG Unlock's Streamline started for a D3D12 device; it moves here if the game creates a Vulkan device"); } catch (...) {}
   } else {
-    Begin();
+    Begin(false);
   }
   return Active();
 }
@@ -247,7 +285,7 @@ bool BeforeDevice(const VkDeviceCreateInfo* info) noexcept {
     presents = presents || !strcmp(info->ppEnabledExtensionNames[i], VK_KHR_SWAPCHAIN_EXTENSION_NAME);
   if (!presents) return false;
   // Any other state of the D3D12 host (inside its slInit, failed, or in use by a D3D12 swap chain) stays as it is.
-  if (slhost::Current() == slhost::State::kReady && waitsForDevice.exchange(false)) Begin();
+  if (slhost::Current() == slhost::State::kReady && waitsForDevice.exchange(false)) Begin(true);
   return Active();
 }
 

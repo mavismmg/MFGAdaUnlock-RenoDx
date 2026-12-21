@@ -97,6 +97,9 @@ inline std::atomic<unsigned int> g_force_failed_for{0};
 // Forced count refused twice; not retried until a reset boundary (1.5.6).
 inline forcepolicy::RefusalMemory g_override_refusal;
 inline std::atomic<unsigned int> g_last_result{0};
+// 1.13.1: Streamline answered eWarnOutOfVRAM (39) to slDLSSGSetOptions: the options were taken, the memory budget is used up.
+inline std::atomic<bool> g_vram_warning_logged{false};
+inline std::atomic<unsigned int> g_vram_warnings{0};
 inline std::atomic_bool g_native_request_seen{false};
 inline std::atomic<unsigned int> g_native_requested{0};
 inline std::atomic<unsigned int> g_native_result{0};
@@ -1558,7 +1561,24 @@ inline sl::Result CallSetOptions(const sl::ViewportHandle& viewport,
   const auto call_real = [&](const sl::DLSSGOptions& downstream) {
     inputdiag::ObserveOptions(static_cast<uint32_t>(viewport), downstream,
                               true);
-    return real(viewport, downstream);
+    const sl::Result raw = real(viewport, downstream);
+    // 1.13.1: eWarnOutOfVRAM (39) comes after Streamline has taken the options, when DXGI reports the
+    // video memory budget used up (RTX 3050 6GB, Miles Morales at 3x). It is not a refusal: treating it
+    // as one sent the game's 2x back and undid the user's multiplier. For the forced count it is answered
+    // as accepted; the game's own request keeps the raw result it would get without the addon.
+    if (raw == sl::Result::eWarnOutOfVRAM) {
+      if (!g_vram_warning_logged.exchange(true, std::memory_order_relaxed)) {
+        std::stringstream s;
+        s << "mfgunlock: slDLSSGSetOptions took numFramesToGenerate=" << downstream.numFramesToGenerate
+          << " with a video memory warning (sl::Result 39, eWarnOutOfVRAM): frame generation runs, but the "
+             "GPU's memory budget is used up and it can stutter. Lower the texture quality or the multiplier "
+             "if it does.";
+        reshade::log::message(reshade::log::level::warning, s.str().c_str());
+      }
+      g_vram_warnings.fetch_add(1, std::memory_order_relaxed);
+      if (override_generated_frames) return sl::Result::eOk;
+    }
+    return raw;
   };
   if (!g_addon_enabled.load(std::memory_order_relaxed))
     return call_real(options);
@@ -2778,8 +2798,9 @@ inline sl::Result HookedSetOptions(const sl::ViewportHandle& viewport,
       std::stringstream s;
       s << "mfgunlock: native slDLSSGSetOptions requested numFramesToGenerate="
         << requested << " (" << (requested + 1)
-        << "x) and returned sl::Result " << raw_result << ".";
-      reshade::log::message(result == sl::Result::eOk
+        << "x) and returned sl::Result " << raw_result
+        << (result == sl::Result::eWarnOutOfVRAM ? " (taken, with a video memory warning)." : ".");
+      reshade::log::message(result == sl::Result::eOk || result == sl::Result::eWarnOutOfVRAM
                                 ? reshade::log::level::info
                                 : reshade::log::level::warning,
                             s.str().c_str());
