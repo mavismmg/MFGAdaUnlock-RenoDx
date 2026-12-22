@@ -14,15 +14,16 @@
 // models are <architecture>_E658700.bin. (CMS ids are hashed as id ^ 0xE658703, sl.ota hashCmsId.)
 //
 // slota.2: the models. The seat ships no model, and NGX gives an app that ships none the override channel's when it
-// has one (the slota.1 run in Subnautica loaded dlssg\...\160_E658700.bin), and otherwise the driver's own
+// has one and the NVIDIA app's DLSS override is on (V1.8.1, model_override_policy.h: the slota.1 run in Subnautica
+// loaded dlssg\...\160_E658700.bin on a PC with it on; the seat now answers for it), and otherwise the driver's own
 // nvngx_dlssg.dll beside nvngx_update.exe in the driver store ("driver fallback snippet"; 310.2.1 on driver 621.24).
 // So DLSS-G needs no download of a model; DLSS Super Resolution has no such fallback. And the plug-ins: a PC that has
 // none gets them from NVIDIA's updater, run as Streamline runs it (sl.ota checkForOTA); the seat starts on the next
 // launch.
 //
-// V1.8 alpha.43: the DLSS Super Resolution model too. NGX takes a model "already downloaded to the cache" for an app
-// that ships none (its generic snippets), but never runs its updater for one ("app ships no snippet and has no
-// override enabled - not launching the NGX Updater"). So a PC without the model has NVIDIA's updater fetch it into
+// V1.8 alpha.43: the DLSS Super Resolution model too. For an app that ships none, NGX neither takes the cached model
+// nor runs its updater without that override ("app ships no snippet and has no override enabled - not launching the
+// NGX Updater"). So a PC without the model has NVIDIA's updater fetch it into
 // the cache, as NGX's own launch of it would; DLSS runs from the next launch. sl.interposer.dll stays the one file
 // a player adds: the driver and the updater never carry it.
 #include <cstddef>
@@ -133,6 +134,8 @@ struct Plan
     bool driverDlssg = false;     // no DLSS-G model downloaded or in the folder: NGX runs the driver's own (slota.2)
     bool download = false;        // not usable for want of the plug-ins: run NVIDIA's updater for them now (slota.2)
     bool downloadDlss = false;    // no DLSS model in the cache or the folder: NVIDIA's updater fetches it (alpha.43)
+    bool askDlss = false;         // the DLSS model is the cache's: NGX must read the DLSS override as on (V1.8.1)
+    bool askDlssg = false;        // the folder has no DLSS-G model: the same; with none cached NGX's updater fetches one
     const char* missing = "";     // when not usable: the first thing missing, for the menu and the log
 };
 
@@ -177,6 +180,8 @@ inline Plan Choose(const Folder& folder, const Offer& cache, bool driverFiles, c
     // With downloaded plug-ins, sl.dlss must come from the cache too: asking for DLSS when the cache lacks it would
     // make Streamline drop the whole downloaded set and look only in the folder.
     plan.dlss = dlssModel && (cache.plugins ? cache.dlssPlugin : folder.dlssPlugin);
+    plan.askDlss = plan.dlss && !folder.dlssModel;
+    plan.askDlssg = !folder.dlssgModel;
     return plan;
 }
 
@@ -217,6 +222,28 @@ constexpr uint32_t DriverVersion(uint32_t third, uint32_t fourth) noexcept
 // -bootstrap on -api update came with the 565 drivers (sl.ota checkForOTA); earlier ones need a separate bootstrap
 // call the seat does not make.
 constexpr uint32_t kUpdaterMinimumDriver = 56500;
+
+// startnote.1: older NGX cores look for the process's own nvngx_dlssg.dll first, and without one try neither the cache
+// nor the driver's fallback, so they never read the DLSS override (model_override_policy.h) either: _nvngx.dll 616.64,
+// and 617.14 in a log (AC Valhalla, RTX 4070). 621.24 is the oldest one known to go on without it.
+constexpr uint32_t kModelFromCacheDriver = 62124;
+// olddriver.1: the models such a core gets a copy of (model_copies.h), those the seat's folder lacks. Once it finds one it
+// goes on as a newer core does: it reads the override and takes the download itself.
+struct Copies
+{
+    bool dlssg = false, dlss = false;
+};
+constexpr Copies CopiesFor(const Plan& plan, uint32_t driver) noexcept
+{
+    if (!plan.usable || !driver || driver >= kModelFromCacheDriver) return {};
+    return {plan.askDlssg, plan.askDlss};
+}
+// Whether that is why NGX has no DLSS-G. `modelGiven`: there is one in the seat's folder, or a copy. `readable`: the
+// override's read hook was in place, so `reads` counts them all.
+constexpr bool NeedsModelInFolder(bool modelGiven, bool readable, uint32_t reads, uint32_t driver) noexcept
+{
+    return !modelGiven && readable && !reads && driver && driver < kModelFromCacheDriver;
+}
 
 // The updater's arguments for the Streamline plug-ins, as Streamline 2.14 passes them (sl.ota checkForOTA: CMS id 0,
 // the SDK bundle for API major 0, this GPU's architecture as three upper-case hex digits, optional updates included).

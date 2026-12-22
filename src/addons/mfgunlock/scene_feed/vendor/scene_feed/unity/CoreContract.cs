@@ -41,6 +41,8 @@ namespace UnityEngine
     public class Camera : Behaviour
     {
         public static Camera main { get; set; }
+        static Camera[] all = new Camera[0];
+        public static Camera[] allCameras { get { return all; } set { all = value; } }
         public RenderTexture targetTexture { get; set; }
         public int targetDisplay { get; set; }
         public CameraType cameraType { get; set; }

@@ -29,6 +29,10 @@
 // judges it against the picture as it judges the fill, and writes it on every texel: but where the picture clearly
 // stayed put on the screen (Inputs::light: the game's interface, what the camera carries), and, with a depth whose
 // direction is known, on what is nearer than the nearest place the fit kept. Its first frame only stores the picture.
+//
+// The picture's layers (Inputs::layers, flat2d.1): without the scene's depth, the same places also vote on up to six
+// motions besides the camera's, and every texel gets the one its own part of the picture bears out: a 2D game's layers,
+// each scrolling at its own pace, and its characters. The camera's stands unless another fits clearly better.
 #include "live_policy.h"
 #include "live_types.h"
 
@@ -65,10 +69,29 @@ struct Inputs
     // Fill the places the game left without a vector with the camera's fitted motion ([SceneFeed] CameraFill). Needs
     // motion from the velocity, this frame's depth of known direction, and the image.
     bool fill = false;
+    // motionkeep.1, with the fill: where the game left no vector, the camera is fitted to how the picture itself moved
+    // there as well (FlowCS, the picture camera's places). A game that writes few vectors on a frame, or none, still
+    // gets its camera's motion rather than a frame of zeros.
+    bool fillPicture = false;
+    // motionkeep.1, with the fill: what the game left without a vector is the world however near (live_policy::
+    // WorldNear), as on a frame with the game's own camera. Nearer than the nearest place the fit was seen to hold it
+    // moves as that place's depth does (compose.hlsl FilledAt). Else nothing nearer than that is filled.
+    bool worldNear = false;
     // With the fill or the picture camera: leave at zero where the picture shows a light the camera carries rather
     // than the ground's motion ([SceneFeed] CarriedLight). Needs the luma of the frame before (the frames the fill is
-    // judged on).
+    // judged on). staymask.1: where the game writes no vectors at all, also what the marks kept from frame to frame say
+    // stays put on the screen while the camera moves: the interface, and what the camera carries (compose.hlsl, StayCS).
     bool light = false;
+    // With the picture camera, on a frame without the scene's depth or the game's own camera: the picture's layers
+    // (above; [SceneFeed] PictureLayers). Needs the luma of the frame before, as the light check does.
+    bool layers = false;
+    // The scene's depth target was found to hold nothing (live_policy::DepthContents): it is measured (with `orient`)
+    // and not used, and the frame is composed as one without the scene's depth.
+    bool depthEmpty = false;
+    // depthmiss.1: the scene's depth is missing on this frame alone (live_policy::CameraThroughMiss). The picture camera
+    // leaves the picture for the next frame and solves nothing: a fit made without the depth is not one for the frames with
+    // it, and the frame gets zero vectors and no camera, as the first frame after a reset does.
+    bool depthMissed = false;
     // With the fill: where a vector the game wrote disagrees with the camera's fitted motion, keep it, give the
     // camera's motion everywhere, or give it where the picture of the frame before bears the camera out clearly
     // better ([SceneFeed] CameraMotion, live_policy::CameraMotion). Only on surfaces the fill would write (no nearer
@@ -77,7 +100,8 @@ struct Inputs
     // Take the game's own ClipToPrevClip where the capture has one (SceneCapture::gameCamera, ue4view.1; [SceneFeed]
     // UnrealView; gamecam.1: the camera at the scene's depth draws, CameraRead): the fill uses it in place of a fit, on
     // every place the game left without a vector however near, and whatever the picture says (it is still judged, for
-    // the report, and for the feed's trust in it, live_policy::CameraTrust); and the
+    // the report, and for the feed's trust in it, live_policy::CameraTrust; staymask.1: in a game without vectors on
+    // the places alone that do not stay put on the screen); and the
     // generator is given it for this very frame (FeedFrame::camera, cameraAge 0), with or without the fill.
     bool gameCamera = false;
     // gameinputs.6: the picture's own sub-pixel shift from the frame recorded last to this one, in output pixels (+X
@@ -104,7 +128,7 @@ struct FillReport
     uint32_t judged = 0;          // with a fit (their own or held), judged against the picture of the frame before
     uint32_t used = 0;            // frames the fill was written on
     uint32_t faded = 0;           // of them, fading out as the picture vetoed it (gamecam.1, less than the whole motion)
-    uint64_t points = 0;          // the game's vectors the fit read (all frames)
+    uint64_t points = 0;          // the game's vectors the fit read (all frames), and with fillPicture the picture's places
     uint64_t kept = 0;            // those its last round kept (fitted frames)
     double miss = 0.0;            // sum over fitted frames of the kept points' root-mean-square miss, pixels
     double motion = 0.0;          // sum over fitted frames of the kept points' mean fitted motion, pixels
@@ -112,11 +136,15 @@ struct FillReport
     uint64_t judgePoints = 0;        // the places those sums are over (camtrust.1: the world's word on the game's camera)
     uint64_t texels = 0, empty = 0, filled = 0;   // output texels; of them without a vector of the game's; of those filled
     uint64_t carried = 0;         // of those, left at zero for a light the camera carries (Inputs::light)
+    uint64_t stayed = 0;          // of `carried`, by the marks of what stays put on the screen (staymask.1)
     uint64_t off = 0;             // output texels whose own vector disagreed with the camera's motion (Inputs::cameraMotion)
     uint64_t replaced = 0;        // of those, given the camera's motion
     uint64_t backed = 0;          // of those, where the picture of the frame before bore the camera out (judged frames;
                                   // gamecam.2: with the game's own camera whatever CameraMotion is, its check)
     float nearest = 0.0f;         // the last fitted frame's nearest kept point, as near as the depth says (0 is far)
+    uint32_t layered = 0;         // frames the picture's layers were looked for on (Inputs::layers)
+    uint64_t layers = 0;          // the layers found on them
+    uint64_t layerTexels = 0;     // output texels given a layer's motion rather than the camera's
 };
 
 // Device objects (pipelines, a ring of output textures, readback buffers). Called from the presenting thread.
@@ -143,4 +171,7 @@ uint32_t CollectFill(FillReport& into) noexcept;
 // The previous image is gone (resize, a new velocity target, a pause in presents): the next audited frame only
 // stores its luma. Pass false only for an audit interval within a continuous scene.
 void ResetHistory(bool resetCamera = true) noexcept;
+// depthmiss.1: the camera's fits alone, those on their way back with them. The picture of the frame before stays, so the
+// next frame can still be measured against it.
+void ForgetCamera() noexcept;
 }

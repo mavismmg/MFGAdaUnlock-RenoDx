@@ -13,6 +13,8 @@
 // scene's first clear, before its targets are bound (so its first draw runs through an after-Flush body) and before
 // the clear that ends it, and from frame kProtectedFrom on multithread protection is on, which replaces every body.
 // No draw may be lost or counted twice, and the depth must still be copied at the call that ends its segment.
+// The game's screen texture while DLSS upscales at the scene event (screenrole.1): told from an image effect's scratch
+// texture by the stretch that reads it, so DLSS's image reaches the back buffer at its own size and nothing covers it.
 // Last, deferred contexts (d3d11list.1): a frame recorded on deferred contexts on worker threads and only executed by
 // the immediate context, as Sekiro draws, must give the same picks and copies from the lists' notes alone (see there).
 // --single-threaded: the device is created D3D11_CREATE_DEVICE_SINGLETHREADED, as Unity does on Direct3D 11 (The Forest),
@@ -30,6 +32,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <cwchar>
 #include <iterator>
@@ -123,6 +126,23 @@ float4 OverlayPS(float4 position : SV_Position) : SV_Target
 {
     return float4(0, 1, 0, 1);
 }
+// A copy of whatever is at t3 over the viewport, by its place and not by its pixels, as a game's own stretch does.
+struct Corner { float4 position : SV_Position; float2 uv : TEXCOORD0; };
+Corner StretchVS(uint id : SV_VertexID)
+{
+    float2 p = float2((id << 1) & 2, id & 2);
+    Corner corner;
+    corner.position = float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
+    corner.uv = p;
+    return corner;
+}
+float4 StretchPS(Corner corner) : SV_Target
+{
+    uint width, height;
+    sceneRead.GetDimensions(width, height);
+    // An eighth of a texel on: at half and at twice the size the middle of a pixel would sit on a texel's border.
+    return sceneRead.Load(int3(min(uint2(corner.uv * float2(width, height) + 0.125), uint2(width - 1, height - 1)), 0));
+}
 )";
 
 // Never dispatched: it is only bound, as part of the state CaptureFrame must leave alone.
@@ -176,6 +196,12 @@ float4 ResolvePixel(uint2 p)
     return float4(lerp(a,b,w),0.25);
 }
 float4 TemporalPS(float4 position : SV_Position) : SV_Target { return ResolvePixel(uint2(position.xy)); }
+// taatone.1: a pass that exposes what it writes, so its values are neither the picture's nor those out of sRGB.
+float4 ExposedPS(float4 position : SV_Position) : SV_Target
+{
+    float4 resolved = ResolvePixel(uint2(position.xy));
+    return float4(image.Load(int3(position.xy, 0)).rgb * 3.0 + 1.0, resolved.a);
+}
 [numthreads(8,8,1)]
 void TemporalCS(uint3 id : SV_DispatchThreadID) { result[id.xy] = ResolvePixel(id.xy); }
 [numthreads(16,8,1)]
@@ -192,6 +218,7 @@ struct FeedbackReceiver
     unsigned calls = 0;
     bool accept = false, invalid = false;
     ID3D11RenderTargetView* scaled = nullptr;
+    bool decoded = false;   // ReceiveTone: what the pass is expected to say of its output
 } receiver;
 
 ID3D11ShaderResourceView* scaleView = nullptr;
@@ -226,6 +253,21 @@ bool ReceiveHdr(const live11::TaaPass& pass) noexcept
     live11::CaptureFrame(early); // as in the interop handler, including a declined warm-up
     if (!live11::SeparateTaaOutput(pass.format, pass.outputFormat)
         || pass.picture != receiver.scene || pass.output != receiver.output) {
+        receiver.invalid = true;
+        return false;
+    }
+    if (!receiver.accept) return false;
+    const float applied[] = {1, 0, 0, 1};
+    receiver.context->ClearRenderTargetView(receiver.scaled, applied);
+    return true;
+}
+
+bool ReceiveTone(const live11::TaaPass& pass) noexcept
+{
+    ++receiver.calls;
+    if (pass.picture != receiver.scene || pass.output != receiver.output || pass.format != DXGI_FORMAT_R8G8B8A8_UNORM
+        || pass.outputFormat != DXGI_FORMAT_R16G16B16A16_FLOAT || pass.decodedOutput != receiver.decoded || pass.x || pass.y
+        || pass.width != kWidth || pass.height != kHeight || pass.outputWidth != kWidth || pass.outputHeight != kHeight) {
         receiver.invalid = true;
         return false;
     }
@@ -518,6 +560,13 @@ int Run(bool singleThreaded)
     stateDesc.BackFace = stateDesc.FrontFace;
     ComPtr<ID3D11DepthStencilState> depthState;
     if (FAILED(device->CreateDepthStencilState(&stateDesc, &depthState))) return Fail("depth-stencil state");
+    // A full-screen pass over the scene's depth neither compares nor writes it; a see-through object compares alone.
+    ComPtr<ID3D11DepthStencilState> passState, glassState;
+    D3D11_DEPTH_STENCIL_DESC smallDesc = stateDesc;
+    smallDesc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+    if (FAILED(device->CreateDepthStencilState(&smallDesc, &glassState))) return Fail("the see-through depth-stencil state");
+    smallDesc.DepthFunc = D3D11_COMPARISON_ALWAYS;
+    if (FAILED(device->CreateDepthStencilState(&smallDesc, &passState))) return Fail("the pass's depth-stencil state");
 
     D3D11_BUFFER_DESC bufferDesc{};
     bufferDesc.ByteWidth = UINT(4 * sizeof(float));
@@ -789,7 +838,7 @@ int Run(bool singleThreaded)
     // A frame starts: a depth of its own for the rectangle, so that a stale capture is told from this frame's, and
     // the scene's depth cleared to far.
     const auto beginFrame = [&]() {
-        rectDepth += 0.03125f;
+        rectDepth = rectDepth < 0.9f ? rectDepth + 0.03125f : 0.5f;   // in front of the far plane however many frames run
         const float values[4] = {rectDepth, 0.5f, -0.25f, 0.0f};
         immediate->UpdateSubresource(constants.Get(), 0, nullptr, values, 0, 0);
         immediate->ClearDepthStencilView(sceneDsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 0.0f, 0);
@@ -905,8 +954,8 @@ int Run(bool singleThreaded)
             return Fail("Describe: the jit field does not say what was moved");
     }
 
-    // A draw shaped like a full-screen pass with the scene's depth bound and an offset set goes through the game's own
-    // viewport, and the scene's draws around it through the moved one: it would move the picture a second time.
+    // A full-screen pass with the scene's depth bound and an offset set goes through the game's own viewport, and the
+    // scene's draws around it through the moved one: it would move the picture a second time.
     {
         std::printf("jitter: a full-screen-shaped draw with the scene's depth bound\n");
         live11::SetJitter(0.25f, -0.25f);
@@ -914,7 +963,9 @@ int Run(bool singleThreaded)
         immediate->OMSetRenderTargets(1, &plainTarget, sceneDsv.Get());
         immediate->RSSetViewports(1, &sceneViewport);
         immediate->ClearRenderTargetView(plainTarget, noColour);
+        immediate->OMSetDepthStencilState(passState.Get(), 0);
         immediate->Draw(4, 0);
+        immediate->OMSetDepthStencilState(depthState.Get(), 0);
         Span own, moved;
         if (!plainSpan(own) || !SpanIs("full-screen-shaped draw", own, kSpanOwn))
             return Fail("a full-screen-shaped draw was moved by the offset");
@@ -927,7 +978,9 @@ int Run(bool singleThreaded)
         // The camera's last pass into a texture of its own, shaped like a full-screen pass: that texture is where the
         // scene was finished (the scene event's LastColourTarget), though the draw is no part of the depth's draws.
         immediate->OMSetRenderTargets(1, &finishTarget, sceneDsv.Get());
+        immediate->OMSetDepthStencilState(passState.Get(), 0);
         immediate->Draw(4, 0);
+        immediate->OMSetDepthStencilState(depthState.Get(), 0);
         {
             live11::ColourTarget last;
             const bool found = live11::LastColourTarget(last);
@@ -940,6 +993,95 @@ int Run(bool singleThreaded)
         live11::Capture capture;
         present(capture);
         if (capture.jitterMixed) return Fail("a full-screen-shaped draw counted as a draw through the game's own viewport");
+    }
+
+    // An object of the scene's made of one quad has the same shape and moves with the scene: solid, with the depth state
+    // a context starts with, and see-through, also while it reads the scene's vectors. A pass that compares depth stays
+    // where the game put it for the picture it reads: a lighting pass, and a copy that even writes depth.
+    {
+        struct QuadCase
+        {
+            const char* name;
+            ID3D11DepthStencilState* state;
+            ID3D11ShaderResourceView* read;
+            float clear;               // the depth it is drawn over: the default state wants nearer to be less
+            bool moved;
+        };
+        const QuadCase quads[] = {
+            {"a solid quad of the scene's", depthState.Get(), nullptr, 0.0f, true},
+            {"a solid quad with no depth-stencil state set", nullptr, nullptr, 1.0f, true},
+            {"a solid quad that reads a small texture", depthState.Get(), tilesSrv.Get(), 0.0f, true},
+            {"a see-through quad", glassState.Get(), nullptr, 0.0f, true},
+            {"a see-through quad that reads the scene's vectors", glassState.Get(), velocitySrv.Get(), 0.0f, true},
+            {"a lighting pass that reads a picture of the scene", glassState.Get(), pictureSrv.Get(), 0.0f, false},
+            {"a copy of the picture that compares and writes depth", depthState.Get(), pictureSrv.Get(), 0.0f, false},
+            {"a full-screen pass", passState.Get(), nullptr, 0.0f, false},
+        };
+        ID3D11ShaderResourceView* const noRead = nullptr;
+        for (const QuadCase& quad : quads)
+        {
+            std::printf("jitter: %s\n", quad.name);
+            live11::SetJitter(0.25f, -0.25f);
+            beginFrame();
+            immediate->OMSetRenderTargets(1, &plainTarget, sceneDsv.Get());
+            immediate->RSSetViewports(1, &sceneViewport);
+            immediate->ClearDepthStencilView(sceneDsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, quad.clear, 0);
+            immediate->ClearRenderTargetView(plainTarget, noColour);
+            immediate->PSSetShaderResources(3, 1, &quad.read);
+            immediate->OMSetDepthStencilState(quad.state, 0);
+            immediate->Draw(4, 0);
+            immediate->OMSetDepthStencilState(depthState.Get(), 0);
+            immediate->PSSetShaderResources(3, 1, &noRead);
+            Span span;
+            if (!plainSpan(span) || !SpanIs(quad.name, span, quad.moved ? kSpanRightUp : kSpanOwn))
+                return Fail(quad.moved ? "one of the scene's own quads was left where it was" : "a full-screen pass was moved by the offset");
+            if (!ownViewport()) return Fail("RSGetViewports after a small draw");
+            leaveScene();
+            live11::Capture capture;
+            present(capture);
+            if (capture.jitterMixed) return Fail("a small draw left the frame drawn with two offsets");
+        }
+    }
+
+    // The passes kept out of the depth's draws count for the pick all the same. Here the scene's target has fewer draws
+    // of its own than a second one of its size, and more with its passes: with an offset set it stays the scene's.
+    {
+        std::printf("jitter: a second depth target of the scene's size, drawn into less\n");
+        ComPtr<ID3D11Texture2D> other;
+        ComPtr<ID3D11DepthStencilView> otherDsv;
+        D3D11_TEXTURE2D_DESC otherDesc{};
+        ComPtr<ID3D11Resource> sceneResource;
+        ComPtr<ID3D11Texture2D> sceneTexture;
+        D3D11_DEPTH_STENCIL_VIEW_DESC otherView{};
+        sceneDsv->GetResource(&sceneResource);
+        sceneDsv->GetDesc(&otherView);
+        if (FAILED(sceneResource.As(&sceneTexture))) return Fail("the scene's depth texture");
+        sceneTexture->GetDesc(&otherDesc);
+        if (FAILED(device->CreateTexture2D(&otherDesc, nullptr, &other))
+            || FAILED(device->CreateDepthStencilView(other.Get(), &otherView, &otherDsv))) return Fail("a second depth target");
+        live11::SetJitter(0.25f, -0.25f);
+        uint64_t sceneKey = 0;
+        for (uint32_t frame = 0; frame < live_policy::kDepthSwitchFrames * 2 + 4; ++frame)
+        {
+            beginFrame();
+            immediate->RSSetViewports(1, &sceneViewport);
+            immediate->ClearDepthStencilView(otherDsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 0.0f, 0);
+            immediate->OMSetRenderTargets(1, &plainTarget, otherDsv.Get());
+            drawRect(kSceneDraws + 4);
+            immediate->OMSetRenderTargets(1, &sceneTarget, sceneDsv.Get());
+            drawRect(kSceneDraws);
+            immediate->OMSetDepthStencilState(passState.Get(), 0);
+            for (uint32_t draw = 0; draw < 8; ++draw) immediate->Draw(4, 0);
+            immediate->OMSetDepthStencilState(depthState.Get(), 0);
+            leaveScene();
+            live11::Capture capture;
+            live11::CaptureFrame(capture);
+            live11::EndFrame();
+            if (!frame) sceneKey = capture.depthKey;
+            if (!captureIs(capture, true, 0.25f, -0.25f, false) || capture.depthKey != sceneKey)
+                return Fail("the scene's depth target lost its place to one with fewer draws while an offset was set");
+        }
+        live11::SetJitter(0.0f, 0.0f);
     }
 
     // The game's motion blur (SetGameEffects): its last pass reads this frame's picture, the vectors and a tile buffer
@@ -1304,8 +1446,152 @@ int Run(bool singleThreaded)
                     || FAILED(device->CreateRenderTargetView(large[j].Get(),nullptr,&largeRt[j]))
                     || FAILED(device->CreateShaderResourceView(large[j].Get(),nullptr,&largeSrv[j])))
                     return Fail("generic pixel upscaler history");
-            if (!makeTexture(2*kWidth,2*kHeight,DXGI_FORMAT_R8G8B8A8_UNORM,D3D11_BIND_RENDER_TARGET,delivered))
+            // unrealup.2: the game's interface over the finished picture, as small draws: one blends, one has a corner of
+            // the target for its viewport. Neither replaces the picture, so the pass behind it is still found.
+            ComPtr<ID3D11RenderTargetView> deliveredRt;
+            ComPtr<ID3D11BlendState> blended;
+            D3D11_BLEND_DESC blendDesc{};
+            blendDesc.RenderTarget[0].BlendEnable = TRUE;
+            blendDesc.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
+            blendDesc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+            blendDesc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+            blendDesc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+            blendDesc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+            blendDesc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+            blendDesc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+            if (!makeTexture(2*kWidth,2*kHeight,DXGI_FORMAT_R8G8B8A8_UNORM,D3D11_BIND_RENDER_TARGET,delivered)
+                || FAILED(device->CreateRenderTargetView(delivered.Get(),nullptr,&deliveredRt))
+                || FAILED(device->CreateBlendState(&blendDesc,&blended)))
                 return Fail("generic pixel upscaler delivery");
+            const auto drawInterface = [&]() {
+                const D3D11_VIEWPORT all = {0,0,2.0f*kWidth,2.0f*kHeight,0,1}, corner = {16,16,96,48,0,1};
+                ID3D11ShaderResourceView* const nothing = nullptr;
+                immediate->OMSetRenderTargets(1,deliveredRt.GetAddressOf(),nullptr);
+                immediate->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                immediate->VSSetShader(sceneVs.Get(),nullptr,0);
+                immediate->PSSetShader(temporalPS.Get(),nullptr,0);
+                immediate->PSSetShaderResources(0,1,historySrvs[0].GetAddressOf());   // the interface's own texture
+                immediate->OMSetBlendState(blended.Get(),nullptr,~0u);
+                immediate->RSSetViewports(1,&all);
+                immediate->Draw(3,0);
+                immediate->OMSetBlendState(nullptr,nullptr,~0u);
+                immediate->RSSetViewports(1,&corner);
+                immediate->Draw(3,0);
+                immediate->PSSetShaderResources(0,1,&nothing);
+                immediate->OMSetRenderTargets(0,nullptr,nullptr);
+            };
+            // taatone.1: the pass reads a finished 8-bit picture (typeless, as Prey's) and writes a float image. It stays
+            // the game's until what it writes is known: the picture's values as stored (read through a plain view), or
+            // out of sRGB (read through an sRGB view). Where it is neither, it stays for good.
+            {
+                const auto exposed = Compile(kFeedbackShader, sizeof(kFeedbackShader)-1, "ExposedPS", "ps_5_0");
+                ComPtr<ID3D11PixelShader> exposedPS;
+                ComPtr<ID3D11DeviceContext1> immediate1;
+                ComPtr<ID3D11Texture2D> stored, floats[2], shownFloats;
+                ComPtr<ID3D11RenderTargetView> storedRt, floatRt[2];
+                ComPtr<ID3D11ShaderResourceView> storedPlain, storedSrgb, floatSrv[2];
+                const UINT both = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+                D3D11_RENDER_TARGET_VIEW_DESC targetView{};
+                targetView.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                targetView.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+                D3D11_SHADER_RESOURCE_VIEW_DESC readView{};
+                readView.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+                readView.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+                readView.Texture2D.MipLevels = 1;
+                D3D11_SHADER_RESOURCE_VIEW_DESC srgbView = readView;
+                srgbView.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+                if (!exposed || FAILED(immediate.As(&immediate1))
+                    || FAILED(device->CreatePixelShader(exposed->GetBufferPointer(),exposed->GetBufferSize(),nullptr,&exposedPS))
+                    || !makeTexture(kWidth,kHeight,DXGI_FORMAT_R8G8B8A8_TYPELESS,both,stored)
+                    || FAILED(device->CreateRenderTargetView(stored.Get(),&targetView,&storedRt))
+                    || FAILED(device->CreateShaderResourceView(stored.Get(),&readView,&storedPlain))
+                    || FAILED(device->CreateShaderResourceView(stored.Get(),&srgbView,&storedSrgb))
+                    || !makeTexture(kWidth,kHeight,DXGI_FORMAT_R16G16B16A16_FLOAT,D3D11_BIND_RENDER_TARGET,shownFloats))
+                    return Fail("tone: the picture and what is shown");
+                for (unsigned j = 0; j < 2; ++j)
+                    if (!makeTexture(kWidth,kHeight,DXGI_FORMAT_R16G16B16A16_FLOAT,both,floats[j])
+                        || FAILED(device->CreateRenderTargetView(floats[j].Get(),nullptr,&floatRt[j]))
+                        || FAILED(device->CreateShaderResourceView(floats[j].Get(),nullptr,&floatSrv[j])))
+                        return Fail("tone: the float histories");
+                live11::SetTaaHandler(&ReceiveTone);
+                // 40 frames each, five periods of the camera offset: the cases after this one carry on from the same sample.
+                for (unsigned tone = 0; tone < 3; ++tone) {
+                    const char* const label = tone == 0 ? "as stored" : tone == 1 ? "out of sRGB" : "exposed";
+                    unsigned accepted = 0, refused = 0, firstCall = 0;
+                    receiver = {immediate.Get(),stored.Get()};
+                    receiver.decoded = tone == 1;
+                    for (unsigned i = 0; i < 40; ++i) {
+                        const unsigned sample = (kLast + 1 + i) % 8, current = i & 1, prior = 1-current;
+                        const float geometry[4] = {0.625f,0.5f,-0.25f,0};
+                        float clock[16]{};
+                        clock[0] = float(kLast + 1 + tone * 40 + i);
+                        clock[4] = (halton(sample + 1,2) - 0.5f) * 0.75f / float(kWidth);
+                        clock[5] = (halton(sample + 1,3) - 0.5f) * 0.75f / float(kHeight);
+                        immediate->UpdateSubresource(constants.Get(),0,nullptr,geometry,0,0);
+                        immediate->UpdateSubresource(taaConstants.Get(),0,nullptr,clock,0,0);
+                        rectPipeline();
+                        immediate->RSSetViewports(1,&sceneViewport);
+                        immediate->ClearDepthStencilView(sceneDsv.Get(),D3D11_CLEAR_DEPTH,0,0);
+                        immediate->OMSetRenderTargets(1,&sceneTarget,sceneDsv.Get());
+                        immediate->ClearRenderTargetView(sceneTarget,noColour);
+                        drawRect(kSceneDraws);
+                        immediate->OMSetRenderTargets(1,storedRt.GetAddressOf(),sceneDsv.Get());
+                        drawRect(kSceneDraws);
+                        immediate->OMSetRenderTargets(0,nullptr,nullptr);
+                        // From dark to bright across the frame, so that the curve can be told.
+                        for (unsigned band = 0; band < 8; ++band) {
+                            const float grey = 0.15f + 0.1f * float(band), colour[4] = {grey,grey * 0.9f,grey * 0.8f,1};
+                            const D3D11_RECT where = {LONG(band * kWidth / 8),0,LONG((band + 1) * kWidth / 8),LONG(kHeight)};
+                            immediate1->ClearView(storedRt.Get(),colour,&where,1);
+                        }
+                        receiver.output = floats[current].Get();
+                        receiver.scaled = floatRt[current].Get();
+                        receiver.accept = i % 3 != 0;
+                        const unsigned before = receiver.calls;
+                        ID3D11ShaderResourceView* const inputs[] = {tone == 1 ? storedSrgb.Get() : storedPlain.Get(),idleInput,
+                            floatSrv[prior].Get()};
+                        ID3D11ShaderResourceView* const empty[3]{};
+                        ID3D11Buffer* const none = nullptr;
+                        immediate->ClearRenderTargetView(floatRt[current].Get(),noColour);
+                        immediate->OMSetRenderTargets(1,floatRt[current].GetAddressOf(),nullptr);
+                        immediate->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                        immediate->VSSetShader(sceneVs.Get(),nullptr,0);
+                        immediate->PSSetShader(tone == 2 ? exposedPS.Get() : temporalPS.Get(),nullptr,0);
+                        immediate->PSSetConstantBuffers(0,1,taaConstants.GetAddressOf());
+                        immediate->PSSetShaderResources(0,3,inputs);
+                        immediate->Draw(3,0);
+                        immediate->PSSetShaderResources(0,3,empty);
+                        immediate->PSSetConstantBuffers(0,1,&none);
+                        immediate->OMSetRenderTargets(0,nullptr,nullptr);
+                        immediate->CopyResource(shownFloats.Get(),floats[current].Get());
+                        capture = {};
+                        live11::CaptureFrame(capture);
+                        live11::PresentedTexture(shownFloats.Get(),&capture);
+                        live11::EndFrame();
+                        immediate->Flush();
+                        const bool called = before != receiver.calls, replaced = called && receiver.accept;
+                        if (!ReadBack(device.Get(),immediate.Get(),floats[current].Get(),8,shown)) return Fail("tone: readback");
+                        // Alpha: 0.25 from the game's pass, 1 from the handler.
+                        uint16_t alpha = 0;
+                        if (shown.size() >= 8) std::memcpy(&alpha,shown.data() + 6,sizeof(alpha));
+                        if (receiver.invalid || receiver.calls > before + 1 || replaced != capture.taaLeftOut
+                            || alpha != (replaced ? 0x3c00 : 0x3400) || (called && tone == 2)) {
+                            std::printf("tone %s frame %u: calls %u->%u invalid %d applied %d alpha 0x%04x\n",label,i,before,
+                                receiver.calls,int(receiver.invalid),int(capture.taaLeftOut),unsigned(alpha));
+                            return Fail("the pass into a float image was not left to the game or replaced as measured");
+                        }
+                        if (called && !firstCall) firstCall = i;
+                        if (called) replaced ? ++accepted : ++refused;
+                    }
+                    std::printf("tone %s: %u accepted, %u refused, first offered on frame %u\n",label,accepted,refused,firstCall);
+                    if (tone < 2 && (accepted < 4 || refused < 2 || firstCall < live_policy::PassToneProof::kToneAgree))
+                        return Fail("the pass into a float image was not offered, or before it was measured");
+                    // The next case reads another way with the same formats: what was measured is forgotten.
+                    live11::testing::ForgetTone();
+                }
+                live11::SetTaaHandler(&ReceiveTemporal);
+                receiver = {};
+            }
             for (unsigned mode = 0; mode < 5; ++mode) {
                 // The view-buffer scenario below consumes csHistories[0] from
                 // the immediately preceding frame. Finish on the compute path.
@@ -1387,6 +1673,7 @@ int Run(bool singleThreaded)
                     // qualify. Then display the real pass via a whole copy.
                     auto* const presented = scaled ? delivered.Get() : csAfter.Get();
                     if (i >= 4) immediate->CopyResource(presented,receiver.output);
+                    if (i >= 4 && scaled) drawInterface();
                     capture = {};
                     live11::CaptureFrame(capture);
                     live11::PresentedTexture(presented,&capture);
@@ -1593,13 +1880,13 @@ int Run(bool singleThreaded)
         ComPtr<ID3D11Buffer> unityBuffer;
         if (FAILED(device->CreateBuffer(&unityDesc, nullptr, &unityBuffer))) return Fail("Unity's UnityPerFrame buffer");
         // A camera that walks along x and turns about the vertical, with a Halton jitter: Direct3D 11's projection
-        // into a render texture (reversed depth, rows turned over).
-        const auto unityFrame = [&](uint32_t index, float* values) {
+        // into a render texture (reversed depth, rows turned over). `lens`: 1 / tan of half its vertical field of view.
+        const auto unityFrame = [&](uint32_t index, float* values, double lens = 1.0) {
             const double yaw = 0.01 * double(index), aspect = double(kWidth) / double(kHeight);
             const double jitterX = double(halton(index % 8 + 1, 2) - 0.5f), jitterY = double(halton(index % 8 + 1, 3) - 0.5f);
             const double nearPlane = 0.03, farPlane = 1000.0;
             const double a = (nearPlane + farPlane) / (nearPlane - farPlane), b = 2.0 * nearPlane * farPlane / (nearPlane - farPlane);
-            const double p[16] = {1.0 / aspect, 0.0, -2.0 * jitterX / double(kWidth), 0.0, 0.0, -1.0, 2.0 * jitterY / double(kHeight),
+            const double p[16] = {lens / aspect, 0.0, -2.0 * jitterX / double(kWidth), 0.0, 0.0, -lens, 2.0 * jitterY / double(kHeight),
                 0.0, 0.0, 0.0, -0.5 - 0.5 * a, -0.5 * b, 0.0, 0.0, -1.0, 0.0};
             const double place[3] = {0.1 * double(index), 1.5, -10.0};
             const double right[3] = {std::cos(yaw), 0.0, -std::sin(yaw)}, up[3] = {0.0, 1.0, 0.0},
@@ -1693,6 +1980,345 @@ int Run(bool singleThreaded)
             return Fail("DescribeCamera: no bytes, offset or cameras field");
         if (bytes != 368 || offset != 68 || cameras != 4 || !std::strstr(unityLine, "packing=columns"))
             return Fail("DescribeCamera: unity_MatrixVP is not counted in the 368-byte buffer at float 68, by columns, on 4 frames");
+
+        // slowspells.1: a game that writes every object's constants into buffers of the camera's size (Prey). They are all
+        // copied until the camera's own is known, then that one alone; and all of them again once the camera has moved.
+        constexpr uint32_t kObjects = 40;
+        ComPtr<ID3D11Buffer> objects[kObjects], movedBuffer;
+        for (auto& object : objects)
+            if (FAILED(device->CreateBuffer(&unityDesc, nullptr, &object))) return Fail("the objects' constant buffers");
+        if (FAILED(device->CreateBuffer(&unityDesc, nullptr, &movedBuffer))) return Fail("the camera's second constant buffer");
+        const auto copiesMade = [&]() {
+            char line[512]{};
+            unsigned long long copies = 0;
+            live11::DescribeView(line, sizeof(line));
+            const char* const at = std::strstr(line, "copies=");
+            return at && std::sscanf(at, "copies=%llu", &copies) == 1 ? copies : ~0ull;
+        };
+        const auto cameraAlone = [&]() {
+            live11::DescribeCamera(unityLine, sizeof(unityLine));
+            return std::strstr(unityLine, "alone=1") != nullptr;
+        };
+        uint32_t at = 7;
+        // A frame with the objects written before its scene, as the game does. How many copies it made.
+        const auto objectsFrame = [&](bool wantCameraKnown) {
+            const unsigned long long before = copiesMade();
+            for (uint32_t index = 0; index < kObjects && !unityFailed; ++index) {
+                D3D11_MAPPED_SUBRESOURCE mapped{};
+                if (FAILED(immediate->Map(objects[index].Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped.pData) {
+                    unityFailed = "Map of an object's constant buffer";
+                    break;
+                }
+                float* const values = static_cast<float*>(mapped.pData);
+                for (uint32_t k = 0; k < 92; ++k) values[k] = float(index + k);
+                immediate->Unmap(objects[index].Get(), 0);
+            }
+            if (!unityFailed) unityPass(at++, wantCameraKnown);
+            return copiesMade() - before;
+        };
+        live11::SetCameraRead(true);
+        objectsFrame(false);                              // the sizes are watched from here on
+        if (!unityFailed) objectsFrame(false);            // found: no frame before yet
+        uint32_t learning = 0;
+        unsigned long long every = 0;
+        while (!unityFailed && !cameraAlone() && learning < 200) {
+            every = objectsFrame(true);
+            ++learning;
+        }
+        const unsigned long long alone = unityFailed ? 0 : objectsFrame(true);
+        std::printf("camera's buffer: %llu copies a frame, %llu once it is known, after %u frames\n", every, alone, learning + 2);
+        if (unityFailed) return Fail(unityFailed);
+        if (every != kObjects + 1) return Fail("the buffers of the camera's size are not all copied while its own is looked for");
+        if (alone != 1 || !cameraAlone()) return Fail("the camera's buffer is not copied alone once it is known");
+        // The camera in another buffer: a frame without it, one that finds it, and it is known again from the third on.
+        unityBuffer.Swap(movedBuffer);
+        objectsFrame(false);
+        const unsigned long long again = unityFailed ? 0 : objectsFrame(false);
+        if (!unityFailed) objectsFrame(true);
+        std::printf("camera's buffer changed: %llu copies a frame\n", again);
+        if (unityFailed) return Fail(unityFailed);
+        if (again != kObjects + 1 || cameraAlone()) return Fail("every buffer is not copied again after the camera has moved");
+        live11::SetCameraRead(false);
+        if (objectsFrame(false) != 0 || unityFailed) return Fail(unityFailed ? unityFailed : "a buffer is copied with the read switched off");
+
+        // Two cameras in one pass (passcamera.1): the world's draws, then the hands' with a longer lens of their own, the
+        // same buffer written again between them and no target bound anew. The camera is the world's, which drew more. The
+        // first frames find the place, with the last camera written; from the fourth on both cameras are told apart.
+        std::printf("unity camera: the hands drawn with a lens of their own in the world's pass\n");
+        const auto writeCamera = [&](const float (&values)[92]) {
+            D3D11_MAPPED_SUBRESOURCE mapped{};
+            if (FAILED(immediate->Map(unityBuffer.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped)) || !mapped.pData) return false;
+            std::memcpy(mapped.pData, values, sizeof(values));
+            immediate->Unmap(unityBuffer.Get(), 0);
+            return true;
+        };
+        live11::SetCameraRead(true);
+        live_policy::SceneCamera worldBefore;
+        for (uint32_t index = 0; index < 8; ++index) {
+            float world[92]{}, hands[92]{};
+            unityFrame(index, world);
+            unityFrame(index, hands, 1.7);
+            if (!writeCamera(world)) return Fail("Map of Unity's buffer for the world");
+            immediate->ClearDepthStencilView(sceneDsv.Get(), D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 0.0f, 0);
+            rectPipeline();
+            ID3D11Buffer* const unityBound = unityBuffer.Get();
+            immediate->VSSetConstantBuffers(2, 1, &unityBound);
+            immediate->OMSetRenderTargets(1, &sceneTarget, sceneDsv.Get());
+            immediate->RSSetViewports(1, &sceneViewport);
+            drawRect(kSceneDraws);
+            if (!writeCamera(hands)) return Fail("Map of Unity's buffer for the hands");
+            drawRect(2);
+            leaveScene();
+            ID3D11Buffer* const noBuffer = nullptr;
+            immediate->VSSetConstantBuffers(2, 1, &noBuffer);
+            live11::Capture capture;
+            present(capture);
+            const live_policy::SceneCamera reading = live_policy::FindSceneCamera(world, 92, kWidth, kHeight);
+            float want[11]{};
+            if (index >= 3) {
+                if (!capture.depthFresh || capture.depthDraws != kSceneDraws + 2)
+                    return Fail("two cameras in a pass: the draws were not all counted once");
+                if (!capture.cameraKnown || !live_policy::CameraClipToPrevClip(worldBefore, reading, want))
+                    return Fail("two cameras in a pass: no camera");
+                for (uint32_t k = 0; k < 11; ++k)
+                    if (std::fabs(capture.camera[k] - want[k]) > 1e-6f) {
+                        std::printf("two cameras, frame %u: coefficient %u is %.7f, the world's %.7f\n", index, k,
+                            double(capture.camera[k]), double(want[k]));
+                        return Fail("two cameras in a pass: the camera is not the world's, which drew the most");
+                    }
+            }
+            worldBefore = reading;
+        }
+        live11::SetCameraRead(false);
+        live11::DescribeCamera(unityLine, sizeof(unityLine));
+        std::printf("two cameras in a pass: %s\n", unityLine);
+        unsigned long long several = 0;
+        const char* const severalAt = std::strstr(unityLine, "several=");
+        if (!severalAt || std::sscanf(severalAt, "several=%llu", &several) != 1 || several < 5)
+            return Fail("two cameras in a pass: not told apart on every frame after the place was known");
+    }
+
+    // The game's own screen texture while DLSS upscales at the scene event (OpenRedirect, screenrole.1), in a frame like
+    // Jalopy's (22 Dec): an image effect draws into a scratch texture of the camera's size first, that goes onto the
+    // camera's image, the scratch texture is bound again, then the camera's image is copied to the screen texture and
+    // that is stretched over the back buffer, where the game draws a mark of its own at the end. The scratch texture was
+    // taken for the screen before, and covered the back buffer. Now the first two windows show DLSS's image through the
+    // game's own smaller screen, and from the third on it is on the back buffer texel for texel. A game that takes two
+    // screen textures in turns is followed too.
+    {
+        std::printf("scene window: the screen texture among an image effect's\n");
+        live11::SetJitter(0.0f, 0.0f);
+        live11::SetGameEffects(false, false);
+        constexpr UINT kSmallWidth = kWidth / 2, kSmallHeight = kHeight / 2;
+        static_assert(kSmallWidth * 2 == kWidth && kSmallHeight * 2 == kHeight && kSmallWidth % 2 == 0 && kSmallHeight % 2 == 0);
+        struct Surface
+        {
+            ComPtr<ID3D11Texture2D> texture;
+            ComPtr<ID3D11RenderTargetView> target;
+            ComPtr<ID3D11ShaderResourceView> read;
+        };
+        const auto surface = [&](UINT width, UINT height, Surface& made) {
+            return makeTexture(width, height, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, made.texture)
+                && SUCCEEDED(device->CreateRenderTargetView(made.texture.Get(), nullptr, &made.target))
+                && SUCCEEDED(device->CreateShaderResourceView(made.texture.Get(), nullptr, &made.read));
+        };
+        Surface cameraImage, scratch, screens[2], upscaled, backBuffer;
+        if (!surface(kSmallWidth, kSmallHeight, cameraImage) || !surface(kSmallWidth, kSmallHeight, scratch)
+            || !surface(kSmallWidth, kSmallHeight, screens[0]) || !surface(kSmallWidth, kSmallHeight, screens[1])
+            || !surface(kWidth, kHeight, upscaled) || !surface(kWidth, kHeight, backBuffer))
+            return Fail("scene window: textures");
+        const auto stretchVsCode = Compile(kSceneShaders, sizeof(kSceneShaders) - 1, "StretchVS", "vs_5_0");
+        const auto stretchPsCode = Compile(kSceneShaders, sizeof(kSceneShaders) - 1, "StretchPS", "ps_5_0");
+        ComPtr<ID3D11VertexShader> stretchVs;
+        ComPtr<ID3D11PixelShader> stretchPs;
+        if (!stretchVsCode || !stretchPsCode
+            || FAILED(device->CreateVertexShader(stretchVsCode->GetBufferPointer(), stretchVsCode->GetBufferSize(), nullptr, &stretchVs))
+            || FAILED(device->CreatePixelShader(stretchPsCode->GetBufferPointer(), stretchPsCode->GetBufferSize(), nullptr, &stretchPs)))
+            return Fail("scene window: shaders");
+        // DLSS's image: every texel unlike its neighbours, so a pass through the smaller screen shows.
+        const auto pattern = [](UINT x, UINT y, uint8_t* texel) {
+            texel[0] = uint8_t(40 + (x & 1) * 100);
+            texel[1] = uint8_t(60 + (y & 1) * 120);
+            texel[2] = uint8_t(20 + (x / 16 + y / 16) % 8 * 25);
+            texel[3] = 255;
+        };
+        std::vector<uint8_t> image(size_t(kWidth) * kHeight * 4);
+        for (UINT y = 0; y < kHeight; ++y)
+            for (UINT x = 0; x < kWidth; ++x) pattern(x, y, image.data() + (size_t(y) * kWidth + x) * 4);
+        const auto port = [&](float left, float top, float width, float height) {
+            D3D11_VIEWPORT made{};
+            made.TopLeftX = left;
+            made.TopLeftY = top;
+            made.Width = width;
+            made.Height = height;
+            made.MaxDepth = 1.0f;
+            immediate->RSSetViewports(1, &made);
+        };
+        const auto bind = [&](const Surface& to) {
+            ID3D11RenderTargetView* const view = to.target.Get();
+            immediate->OMSetRenderTargets(1, &view, nullptr);
+        };
+        const auto read = [&](UINT slot, const Surface& from) {
+            ID3D11ShaderResourceView* const view = from.read.Get();
+            immediate->PSSetShaderResources(slot, 1, &view);
+        };
+        constexpr UINT kEffectWidth = 160, kEffectHeight = 90, kMarkLeft = 600, kMarkTop = 330, kMarkSide = 20;
+        const auto window = [&](const Surface& screen, bool sharp) -> const char* {
+            const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f}, red[4] = {1.0f, 0.0f, 0.0f, 1.0f}, green[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+            immediate->UpdateSubresource(upscaled.texture.Get(), 0, nullptr, image.data(), kWidth * 4, 0);
+            immediate->ClearRenderTargetView(backBuffer.target.Get(), black);
+            immediate->ClearRenderTargetView(screen.target.Get(), black);
+            if (!live11::OpenRedirect(cameraImage.texture.Get(), upscaled.texture.Get(), backBuffer.texture.Get()))
+                return "the window did not open";
+            immediate->OMSetDepthStencilState(nullptr, 0);
+            immediate->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            immediate->VSSetShader(stretchVs.Get(), nullptr, 0);
+            immediate->PSSetShader(stretchPs.Get(), nullptr, 0);
+            // The effect: into its scratch texture, and that onto the top left quarter of the camera's image.
+            bind(scratch);
+            port(0.0f, 0.0f, float(kSmallWidth), float(kSmallHeight));
+            immediate->ClearRenderTargetView(scratch.target.Get(), red);
+            bind(cameraImage);
+            port(0.0f, 0.0f, float(kEffectWidth), float(kEffectHeight));
+            read(3, scratch);
+            immediate->Draw(3, 0);
+            immediate->PSSetShaderResources(3, 1, &noInput);
+            bind(scratch);
+            immediate->ClearRenderTargetView(scratch.target.Get(), green);
+            // The camera's image to the game's screen, and that over the back buffer (a stale view of it in a slot
+            // the stretch does not read, as games leave them).
+            bind(screen);
+            port(0.0f, 0.0f, float(kSmallWidth), float(kSmallHeight));
+            read(3, cameraImage);
+            immediate->Draw(3, 0);
+            bind(backBuffer);
+            port(0.0f, 0.0f, float(kWidth), float(kHeight));
+            read(3, screen);
+            read(6, screen);
+            immediate->Draw(3, 0);
+            // The game's own mark on the back buffer after its stretch.
+            port(float(kMarkLeft), float(kMarkTop), float(kMarkSide), float(kMarkSide));
+            read(3, scratch);
+            immediate->Draw(3, 0);
+            live11::CloseRedirect();
+            const live11::RedirectOutcome outcome = live11::LastRedirect();
+            ComPtr<ID3D11ShaderResourceView> left;
+            immediate->PSGetShaderResources(6, 1, &left);
+            immediate->PSSetShaderResources(3, 1, &noInput);
+            immediate->PSSetShaderResources(6, 1, &noInput);
+            immediate->OMSetRenderTargets(0, nullptr, nullptr);
+            if (left.Get() != screen.read.Get()) return "the game's own view of its screen is not back in its slot";
+            std::vector<uint8_t> shown;
+            if (!ReadBack(device.Get(), immediate.Get(), backBuffer.texture.Get(), 4, shown)) return "the back buffer could not be read";
+            for (UINT y = 0; y < kHeight; ++y)
+                for (UINT x = 0; x < kWidth; ++x) {
+                    uint8_t want[4]{};
+                    // Through the smaller screen each of its texels takes one of DLSS's image's, the lower right of its four.
+                    pattern(sharp ? x : x / 2 * 2 + 1, sharp ? y : y / 2 * 2 + 1, want);
+                    if (x < kEffectWidth * 2 && y < kEffectHeight * 2) want[0] = 255, want[1] = want[2] = 0;
+                    if (x >= kMarkLeft && x < kMarkLeft + kMarkSide && y >= kMarkTop && y < kMarkTop + kMarkSide)
+                        want[0] = want[2] = 0, want[1] = 255;
+                    const uint8_t* const texel = shown.data() + (size_t(y) * kWidth + x) * 4;
+                    if (std::abs(int(texel[0]) - int(want[0])) > 1 || std::abs(int(texel[1]) - int(want[1])) > 1
+                        || std::abs(int(texel[2]) - int(want[2])) > 1) {
+                        std::printf("scene window (%s): the back buffer at %u,%u is %u,%u,%u, wanted %u,%u,%u\n",
+                            sharp ? "at its size" : "through the smaller screen", x, y, unsigned(texel[0]), unsigned(texel[1]),
+                            unsigned(texel[2]), unsigned(want[0]), unsigned(want[1]), unsigned(want[2]));
+                        return "the back buffer does not show the game's frame";
+                    }
+                }
+            if (!outcome.opened || outcome.failed || outcome.substitutions != 1 || outcome.binds != (sharp ? 1u : 0u)
+                || outcome.stretched != sharp || outcome.cameraBinds != 1) {
+                std::printf("scene window: opened=%d failed=%d (%s) substitutions=%u binds=%u camera_binds=%u stretched=%d\n", outcome.opened,
+                    outcome.failed, outcome.why, outcome.substitutions, outcome.binds, outcome.cameraBinds, outcome.stretched);
+                return "LastRedirect does not say what the window did";
+            }
+            return nullptr;
+        };
+        const struct { int screen; bool sharp; } windows[] = {{0, false}, {0, false}, {0, true}, {0, true},
+            {1, false}, {0, true}, {1, true}, {0, true}, {0, true}};
+        for (size_t index = 0; index < std::size(windows); ++index)
+            if (const char* const wrong = window(screens[windows[index].screen], windows[index].sharp)) {
+                std::printf("scene window %zu: %s\n", index + 1, wrong);
+                return Fail("the game's screen texture among an image effect's");
+            }
+        rectPipeline();
+        immediate->RSSetViewports(1, &sceneViewport);
+    }
+
+    // indiefix.2: a game that draws its scene into two depth targets in turns. Once the order is known every frame's own
+    // depth is handed over, moved by the offset like any other, and under one and the same key. (Not before the compute
+    // anti-aliasing case, whose frames have to follow the pixel case's: the offsets it foresees go by the frame.)
+    // depthturns.1: and into four (GitHub 254), with one draw a frame into the target of two frames before.
+    for (const uint32_t inTurns : {2u, 4u})
+    {
+        std::printf("%u scene targets drawn in turns\n", inTurns);
+        ComPtr<ID3D11Resource> sceneResource;
+        ComPtr<ID3D11Texture2D> sceneTexture, twins[3];
+        ComPtr<ID3D11DepthStencilView> twinDsvs[3];
+        ID3D11DepthStencilView* order[4] = {sceneDsv.Get()};
+        D3D11_TEXTURE2D_DESC twinDesc{};
+        D3D11_DEPTH_STENCIL_VIEW_DESC twinView{};
+        sceneDsv->GetResource(&sceneResource);
+        sceneDsv->GetDesc(&twinView);
+        if (FAILED(sceneResource.As(&sceneTexture))) return Fail("the scene's depth texture");
+        sceneTexture->GetDesc(&twinDesc);
+        for (uint32_t twin = 0; twin + 1 < inTurns; ++twin)
+        {
+            if (FAILED(device->CreateTexture2D(&twinDesc, nullptr, &twins[twin]))
+                || FAILED(device->CreateDepthStencilView(twins[twin].Get(), &twinView, &twinDsvs[twin])))
+                return Fail("another scene target");
+            order[twin + 1] = twinDsvs[twin].Get();
+        }
+        rectPipeline();
+        constexpr uint32_t learned = live_policy::DepthTurns::kHistory + live_policy::DepthTurns::kProof + 1;
+        uint64_t key = 0;
+        for (uint32_t frame = 0; frame < learned * 3; ++frame)
+        {
+            const bool jittered = frame >= learned * 2;
+            const float x = jittered ? 0.25f : 0.0f, y = jittered ? -0.25f : 0.0f;
+            live11::SetJitter(x, y);
+            beginFrame();
+            ID3D11DepthStencilView* const now = order[frame % inTurns];
+            immediate->ClearDepthStencilView(now, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 0.0f, 0);
+            immediate->RSSetViewports(1, &sceneViewport);
+            if (inTurns > 2)
+            {
+                immediate->OMSetRenderTargets(1, &sceneTarget, order[(frame + inTurns - 2) % inTurns]);
+                drawRect(1);
+            }
+            immediate->OMSetRenderTargets(1, &sceneTarget, now);
+            drawRect(kSceneDraws);
+            immediate->OMSetRenderTargets(0, nullptr, nullptr);
+            live11::Capture capture;
+            live11::CaptureFrame(capture);
+            live11::EndFrame();
+            if (frame < learned) continue;
+            if (!key) key = capture.depthKey;
+            Span span;
+            if (!captureIs(capture, jittered, x, y, false) || !depthSpan(capture, span)
+                || !SpanIs("the turn's depth", span, jittered ? kSpanRightUp : kSpanOwn))
+            {
+                std::printf("frame %u\n", frame);
+                return Fail("a frame drawn into one of the targets in turns had no depth of its own");
+            }
+            if (capture.depthKey != key) return Fail("the targets in turns were handed over as different scenes");
+        }
+        live11::SetJitter(0.0f, 0.0f);
+        // The game goes back to one of them: the picker's again.
+        for (uint32_t frame = 0; frame < live_policy::kDepthSwitchFrames + learned; ++frame)
+        {
+            beginFrame();
+            immediate->RSSetViewports(1, &sceneViewport);
+            immediate->OMSetRenderTargets(1, &sceneTarget, sceneDsv.Get());
+            drawRect(kSceneDraws);
+            leaveScene();
+            live11::Capture capture;
+            live11::CaptureFrame(capture);
+            live11::EndFrame();
+            if (frame > live_policy::kDepthSwitchFrames && !captureIs(capture, false, 0.0f, 0.0f, false))
+                return Fail("one target again after several in turns");
+        }
     }
 
     // The scene drawn into the top-left two thirds of its targets, as Unreal Engine 4 draws it below 100 % screen
@@ -1735,6 +2361,36 @@ int Run(bool singleThreaded)
         present(capture);
         if (!capture.regionPart || !readRegion(moved) || atZero != moved) return Fail("offset subregion differs from reference");
         std::printf("offset DX11 region: %zu depth bytes agree at (0,0) and (92,50)\n", moved.size());
+        // gameprofile.6: a scene drawn a pixel short of a whole part goes on whole while the engine's parts are known
+        // (SetWholeParts), its scissor with it, and as the game set it while they are not.
+        for (const bool known : {true, false}) {
+            live11::SetWholeParts(known ? kWidth : 0, known ? kHeight : 0);
+            const uint32_t wide = known ? 384u : 383u, high = known ? 216u : 215u;
+            partViewport = sceneViewport;
+            partViewport.Width = 383.0f;
+            partViewport.Height = 215.0f;
+            const D3D11_RECT cut{0, 0, 383, 215};
+            beginFrame();
+            immediate->OMSetRenderTargets(1, &sceneTarget, sceneDsv.Get());
+            immediate->RSSetViewports(1, &partViewport);
+            immediate->RSSetScissorRects(1, &cut);
+            D3D11_VIEWPORT held{};
+            D3D11_RECT heldRect{};
+            UINT views = 1, rects = 1;
+            immediate->RSGetViewports(&views, &held);
+            immediate->RSGetScissorRects(&rects, &heldRect);
+            drawRect(kSceneDraws);
+            leaveScene();
+            present(capture);
+            immediate->RSSetScissorRects(0, nullptr);
+            std::printf("whole part known=%d: viewport %.0fx%.0f scissor %ldx%ld depth %ux%u\n", int(known), held.Width, held.Height,
+                heldRect.right, heldRect.bottom, capture.depth.width, capture.depth.height);
+            if (views != 1 || held.Width != float(wide) || held.Height != float(high) || rects != 1 || heldRect.right != LONG(wide)
+                || heldRect.bottom != LONG(high))
+                return Fail("whole part: the game's viewport or scissor is not the size it should be");
+            if (!capture.depthFresh || !capture.regionPart || capture.depth.width != wide || capture.depth.height != high)
+                return Fail("whole part: the depth was not cut to the part the scene was drawn in");
+        }
         beginFrame();
         immediate->OMSetRenderTargets(1, &sceneTarget, sceneDsv.Get());
         immediate->RSSetViewports(1, &sceneViewport);
@@ -1808,6 +2464,65 @@ int Run(bool singleThreaded)
             || live11::OfferGameInput(typed)) return Fail("declared frame ownership and active region");
         live11::EndFrame();
         std::printf("DX11 declared input: full grid kept, late offer and mismatched dimensions refused\n");
+
+        // dlss11input.1: the game's own DLSS (runtime 6) may hand its depth over in a colour texture. Every refusal has a name,
+        // and one leaves the frame to the observer's own picks.
+        {
+            const std::vector<float> handed(size_t(kWidth) * kHeight, 0.625f);
+            D3D11_TEXTURE2D_DESC colourDesc{};
+            colourDesc.Width = kWidth;
+            colourDesc.Height = kHeight;
+            colourDesc.MipLevels = colourDesc.ArraySize = 1;
+            colourDesc.Format = DXGI_FORMAT_R32_FLOAT;
+            colourDesc.SampleDesc.Count = 1;
+            colourDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            const D3D11_SUBRESOURCE_DATA colourData{handed.data(), UINT(kWidth * sizeof(float)), 0};
+            ComPtr<ID3D11Texture2D> colourDepth;
+            if (FAILED(device->CreateTexture2D(&colourDesc, &colourData, &colourDepth))) return Fail("the handed depth's texture");
+            const auto sceneFrame = [&]() {
+                beginFrame();
+                immediate->OMSetRenderTargets(1,&sceneTarget,sceneDsv.Get());
+                immediate->RSSetViewports(1,&sceneViewport);
+                drawRect(kSceneDraws);
+                leaveScene();
+            };
+            const char* why = nullptr;
+            typed.runtime = 6;
+            typed.depth = colourDepth.Get();
+            sceneFrame();
+            if (live11::OfferGameInput(typed,&why) || std::strcmp(why,"depth_format")) return Fail("a colour depth taken unasked");
+            ++typed.motionWidth;
+            if (live11::OfferGameInput(typed,&why) || std::strcmp(why,"texture_size")) return Fail("a call of another size taken");
+            --typed.motionWidth;
+            capture = {};
+            live11::CaptureFrame(capture);
+            live11::EndFrame();
+            if (capture.gameInput || !capture.depthFresh || !capture.velocityFresh)
+                return Fail("a refused call did not leave the frame to the observer");
+            typed.colourDepth = true;
+            sceneFrame();
+            if (!live11::OfferGameInput(typed,&why) || *why) return Fail("the game's DLSS depth in a colour texture rejected");
+            capture = {};
+            live11::CaptureFrame(capture);
+            if (capture.gameInput != 6 || !capture.jitterDeclared || !capture.depthFresh || !capture.velocityFresh
+                || capture.depth.width != kWidth || capture.depth.height != kHeight) return Fail("the game's DLSS inputs not captured");
+            std::vector<uint8_t> texels;
+            if (!readRegion(texels) || texels.size() < sizeof(float)) return Fail("handed depth readback");
+            for (size_t p = 0; p + sizeof(float) <= texels.size(); p += sizeof(float)) {
+                float value = 0;
+                std::memcpy(&value,texels.data()+p,sizeof(value));
+                if (std::fabs(value-0.625f) > kDepthTolerance) return Fail("the handed depth was not the one captured");
+            }
+            if (live11::OfferGameInput(typed,&why) || std::strcmp(why,"no_open_frame")) return Fail("a late DLSS offer taken");
+            live11::EndFrame();
+            // Without a call the next frame is the observer's again.
+            sceneFrame();
+            capture = {};
+            live11::CaptureFrame(capture);
+            live11::EndFrame();
+            if (capture.gameInput || !capture.depthFresh) return Fail("the frame after the game's DLSS stopped");
+            std::printf("DX11 game DLSS: a depth in a colour texture taken when asked, refusals named, the observer back afterwards\n");
+        }
     }
 
     // Two offsets within one frame. The feed never does this (it sets the offset between frames); a game whose
@@ -2185,6 +2900,78 @@ int Run(bool singleThreaded)
                 std::printf("DX11 before HUD: %zu pixels verified, red %u to %u\n",clean.size()/4,clean[0],final[0]);
             }
             live11::EndFrame();
+        }
+
+        // screenlayers.2: Unity binds the back buffer with a depth buffer of its own for its interface's masks. That is
+        // an interface where the frame's scene was drawn into another depth target; with the scene's own, or in a frame
+        // without a scene in one (a 2D game drawing straight into the back buffer), it may be the scene. A draw that
+        // writes no colour, a mask's, changes nothing.
+        ComPtr<ID3D11Texture2D> maskDepth;
+        ComPtr<ID3D11DepthStencilView> maskDsv;
+        ComPtr<ID3D11BlendState> colourless;
+        b.RenderTargetWriteMask = 0;
+        if (!makeTexture(kWidth,kHeight,DXGI_FORMAT_D24_UNORM_S8_UINT,D3D11_BIND_DEPTH_STENCIL,maskDepth)
+            || FAILED(device->CreateDepthStencilView(maskDepth.Get(),nullptr,&maskDsv))
+            || FAILED(device->CreateBlendState(&desc,&colourless))) return Fail("the interface's depth buffer");
+        const auto kept = [&](ID3D11DepthStencilView* with, bool scene, bool masked) {
+            immediate->ClearState();
+            if (scene) {
+                beginFrame();
+                rectPipeline();
+                immediate->OMSetRenderTargets(1,&sceneTarget,sceneDsv.Get());
+                immediate->RSSetViewports(1,&sceneViewport);
+                drawRect(kSceneDraws);
+                leaveScene();
+            }
+            const float finished[] = {0.5f,0.25f,0.5f,0.f}, words[] = {0.5f,0.875f,0.0625f,0.f};
+            immediate->UpdateSubresource(constants.Get(),0,nullptr,finished,0,0);
+            immediate->VSSetShader(sceneVs.Get(),nullptr,0);
+            immediate->PSSetShader(scenePs.Get(),nullptr,0);
+            immediate->VSSetConstantBuffers(0,1,&buffer);
+            immediate->PSSetConstantBuffers(0,1,&buffer);
+            immediate->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            immediate->OMSetDepthStencilState(passState.Get(),0);
+            // The finished scene over the back buffer, as URP puts it there: no depth.
+            immediate->OMSetRenderTargets(1,&pictureTarget,nullptr);
+            immediate->RSSetViewports(1,&sceneViewport);
+            immediate->Draw(3,0);
+            immediate->OMSetRenderTargets(1,&pictureTarget,with);
+            immediate->UpdateSubresource(constants.Get(),0,nullptr,words,0,0);
+            if (masked) {
+                immediate->OMSetBlendState(colourless.Get(),nullptr,~0u);
+                immediate->Draw(6,0);
+            }
+            immediate->OMSetBlendState(overlay.Get(),nullptr,~0u);
+            immediate->DrawInstanced(6,1,0,0);
+            immediate->Draw(6,0);
+            immediate->OMSetRenderTargets(0,nullptr,nullptr);
+            live11::Capture layer{};
+            live11::PresentedTexture(picture.Get(),&layer);
+            live11::EndFrame();
+            return layer.beforeUi;
+        };
+        for (unsigned frame = 0; frame < 3; ++frame) kept(nullptr,true,false);   // the scene's depth target is picked
+        const struct { const char* what; ID3D11DepthStencilView* with; bool scene, masked, wanted; } bindings[] = {
+            {"no depth",nullptr,true,false,true}, {"a depth buffer of its own",maskDsv.Get(),true,false,true},
+            {"a mask drawn first",maskDsv.Get(),true,true,true}, {"the scene's depth buffer",sceneDsv.Get(),true,false,false},
+            {"no scene in the frame",maskDsv.Get(),false,false,false}, {"no scene and no depth",nullptr,false,false,true}};
+        for (const auto& now : bindings) {
+            const auto saved = kept(now.with,now.scene,now.masked);
+            char split[512]{};
+            live11::DescribeRedirect(split,sizeof(split));
+            const char* const said = std::strstr(split," before_interface=");
+            std::printf("interface over the back buffer, %s: %s\n",now.what,said ? said + 1 : "not described");
+            if ((saved.handle != nullptr) != now.wanted) return Fail("the picture before the interface, back buffer with a depth buffer");
+            if (!said || (std::strstr(said,"=yes") != nullptr) != now.wanted)
+                return Fail("DescribeRedirect: whether the picture before the interface was kept");
+            if (!now.wanted || !now.with) continue;
+            std::vector<uint8_t> clean;
+            ComPtr<ID3D11Texture2D> opened;
+            if (FAILED(device1->OpenSharedResource1(saved.handle,IID_PPV_ARGS(&opened))) || !opened
+                || !ReadBack(device.Get(),immediate.Get(),opened.Get(),4,clean) || clean.size() != kWidth*kHeight*4)
+                return Fail("the picture before the interface: its texture");
+            for (size_t i = 0; i < clean.size(); i += 4)
+                if (clean[i] != 64) return Fail("the picture before the interface holds the interface");
         }
     }
 

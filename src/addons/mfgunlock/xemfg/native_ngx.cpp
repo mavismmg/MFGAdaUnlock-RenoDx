@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "nr_bridge.hpp"
 #include "native_ngx.hpp"
+#include "../process_exit.h"
 #include "native_frame_packet.hpp"
 #include "native_constants.hpp"
 #include "native_synthetic.hpp"
@@ -144,6 +145,7 @@ NVSDK_NGX_Result NVSDK_CONV EvaluateHook(ID3D12GraphicsCommandList* list,const N
   return result;
 }
 NVSDK_NGX_Result NVSDK_CONV ReleaseHook(NVSDK_NGX_Handle* handle) {
+  if(process_exit::Underway()) return NVSDK_NGX_Result_Success; // 1.13.1, before any lock
   if(handle) { std::lock_guard guard(lock); superSampling.erase(handle); }
   if(handle)
     if(const auto released=nrbridge::g_released.load(std::memory_order_acquire)) released(handle);

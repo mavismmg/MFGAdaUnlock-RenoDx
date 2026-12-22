@@ -83,6 +83,10 @@ set(XEMFG_GPU_PASS_SOURCES native_dejitter.cpp native_hud_copy.cpp "${XEMFG_SHAD
   native_scrgb.cpp "${XEMFG_SHADER_HEADERS}/native_scrgb_vs.h" "${XEMFG_SHADER_HEADERS}/native_scrgb_ps.h")
 
 # 1.13.1: DLSS and frame generation in games without DLSS.
+set(XEMFG_VULKAN_HEADERS "${CMAKE_SOURCE_DIR}/../../../deps/vulkan-headers/include" CACHE PATH
+  "Khronos Vulkan-Headers include directory (1.3 or later)")
+set(XEMFG_XVK_PROGRAMS "${CMAKE_SOURCE_DIR}/../../../deps/xvk-programs" CACHE PATH
+  "Folder written by tools/extract_xvk_programs.py")
 add_subdirectory(../scene_feed scene_feed)
 add_library(mfgunlock_native_xemfg SHARED ../addon.cpp ${XEMFG_MODEL_SOURCES}
   ${XEMFG_GPU_PASS_SOURCES}
@@ -178,7 +182,8 @@ target_link_libraries(ngx_sr_app PRIVATE d3d12 dxgi dxguid d3dcompiler user32 ad
 # 1.13.1: a game with no upscaler, in DirectX 11 or 12 (scene_feed/).
 add_executable(scene_app "${CMAKE_SOURCE_DIR}/scene_app.cpp")
 target_compile_definitions(scene_app PRIVATE NOMINMAX UNICODE _UNICODE)
-target_link_libraries(scene_app PRIVATE d3d11 d3d12 dxgi dxguid d3dcompiler user32)
+target_include_directories(scene_app PRIVATE "${RENODX_SOURCE_DIR}/external/Streamline/external/ngx-sdk/include")
+target_link_libraries(scene_app PRIVATE d3d11 d3d12 dxgi dxguid d3dcompiler user32 advapi32)
 # 1.12.0 plan (DLSS 5, N0.1): the NGX feature ids the driver's NGX core answers for (a research tool, no test).
 add_executable(ngx_feature_probe "${CMAKE_SOURCE_DIR}/ngx_feature_probe.cpp")
 target_compile_definitions(ngx_feature_probe PRIVATE NOMINMAX UNICODE _UNICODE)
@@ -706,10 +711,6 @@ endforeach()
 # Vulkan headers and the locally extracted SPIR-V program set exist
 # (tools/extract_xvk_programs.py): the SPIR-V derives from Intel's DXIL and is
 # never committed.
-set(XEMFG_VULKAN_HEADERS "${CMAKE_SOURCE_DIR}/../../../deps/vulkan-headers/include" CACHE PATH
-  "Khronos Vulkan-Headers include directory (1.3 or later)")
-set(XEMFG_XVK_PROGRAMS "${CMAKE_SOURCE_DIR}/../../../deps/xvk-programs" CACHE PATH
-  "Folder written by tools/extract_xvk_programs.py")
 if(EXISTS "${XEMFG_VULKAN_HEADERS}/vulkan/vulkan.h" AND EXISTS "${XEMFG_XVK_PROGRAMS}/programs.json")
   find_package(Python3 COMPONENTS Interpreter REQUIRED)
   set(XEMFG_XVK_GENERATED "${CMAKE_CURRENT_BINARY_DIR}/xvk")
@@ -758,4 +759,10 @@ if(EXISTS "${XEMFG_VULKAN_HEADERS}/vulkan/vulkan.h" AND EXISTS "${XEMFG_XVK_PROG
   target_compile_features(ngx_sr_vk_app PRIVATE cxx_std_20)
   target_link_libraries(ngx_sr_vk_app PRIVATE d3d12 dxgi dxguid user32 advapi32 winmm)
   target_include_directories(ngx_sr_app PRIVATE "${XEMFG_VULKAN_HEADERS}")  # --vulkan-probe
+  # 1.13.1: a Vulkan game without DLSS (scene_feed/feed_vulkan.cpp).
+  add_executable(scene_vk_app "${CMAKE_SOURCE_DIR}/scene_vk_app.cpp")
+  target_compile_definitions(scene_vk_app PRIVATE NOMINMAX UNICODE _UNICODE)
+  target_include_directories(scene_vk_app PRIVATE "${XEMFG_VULKAN_HEADERS}")
+  target_compile_features(scene_vk_app PRIVATE cxx_std_20)
+  target_link_libraries(scene_vk_app PRIVATE user32 winmm)
 endif()

@@ -439,7 +439,7 @@ int Run(bool checked)
     if (FAILED(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&nextQueue)))
         || live12::UseQueue(nullptr) || !live12::UseQueue(nextQueue.Get()) || !live12::UseQueue(queue.Get()))
         return Fail("the observer could not follow a replacement direct queue");
-    char line[400]{};
+    char line[640]{};
     live12::Describe(line, sizeof(line));
     if (!line[0]) return Fail("Describe is empty before the first frame");
     std::printf("%s\n", line);
@@ -931,6 +931,44 @@ int Run(bool checked)
         if (!ok) return Fail("cross-queue evidence");
     }
 
+    // V1.8.1: an aliasing barrier that names only the texture coming in, as Unreal Engine 5's transient allocator records
+    // them, takes what shares that texture's memory. The scene's depth has memory of its own and keeps its contents, even
+    // past a barrier that names no texture at all.
+    {
+        D3D12_HEAP_DESC heapDesc{};
+        heapDesc.SizeInBytes = 4ull << 20;
+        heapDesc.Properties = defaultHeap;
+        heapDesc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES;
+        D3D12_RESOURCE_DESC smallDesc{};
+        smallDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        smallDesc.Width = smallDesc.Height = 64;
+        smallDesc.DepthOrArraySize = 1;
+        smallDesc.MipLevels = 1;
+        smallDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        smallDesc.SampleDesc.Count = 1;
+        smallDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        ComPtr<ID3D12Heap> transient;
+        ComPtr<ID3D12Resource> incoming;
+        if (FAILED(device->CreateHeap(&heapDesc, IID_PPV_ARGS(&transient))) || FAILED(device->CreatePlacedResource(transient.Get(), 0, &smallDesc,
+                D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&incoming))))
+            return Fail("aliasing: a placed texture");
+        for (int named = 1; named >= 0; --named) {
+            if (!openList(list.Get(), allocator.Get(), true)) return Fail("aliasing: reset");
+            scenePass(list.Get(), false, true);
+            restScene(list.Get());
+            D3D12_RESOURCE_BARRIER alias{};
+            alias.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+            alias.Aliasing.pResourceAfter = named ? incoming.Get() : nullptr;
+            list->ResourceBarrier(1, &alias);
+            if (!present({list.Get()})) return Fail("aliasing: the frame");
+            live12::Describe(line, sizeof(line));
+            std::printf("aliasing barrier, texture coming in named=%d fresh=%d %s\n", named, int(capture.depthFresh), line);
+            if (!capture.depthFresh) return Fail("aliasing: the scene's depth");
+            if (!std::strstr(line, " alias=1/0")) return Fail("Describe: aliasing barriers");
+        }
+        if (!plainFrame(nullptr) || !capture.depthFresh) return Fail("aliasing: the frame after");
+    }
+
     D3D12_FEATURE_DATA_D3D12_OPTIONS12 options{};
     ComPtr<ID3D12GraphicsCommandList7> enhanced;
     if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12,&options,sizeof(options)))
@@ -1183,9 +1221,27 @@ void SideCS(uint3 id : SV_DispatchThreadID)
     nextHistory[id.xy] = value;
 }
 [numthreads(8, 8, 1)]
+void HalfCS(uint3 id : SV_DispatchThreadID)
+{
+    const uint2 full = id.xy * 2;
+    float4 value = lerp(picture[full], history[id.xy], 0.5);
+    value.w += (velocity[full].x + depth[full]) * 1e-30;
+    nextHistory[id.xy] = value;
+}
+[numthreads(8, 8, 1)]
+void DepthCS(uint3 id : SV_DispatchThreadID)
+{
+    nextHistory[id.xy] = depth[id.xy].xxxx;
+}
+[numthreads(8, 8, 1)]
 void PostCS(uint3 id : SV_DispatchThreadID)
 {
     nextHistory[id.xy] = jitter;
+}
+Texture2D<float4> shown : register(t4);
+float4 ScreenPS(float4 position : SV_Position) : SV_Target0
+{
+    return shown[uint2(position.xy)];
 }
 )";
 constexpr int kTaaFrames = 200;
@@ -1313,8 +1369,13 @@ int RunTaa(bool checked)
         return Fail("TAA: root signatures");
 
     const auto sceneVs = CompileTaa("SceneVS", "vs_5_0"), scenePs = CompileTaa("ScenePS", "ps_5_0");
-    const auto taaCs = CompileTaa("TaaCS", "cs_5_0"), postCs = CompileTaa("PostCS", "cs_5_0");
-    if (!sceneVs || !scenePs || !taaCs || !postCs) return Fail("TAA: shaders");
+    const auto fullCs = CompileTaa("TaaCS", "cs_5_0"), postCs = CompileTaa("PostCS", "cs_5_0"), screenPs = CompileTaa("ScreenPS", "ps_5_0");
+    if (!sceneVs || !scenePs || !fullCs || !postCs || !screenPs) return Fail("TAA: shaders");
+    // V1.8.1: without its reflection, as Unreal Engine's shaders are.
+    ComPtr<ID3DBlob> taaCs;
+    if (FAILED(D3DStripShader(fullCs->GetBufferPointer(), fullCs->GetBufferSize(),
+            D3DCOMPILER_STRIP_REFLECTION_DATA | D3DCOMPILER_STRIP_DEBUG_INFO, &taaCs)))
+        return Fail("TAA: a shader without its reflection");
     D3D12_GRAPHICS_PIPELINE_STATE_DESC scene{};
     scene.pRootSignature = sceneRoot.Get();
     scene.VS = {sceneVs->GetBufferPointer(), sceneVs->GetBufferSize()};
@@ -1355,6 +1416,64 @@ int RunTaa(bool checked)
         || FAILED(device->CreateComputePipelineState(&post, IID_PPV_ARGS(&postPipeline))))
         return Fail("TAA: pipelines");
     if (!live12::testing::Reflected(taaPipeline.Get(), true)) return Fail("TAA: legacy compute reflection");
+    // V1.8.1: the pass that brings the image to the screen, drawn from an index buffer as Unreal Engine draws its own.
+    D3D12_DESCRIPTOR_RANGE screenRange{};
+    screenRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    screenRange.NumDescriptors = 1;
+    screenRange.BaseShaderRegister = 4;
+    D3D12_ROOT_PARAMETER screenParameters[2]{};
+    screenParameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    screenParameters[0].DescriptorTable.NumDescriptorRanges = 1;
+    screenParameters[0].DescriptorTable.pDescriptorRanges = &screenRange;
+    screenParameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    screenParameters[1].Constants.Num32BitValues = 4;
+    D3D12_ROOT_SIGNATURE_DESC screenRootDesc{};
+    screenRootDesc.NumParameters = 2;
+    screenRootDesc.pParameters = screenParameters;
+    ComPtr<ID3D12RootSignature> screenRoot;
+    if (!rootSignature(screenRootDesc, screenRoot)) return Fail("TAA: the screen pass's root signature");
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC screenDesc = scene;
+    screenDesc.pRootSignature = screenRoot.Get();
+    screenDesc.PS = {screenPs->GetBufferPointer(), screenPs->GetBufferSize()};
+    screenDesc.DepthStencilState.DepthEnable = FALSE;
+    screenDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+    screenDesc.DSVFormat = DXGI_FORMAT_UNKNOWN;
+    screenDesc.NumRenderTargets = 1;
+    screenDesc.RTVFormats[0] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    screenDesc.RTVFormats[1] = DXGI_FORMAT_UNKNOWN;
+    ComPtr<ID3D12PipelineState> screenPipeline;
+    if (FAILED(device->CreateGraphicsPipelineState(&screenDesc, IID_PPV_ARGS(&screenPipeline)))) return Fail("TAA: the screen pass's pipeline");
+    // unrealup.3: the half-size effect, and the draw that adds it to the picture.
+    const auto halfCs = CompileTaa("HalfCS", "cs_5_0");
+    if (!halfCs) return Fail("TAA: the half-size effect's shader");
+    D3D12_COMPUTE_PIPELINE_STATE_DESC halfDesc = taa;
+    halfDesc.CS = {halfCs->GetBufferPointer(), halfCs->GetBufferSize()};
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC addedDesc = screenDesc;
+    addedDesc.BlendState.RenderTarget[0].BlendEnable = TRUE;
+    addedDesc.BlendState.RenderTarget[0].DestBlend = D3D12_BLEND_ONE;
+    addedDesc.BlendState.RenderTarget[0].DestBlendAlpha = D3D12_BLEND_ONE;
+    ComPtr<ID3D12PipelineState> halfPipeline, addedPipeline;
+    if (FAILED(device->CreateComputePipelineState(&halfDesc, IID_PPV_ARGS(&halfPipeline)))
+        || FAILED(device->CreateGraphicsPipelineState(&addedDesc, IID_PPV_ARGS(&addedPipeline))))
+        return Fail("TAA: the half-size effect's pipelines");
+    ComPtr<ID3D12Resource> indexBuffer;
+    {
+        D3D12_HEAP_PROPERTIES upload{};
+        upload.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = 256;
+        desc.Height = desc.DepthOrArraySize = desc.MipLevels = 1;
+        desc.SampleDesc.Count = 1;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        void* data = nullptr;
+        if (FAILED(device->CreateCommittedResource(&upload, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                IID_PPV_ARGS(&indexBuffer))) || FAILED(indexBuffer->Map(0, nullptr, &data)) || !data)
+            return Fail("TAA: an index buffer");
+        const uint32_t indices[3] = {0, 1, 2};
+        std::memcpy(data, indices, sizeof(indices));
+        indexBuffer->Unmap(0, nullptr);
+    }
     const auto sideCs = CompileTaa("SideCS", "cs_5_0");
     if (!sideCs) return Fail("TAA: secondary view shader");
     D3D12_COMPUTE_PIPELINE_STATE_DESC side = taa;
@@ -1423,11 +1542,11 @@ int RunTaa(bool checked)
     D3D12_HEAP_PROPERTIES defaultHeap{};
     defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
     const auto texture = [&](DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES initial, const D3D12_CLEAR_VALUE* clear,
-                             ComPtr<ID3D12Resource>& made) {
+                             ComPtr<ID3D12Resource>& made, UINT reduced = 1) {
         D3D12_RESOURCE_DESC desc{};
         desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-        desc.Width = kWidth;
-        desc.Height = kHeight;
+        desc.Width = kWidth / reduced;
+        desc.Height = kHeight / reduced;
         desc.DepthOrArraySize = 1;
         desc.MipLevels = 1;
         desc.Format = format;
@@ -1448,23 +1567,32 @@ int RunTaa(bool checked)
         || !texture(DXGI_FORMAT_R16G16B16A16_FLOAT, stored, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, history[1])
         || !texture(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, image))
         return Fail("TAA: textures");
+    ComPtr<ID3D12Resource> screen;
+    if (!texture(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, screen))
+        return Fail("TAA: the screen");
     ComPtr<ID3D12Resource> sideOutput, sideHistory;
     if (!texture(DXGI_FORMAT_R16G16B16A16_FLOAT, stored, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, sideOutput)
         || !texture(DXGI_FORMAT_R16G16B16A16_FLOAT, stored, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, sideHistory))
         return Fail("TAA: secondary view targets");
+    // unrealup.3: an effect that smooths itself over time at half size, added to the picture before the anti-aliasing.
+    ComPtr<ID3D12Resource> half[2];
+    for (auto& made : half)
+        if (!texture(DXGI_FORMAT_R16G16B16A16_FLOAT, stored, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, made, 2))
+            return Fail("TAA: the half-size effect's targets");
 
     // Views: render targets and depth as before; the pass's table in a CPU heap first, copied to the shader-visible
     // heap as games do. Two tables, one per history in turn.
     D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
     heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-    heapDesc.NumDescriptors = 3;
+    heapDesc.NumDescriptors = 4;
     ComPtr<ID3D12DescriptorHeap> rtvHeap, dsvHeap, staging, visible, otherHeap;
     if (FAILED(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&rtvHeap)))) return Fail("TAA: heaps");
     heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
     heapDesc.NumDescriptors = 1;
     if (FAILED(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&dsvHeap)))) return Fail("TAA: heaps");
     heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    heapDesc.NumDescriptors = 12;
+    constexpr UINT kHalfViews = 13, kHalfShown = kHalfViews + 12, kViews = kHalfShown + 2;
+    heapDesc.NumDescriptors = kViews;
     if (FAILED(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&staging)))) return Fail("TAA: heaps");
     heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&visible))) || FAILED(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&otherHeap))))
@@ -1480,6 +1608,8 @@ int RunTaa(bool checked)
     device->CreateRenderTargetView(velocity.Get(), &velocityView, targets);
     device->CreateRenderTargetView(picture.Get(), nullptr, D3D12_CPU_DESCRIPTOR_HANDLE{targets.ptr + rtvIncrement});
     device->CreateRenderTargetView(image.Get(), nullptr, imageRtv);
+    const D3D12_CPU_DESCRIPTOR_HANDLE screenRtv{targets.ptr + 3 * rtvIncrement};
+    device->CreateRenderTargetView(screen.Get(), nullptr, screenRtv);
     D3D12_DEPTH_STENCIL_VIEW_DESC depthView{};
     depthView.Format = DXGI_FORMAT_D32_FLOAT;
     depthView.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
@@ -1492,17 +1622,49 @@ int RunTaa(bool checked)
         read.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         read.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         read.Texture2D.MipLevels = 1;
-        read.Format = kVelocityFormat;
-        device->CreateShaderResourceView(velocity.Get(), &read, slot(set * 6 + 0));
-        read.Format = DXGI_FORMAT_R32_FLOAT;
-        device->CreateShaderResourceView(depth.Get(), &read, slot(set * 6 + 1));
-        read.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        device->CreateShaderResourceView(picture.Get(), &read, slot(set * 6 + 2));
+        for (const UINT table : {set * 6, kHalfViews + set * 6})
+        {
+            read.Format = kVelocityFormat;
+            device->CreateShaderResourceView(velocity.Get(), &read, slot(table + 0));
+            read.Format = DXGI_FORMAT_R32_FLOAT;
+            device->CreateShaderResourceView(depth.Get(), &read, slot(table + 1));
+            read.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+            device->CreateShaderResourceView(picture.Get(), &read, slot(table + 2));
+        }
         device->CreateShaderResourceView(history[set ^ 1].Get(), &read, slot(set * 6 + 3));
         device->CreateUnorderedAccessView(history[set].Get(), nullptr, nullptr, slot(set * 6 + 4));
         device->CreateUnorderedAccessView(output.Get(), nullptr, nullptr, slot(set * 6 + 5));
     }
-    device->CopyDescriptorsSimple(12, visible->GetCPUDescriptorHandleForHeapStart(), stagingStart, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    device->CreateShaderResourceView(output.Get(), nullptr, slot(12));
+    for (UINT set = 0; set < 2; ++set)
+    {
+        device->CreateShaderResourceView(half[set ^ 1].Get(), nullptr, slot(kHalfViews + set * 6 + 3));
+        device->CreateUnorderedAccessView(half[set].Get(), nullptr, nullptr, slot(kHalfViews + set * 6 + 4));
+        device->CreateUnorderedAccessView(half[set].Get(), nullptr, nullptr, slot(kHalfViews + set * 6 + 5));
+        device->CreateShaderResourceView(half[set].Get(), nullptr, slot(kHalfShown + set));
+    }
+    // V1.8.1: far more copies than the observer has places for them, from here to there. The views above were made once
+    // and are copied again below and later on: they have to outlast this.
+    {
+        constexpr UINT kBlock = 65536, kBlocks = 5;
+        D3D12_DESCRIPTOR_HEAP_DESC many{};
+        many.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        many.NumDescriptors = kBlock;
+        ComPtr<ID3D12DescriptorHeap> from, ring;
+        if (FAILED(device->CreateDescriptorHeap(&many, IID_PPV_ARGS(&from)))) return Fail("TAA: a heap of many views");
+        many.NumDescriptors = kBlock * kBlocks;
+        if (FAILED(device->CreateDescriptorHeap(&many, IID_PPV_ARGS(&ring)))) return Fail("TAA: a ring of many views");
+        D3D12_UNORDERED_ACCESS_VIEW_DESC nothing{};
+        nothing.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        nothing.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+        const SIZE_T first = from->GetCPUDescriptorHandleForHeapStart().ptr, into = ring->GetCPUDescriptorHandleForHeapStart().ptr;
+        for (UINT i = 0; i < kBlock; ++i)
+            device->CreateUnorderedAccessView(nullptr, nullptr, &nothing, D3D12_CPU_DESCRIPTOR_HANDLE{first + SIZE_T(i) * viewIncrement});
+        for (UINT block = 0; block < kBlocks; ++block)
+            device->CopyDescriptorsSimple(kBlock, D3D12_CPU_DESCRIPTOR_HANDLE{into + SIZE_T(block) * kBlock * viewIncrement},
+                D3D12_CPU_DESCRIPTOR_HANDLE{first}, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    }
+    device->CopyDescriptorsSimple(kViews, visible->GetCPUDescriptorHandleForHeapStart(), stagingStart, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     const D3D12_GPU_DESCRIPTOR_HANDLE tables = visible->GetGPUDescriptorHandleForHeapStart();
     device->CopyDescriptorsSimple(12, otherHeap->GetCPUDescriptorHandleForHeapStart(), stagingStart,
         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
@@ -1555,6 +1717,8 @@ int RunTaa(bool checked)
     // The same shader, dimensions and jitter can also describe a secondary view.
     // Prove the prior output reached Present and is the history this call reads.
     constexpr int unpresented = 149, partialFrame = 176, copiedFrame = 184, foreignFrame = 192;
+    // V1.8.1: a view a few rows short of its targets, which Unreal Engine 5 rounds up to whole blocks of pixels.
+    constexpr int roundedFrame = 180;
     constexpr int shortDispatch = 188;
     ComPtr<ID3D12Resource> unrelated;
     if (!texture(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE,
@@ -1569,6 +1733,99 @@ int RunTaa(bool checked)
     scene_feed::live::SceneCapture capture;
     // One frame of the game: `post`, a pass after the anti-aliasing one that sets only its pipeline and relies on the
     // root signature, table and constants the anti-aliasing pass was given.
+    // V1.8.1: every frame starts with an aliasing barrier that names only the texture coming in (Unreal Engine 5's
+    // transient allocator). The trace the pass is found by has to survive it.
+    ComPtr<ID3D12Heap> transientHeap;
+    ComPtr<ID3D12Resource> transient;
+    {
+        D3D12_HEAP_DESC heapDesc{};
+        heapDesc.SizeInBytes = 4ull << 20;
+        heapDesc.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+        heapDesc.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES;
+        D3D12_RESOURCE_DESC smallDesc{};
+        smallDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        smallDesc.Width = smallDesc.Height = 64;
+        smallDesc.DepthOrArraySize = 1;
+        smallDesc.MipLevels = 1;
+        smallDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        smallDesc.SampleDesc.Count = 1;
+        smallDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        if (FAILED(device->CreateHeap(&heapDesc, IID_PPV_ARGS(&transientHeap))) || FAILED(device->CreatePlacedResource(transientHeap.Get(), 0,
+                &smallDesc, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, IID_PPV_ARGS(&transient))))
+            return Fail("TAA: a placed texture");
+    }
+    bool screened = false;   // the image reaches the screen through a pass of its own
+    bool halved = false;     // unrealup.3: the half-size effect runs
+    // V1.8.1: the depth read by the game's compute queue and, with no fence between the two, by its direct queue again, as
+    // Unreal Engine 5 does. `joined`: the direct queue waits for the compute queue before the frame is presented.
+    D3D12_COMMAND_QUEUE_DESC asyncDesc{};
+    asyncDesc.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    ComPtr<ID3D12CommandQueue> asyncQueue;
+    ComPtr<ID3D12CommandAllocator> asyncAllocator, lateAllocator;
+    ComPtr<ID3D12GraphicsCommandList> asyncList, lateList;
+    ComPtr<ID3D12Fence> drawnFence, readFence;
+    ComPtr<ID3D12PipelineState> depthPipeline;
+    const auto depthCs = CompileTaa("DepthCS", "cs_5_0");
+    if (!depthCs) return Fail("TAA: the shader that reads the depth");
+    D3D12_COMPUTE_PIPELINE_STATE_DESC depthRead = taa;
+    depthRead.CS = {depthCs->GetBufferPointer(), depthCs->GetBufferSize()};
+    if (FAILED(device->CreateCommandQueue(&asyncDesc, IID_PPV_ARGS(&asyncQueue)))
+        || FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE, IID_PPV_ARGS(&asyncAllocator)))
+        || FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, asyncAllocator.Get(), nullptr, IID_PPV_ARGS(&asyncList)))
+        || FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&lateAllocator)))
+        || FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, lateAllocator.Get(), nullptr, IID_PPV_ARGS(&lateList)))
+        || FAILED(asyncList->Close()) || FAILED(lateList->Close())
+        || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&drawnFence)))
+        || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&readFence)))
+        || FAILED(device->CreateComputePipelineState(&depthRead, IID_PPV_ARGS(&depthPipeline))))
+        return Fail("TAA: a compute queue");
+    // Two tables of the pass's layout that hold the depth alone and one output each: the second view's textures, which
+    // nothing else uses by then.
+    ComPtr<ID3D12DescriptorHeap> depthHeap;
+    D3D12_DESCRIPTOR_HEAP_DESC depthHeapDesc{};
+    depthHeapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    depthHeapDesc.NumDescriptors = 12;
+    depthHeapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    if (FAILED(device->CreateDescriptorHeap(&depthHeapDesc, IID_PPV_ARGS(&depthHeap)))) return Fail("TAA: a heap for the depth");
+    for (UINT i = 0; i < 12; ++i)
+    {
+        const D3D12_CPU_DESCRIPTOR_HANDLE place{depthHeap->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(i) * viewIncrement};
+        D3D12_SHADER_RESOURCE_VIEW_DESC read{};
+        read.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        read.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        read.Texture2D.MipLevels = 1;
+        read.Format = DXGI_FORMAT_R32_FLOAT;
+        if (i % 6 < 4) device->CreateShaderResourceView(depth.Get(), &read, place);
+        else device->CreateUnorderedAccessView(i < 6 ? sideHistory.Get() : sideOutput.Get(), nullptr, nullptr, place);
+    }
+    int sharing = 0;         // 1: read on both queues, 2: and joined before the present
+    UINT64 shared = 0;
+    const auto readDepthTwice = [&](bool joined) {
+        const auto record = [&](ID3D12CommandAllocator* memory, ID3D12GraphicsCommandList* to, UINT table) {
+            if (FAILED(memory->Reset()) || FAILED(to->Reset(memory, nullptr))) return false;
+            ID3D12DescriptorHeap* const heap[] = {depthHeap.Get()};
+            to->SetDescriptorHeaps(1, heap);
+            to->SetComputeRootSignature(taaRoot.Get());
+            to->SetPipelineState(depthPipeline.Get());
+            to->SetComputeRootDescriptorTable(0, D3D12_GPU_DESCRIPTOR_HANDLE{
+                depthHeap->GetGPUDescriptorHandleForHeapStart().ptr + UINT64(table) * viewIncrement});
+            const float nothing[4] = {};
+            to->SetComputeRoot32BitConstants(1, 4, nothing, 0);
+            to->Dispatch(kTaaGroupsX, kTaaGroupsY, 1);
+            return SUCCEEDED(to->Close());
+        };
+        if (!record(asyncAllocator.Get(), asyncList.Get(), 0) || !record(lateAllocator.Get(), lateList.Get(), 6)) return false;
+        ++shared;
+        if (FAILED(queue->Signal(drawnFence.Get(), shared)) || FAILED(asyncQueue->Wait(drawnFence.Get(), shared))) return false;
+        ID3D12CommandList* const reads[] = {asyncList.Get()};
+        asyncQueue->ExecuteCommandLists(1, reads);
+        ID3D12CommandList* const later[] = {lateList.Get()};
+        queue->ExecuteCommandLists(1, later);
+        if (FAILED(asyncQueue->Signal(readFence.Get(), shared)) || (joined && FAILED(queue->Wait(readFence.Get(), shared)))) return false;
+        // The compute queue is through before anything of it is used again, seen by the CPU alone.
+        return readFence->GetCompletedValue() >= shared || (SUCCEEDED(readFence->SetEventOnCompletion(shared, fenceEvent))
+            && WaitForSingleObject(fenceEvent, 10000) == WAIT_OBJECT_0);
+    };
     const auto frame = [&](int index, bool postPass) {
         const UINT turn = UINT(index) & 1;
         if (index == copiedFrame || index == foreignFrame)
@@ -1578,6 +1835,10 @@ int RunTaa(bool checked)
             device->CopyDescriptorsSimple(12, visible->GetCPUDescriptorHandleForHeapStart(), stagingStart,
                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), nullptr))) return false;
+        D3D12_RESOURCE_BARRIER incoming{};
+        incoming.Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
+        incoming.Aliasing.pResourceAfter = transient.Get();
+        list->ResourceBarrier(1, &incoming);
         if (index > 0)
         {
             const D3D12_RESOURCE_BARRIER entering[3] = {
@@ -1592,7 +1853,8 @@ int RunTaa(bool checked)
         list->SetGraphicsRoot32BitConstants(0, 4, sceneParams, 0);
         list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         const D3D12_VIEWPORT inset{92.f, 50.f, 320.f, 180.f, 0.f, 1.f};
-        list->RSSetViewports(1, index == partialFrame ? &inset : &viewport);
+        const D3D12_VIEWPORT rounded{0.f, 0.f, float(kWidth), float(kHeight - 3), 0.f, 1.f};
+        list->RSSetViewports(1, index == partialFrame ? &inset : index == roundedFrame ? &rounded : &viewport);
         list->RSSetScissorRects(1, &scissor);
         list->OMSetRenderTargets(2, &targets, TRUE, &dsv);
         list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, 0, nullptr);
@@ -1603,6 +1865,39 @@ int RunTaa(bool checked)
             Transition(depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, depthResting),
             Transition(history[turn ^ 1].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
         list->ResourceBarrier(4, reading);
+        if (halved)
+        {
+            ID3D12Resource* const before = half[turn ^ 1].Get();
+            ID3D12Resource* const now = half[turn].Get();
+            const auto read = Transition(before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            list->ResourceBarrier(1, &read);
+            ID3D12DescriptorHeap* const heap[] = {visible.Get()};
+            list->SetDescriptorHeaps(1, heap);
+            list->SetComputeRootSignature(taaRoot.Get());
+            list->SetPipelineState(halfPipeline.Get());
+            list->SetComputeRootDescriptorTable(0, D3D12_GPU_DESCRIPTOR_HANDLE{tables.ptr + UINT64(kHalfViews + turn * 6) * viewIncrement});
+            const float unused[4] = {};
+            list->SetComputeRoot32BitConstants(1, 4, unused, 0);
+            list->Dispatch((kWidth / 2 + 7) / 8, (kHeight / 2 + 7) / 8, 1);
+            const D3D12_RESOURCE_BARRIER adding[3] = {
+                Transition(before, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                Transition(now, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+                Transition(picture.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)};
+            list->ResourceBarrier(3, adding);
+            list->SetGraphicsRootSignature(screenRoot.Get());
+            list->SetPipelineState(addedPipeline.Get());
+            list->SetGraphicsRootDescriptorTable(0, D3D12_GPU_DESCRIPTOR_HANDLE{tables.ptr + UINT64(kHalfShown + turn) * viewIncrement});
+            list->SetGraphicsRoot32BitConstants(1, 4, sceneParams, 0);
+            const D3D12_CPU_DESCRIPTOR_HANDLE pictureRtv{targets.ptr + rtvIncrement};
+            list->OMSetRenderTargets(1, &pictureRtv, FALSE, nullptr);
+            const D3D12_INDEX_BUFFER_VIEW indices{indexBuffer->GetGPUVirtualAddress(), 12, DXGI_FORMAT_R32_UINT};
+            list->IASetIndexBuffer(&indices);
+            list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+            const D3D12_RESOURCE_BARRIER added[2] = {
+                Transition(now, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                Transition(picture.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
+            list->ResourceBarrier(2, added);
+        }
         // An offscreen pass consumes the same scene and history, first. It
         // must neither displace the displayed pass nor supply its jitter.
         const bool swapped = index >= kTaaFrames + 2;
@@ -1653,10 +1948,26 @@ int RunTaa(bool checked)
                 Transition(unrelated.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)};
             list->ResourceBarrier(2, restored);
         }
+        if (screened)
+        {
+            const auto shown = Transition(output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            list->ResourceBarrier(1, &shown);
+            list->SetGraphicsRootSignature(screenRoot.Get());
+            list->SetPipelineState(screenPipeline.Get());
+            list->SetGraphicsRootDescriptorTable(0, D3D12_GPU_DESCRIPTOR_HANDLE{tables.ptr + UINT64(12) * viewIncrement});
+            list->SetGraphicsRoot32BitConstants(1, 4, sceneParams, 0);
+            list->OMSetRenderTargets(1, &screenRtv, FALSE, nullptr);
+            const D3D12_INDEX_BUFFER_VIEW indices{indexBuffer->GetGPUVirtualAddress(), 12, DXGI_FORMAT_R32_UINT};
+            list->IASetIndexBuffer(&indices);
+            list->DrawIndexedInstanced(3, 1, 0, 0, 0);
+            const auto written = Transition(output.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            list->ResourceBarrier(1, &written);
+        }
         if (FAILED(list->Close())) return false;
         ID3D12CommandList* const lists[] = {list.Get()};
         queue->ExecuteCommandLists(1, lists);
-        live12::PresentedTexture(index < 12 || index == unpresented ? nullptr : output.Get());
+        if (sharing && !readDepthTwice(sharing > 1)) return false;
+        live12::PresentedTexture(index < 12 || index == unpresented ? nullptr : screened ? screen.Get() : output.Get());
         if (FAILED(feedAllocator->Reset()) || FAILED(feedList->Reset(feedAllocator.Get(), nullptr))) return false;
         live12::Capture(feedList.Get(), capture);
         if (FAILED(feedList->Close())) return false;
@@ -1684,7 +1995,7 @@ int RunTaa(bool checked)
     {
         const bool reject = index == unpresented + 1 || index == foreignFrame || index == shortDispatch;
         live12::SetGameEffects(true, reject || index == copiedFrame);
-        live12::SetTaaEvent(index == partialFrame);
+        live12::SetTaaEvent(index == partialFrame || index == roundedFrame);
         if (!frame(index, false)) return Fail("TAA: a watched frame");
         if (index < 12 && live12::PassLayout()) return Fail("TAA: learned a pass without a displayed target");
         if (reject || index == copiedFrame)
@@ -1715,13 +2026,28 @@ int RunTaa(bool checked)
             if (!texelOf(history[UINT(index) & 1].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, pixel) ||
                 pixel[3] != 0x3400) return Fail("TAA: the DLSS event lost the game's history");
         }
+        if (index == roundedFrame)
+        {
+            const auto& offered = gTaaHandled.pass;
+            std::printf("TAA rounded targets: %d call(s), %ux%u+%u+%u to %ux%u, kept=%d\n", gTaaHandled.calls, offered.width, offered.height,
+                offered.left, offered.top, offered.outputWidth, offered.outputHeight, int(capture.taaKept));
+            if (gTaaHandled.calls != 2 || !capture.taaLeftOut || offered.left || offered.top || offered.width != kWidth ||
+                offered.height != kHeight - 3 || offered.depthHeight != kHeight - 3 || offered.velocityHeight != kHeight - 3 ||
+                offered.outputHeight != kHeight) return Fail("TAA: did not offer the view in targets rounded up");
+        }
     }
-    if (!live12::PassLayout() || gTaaHandled.calls != 1) return Fail("TAA: missing proven history or extra event");
+    if (!live12::PassLayout() || gTaaHandled.calls != 2) return Fail("TAA: missing proven history or extra event");
     std::printf("TAA provenance: copied history accepted, missing Present and unrelated prior texture both kept\n");
     gTaaHandled.calls = 0;
     live12::Describe(line, sizeof(line));
     std::printf("%s\n", line);
     if (!capture.taaKept || capture.taaLeftOut) return Fail("TAA: the pass was not found, or not kept while nothing was asked of it");
+    // unrealup.1: what the pass works on and writes is told whether it is kept or left out.
+    const auto sized = [&]() {
+        return capture.taaWidth == kWidth && capture.taaHeight == kHeight && capture.taaOutputWidth == kWidth
+            && capture.taaOutputHeight == kHeight;
+    };
+    if (!sized()) return Fail("TAA: the sizes of the kept pass");
     if (capture.gameJitterPeriod != 8 || !std::strstr(line, "jit_period=8")) return Fail("TAA: the camera offset was not found in the pass's root constants");
     uint16_t texel[4]{};
     if (!texelOf(output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, texel)) return Fail("TAA: readback of the pass's image");
@@ -1734,6 +2060,7 @@ int RunTaa(bool checked)
     std::printf("TAA left out: capture left_out=%d kept=%d offset=(%.4f, %.4f) period=%u\n", int(capture.taaLeftOut), int(capture.taaKept),
         double(capture.gameJitterX), double(capture.gameJitterY), capture.gameJitterPeriod);
     if (!capture.taaLeftOut || capture.taaKept) return Fail("TAA: the pass was not left out");
+    if (!sized()) return Fail("TAA: the sizes of the pass left out");
     if (capture.gameJitterX != kTaaJitterX[index % 8] || capture.gameJitterY != kTaaJitterY[index % 8])
         return Fail("TAA: the capture's camera offset is not the one the frame was drawn with");
     if (!texelOf(output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, texel)) return Fail("TAA: readback of the output");
@@ -1786,6 +2113,41 @@ int RunTaa(bool checked)
         return Fail("TAA: switched pipeline did not keep its own output while relearning");
     std::printf("TAA views: secondary kept, displayed chosen, new pipeline red=%04X period=%u\n",
         texel[0], capture.gameJitterPeriod);
+
+    // V1.8.1: one pass more between the image and the screen, drawn from an index buffer. It has to be followed.
+    screened = true;
+    for (int i = 0; i < 6; ++i)
+        if (!frame(++index, false)) return Fail("TAA: a frame shown through a pass of its own");
+    if (!live12::PassLayout()) return Fail("TAA: an indexed full-screen pass was not followed back from the screen");
+    if (!texelOf(screen.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, texel) || texel[0] != 0x3B00)
+        return Fail("TAA: the screen does not hold the image");
+    std::printf("TAA screen: followed through an indexed draw, layout=%llx\n", (unsigned long long)live12::PassLayout());
+
+    // unrealup.3: an effect with a history of its own at half size, on the way to the screen before the anti-aliasing
+    // (Grounded). The trace meets it, and it is not counted against the one pass that can be replaced.
+    halved = true;
+    for (int i = 0; i < 6; ++i)
+        if (!frame(++index, false)) return Fail("TAA: a frame with a half-size effect");
+    halved = false;
+    const auto traced = live12::testing::Traced();
+    std::printf("TAA half-size effect: anti-aliasing passes %u, others %u, layout=%llx\n", traced.temporal, traced.others,
+        (unsigned long long)live12::PassLayout());
+    if (!traced.others) return Fail("TAA: the half-size effect was not met on the way back from the screen");
+    if (traced.temporal != 1 || !live12::PassLayout()) return Fail("TAA: a half-size effect was taken for a second anti-aliasing pass");
+
+    // V1.8.1: the scene's depth stays usable while both queues read it at once, and only once the presenting queue is known
+    // to come after the compute queue's read.
+    if (!capture.depthFresh) return Fail("TAA: no depth before the second queue");
+    for (const int step : {2, 2, 1, 2})
+    {
+        sharing = step;
+        const bool ran = frame(++index, false);
+        sharing = 0;
+        live12::Describe(line, sizeof(line));
+        std::printf("TAA depth on two queues: joined=%d fresh=%d %s\n", int(step == 2), int(capture.depthFresh), line);
+        if (!ran) return Fail("TAA: a frame whose depth two queues read");
+        if (capture.depthFresh != (step == 2)) return Fail("TAA: the depth two queues read");
+    }
 
     live12::Detach();
     live12::testing::Reset();

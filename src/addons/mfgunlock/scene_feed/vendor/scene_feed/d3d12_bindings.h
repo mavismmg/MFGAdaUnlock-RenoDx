@@ -4,8 +4,9 @@
 // only the root signature knows, and a table's ranges may hold more descriptors than the shader uses (what is left over
 // from another pass in a descriptor ring among them). So the observer reads the shader's own declarations as well:
 //   - DXIL (shader model 6): the PSV0 part every validated container carries, one record per resource range;
-//   - DXBC (shader model 5.x): the RDEF reflection part, unless the shader was built without it.
-// A shader that has neither is read through every range its root signature declares (the fallback).
+//   - DXBC (shader model 5.x): the RDEF reflection part, or the declarations at the head of the program itself where the
+//     shader was built without it, as Unreal Engine's are (V1.8.1).
+// A shader that has none of them is read through every range its root signature declares (the fallback).
 //
 // Pure functions over bytes and descriptions, with no device and no list, so tests/scene_feed/live_policy_tests.cpp
 // checks them on the CPU.
@@ -222,7 +223,58 @@ inline bool ReadRdef(const uint8_t* part, uint32_t size, ShaderRegisters* out, u
     return true;
 }
 
-// The registers a shader's bytecode declares: PSV0, else RDEF. False: neither is there or readable.
+// V1.8.1: the declarations a DXBC program starts with (SHEX or SHDR; d3d11TokenizedProgramFormat.hpp), which no build
+// setting leaves out. Each is an opcode with its length in words, the register's operand (its index as an immediate; from
+// shader model 5.1 on an identifier, the first and the last register), what is particular to it, and from 5.1 on the
+// register space as its last word. The first instruction ends them.
+inline bool ReadTokens(const uint8_t* part, uint32_t size, ShaderRegisters* out, uint32_t room, uint32_t& count) noexcept
+{
+    count = 0;
+    if (!part || size < 8 || size % 4) return false;
+    const uint32_t version = ReadWord(part), words = ReadWord(part + 4);
+    const uint32_t major = (version >> 4) & 15;
+    if ((major != 4 && major != 5) || words < 2 || words > size / 4) return false;
+    const bool spaced = major == 5 && (version & 15) >= 1;
+    const auto word = [part](uint32_t at) { return ReadWord(part + 4 * size_t(at)); };
+    for (uint32_t at = 2; at < words;)
+    {
+        const uint32_t token = word(at), opcode = token & 0x7ff;
+        uint32_t length = (token >> 24) & 0x7f;
+        if (opcode == 53)   // custom data (an immediate constant buffer): its length is the next word
+        {
+            if (words - at < 2) return false;
+            length = word(at + 1);
+            if (length < 2) return false;
+        }
+        else if (!(opcode >= 88 && opcode <= 106) && !(opcode >= 143 && opcode <= 162)) return true;   // an instruction
+        if (!length || length > words - at) return false;
+        Register kind = Register::eNone;
+        if (opcode == 88 || opcode == 161 || opcode == 162) kind = Register::eRead;
+        else if (opcode == 89) kind = Register::eConstants;
+        else if (opcode >= 156 && opcode <= 158) kind = Register::eWrite;
+        if (kind != Register::eNone)
+        {
+            if ((token >> 31) || length < 3) return false;
+            const uint32_t operand = word(at + 1), indices = (operand >> 20) & 3;
+            if (operand >> 22) return false;   // an index that is no immediate, or an extended operand
+            if (2 + indices > length || count >= room) return false;
+            if (spaced)
+            {
+                if (indices != 3 || length < 6) return false;
+                out[count++] = ShaderRegisters{kind, word(at + length - 1), word(at + 3), word(at + 4)};
+            }
+            else
+            {
+                if (!indices) return false;
+                out[count++] = ShaderRegisters{kind, 0u, word(at + 2), word(at + 2)};
+            }
+        }
+        at += length;
+    }
+    return true;
+}
+
+// The registers a shader's bytecode declares: PSV0, else RDEF, else its program. False: none is there or readable.
 inline bool ReadShader(const void* code, size_t size, ShaderRegisters* out, uint32_t room, uint32_t& count) noexcept
 {
     count = 0;
@@ -231,6 +283,9 @@ inline bool ReadShader(const void* code, size_t size, ShaderRegisters* out, uint
         if (ReadPsv(psv, partSize, out, room, count)) return true;
     if (const uint8_t* const rdef = FindPart(code, size, FourCC('R', 'D', 'E', 'F'), partSize))
         if (ReadRdef(rdef, partSize, out, room, count)) return true;
+    const uint8_t* program = FindPart(code, size, FourCC('S', 'H', 'E', 'X'), partSize);
+    if (!program) program = FindPart(code, size, FourCC('S', 'H', 'D', 'R'), partSize);
+    if (program && ReadTokens(program, partSize, out, room, count)) return true;
     count = 0;
     return false;
 }

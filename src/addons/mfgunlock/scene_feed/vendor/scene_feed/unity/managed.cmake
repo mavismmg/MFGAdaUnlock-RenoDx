@@ -1,4 +1,4 @@
-# Only SceneFeed.Urp.dll is embedded. The three reference assemblies never
+# Only SceneFeed.Urp.dll is embedded. The four reference assemblies never
 # leave this target's generated directory. No game SDK or runtime compiler.
 set(_urp_src "${CMAKE_CURRENT_LIST_DIR}")
 set(_urp_dir "${CMAKE_CURRENT_BINARY_DIR}/generated/scene_feed_urp")
@@ -6,7 +6,7 @@ file(TO_CMAKE_PATH "$ENV{SystemRoot}/Microsoft.NET/Framework64/v4.0.30319" _clr)
 set(_csc "${_clr}/csc.exe")
 set(_inputs "${_csc}" "${_clr}/mscorlib.dll" "${_urp_src}/build_urp.py"
     "${_urp_src}/CoreContract.cs" "${_urp_src}/CanvasContract.cs"
-    "${_urp_src}/UniversalContract.cs" "${_urp_src}/UrpEvents.cs")
+    "${_urp_src}/RenderCoreContract.cs" "${_urp_src}/UniversalContract.cs" "${_urp_src}/UrpEvents.cs")
 if(TARGET mfgunlock_scene_feed)
     add_custom_command(OUTPUT "${_urp_dir}/urp_payload.h" "${_urp_dir}/SceneFeed.Urp.dll"
         COMMAND "${Python3_EXECUTABLE}" "${_urp_src}/build_urp.py" "${_csc}" "${_urp_dir}"

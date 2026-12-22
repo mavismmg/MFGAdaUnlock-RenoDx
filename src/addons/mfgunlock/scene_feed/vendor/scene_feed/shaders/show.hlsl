@@ -9,3 +9,11 @@ float4 ShowPS(float4 position : SV_Position) : SV_Target
 {
     return image.Load(int3(position.xy, 0));
 }
+// The same out of sRGB, for a float target whose readers expect it so (taatone.1, live_policy::SrgbDecode).
+float4 ShowDecodedPS(float4 position : SV_Position) : SV_Target
+{
+    float4 texel = image.Load(int3(position.xy, 0));
+    float3 value = max(texel.rgb, 0.0);
+    texel.rgb = value <= 0.04045 ? value / 12.92 : pow((value + 0.055) / 1.055, 2.4);
+    return texel;
+}

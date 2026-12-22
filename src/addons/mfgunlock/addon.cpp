@@ -167,6 +167,7 @@
 #include "scene_feed/feed_host.hpp"        // 1.13.1
 #include "feed_panel.hpp"
 #include "xemfg/native_scene_feed.hpp"
+#include "./ngx11_hooks.hpp"  // 1.13.1
 #endif
 #include "fg_conflicts.hpp"  // 1.12.2 (item 5)
 #include "streamline_location.hpp"
@@ -190,6 +191,7 @@
 #include "./midpoint.hpp"
 #include "./nvapi_status.hpp"
 #include "./ngx_hook.hpp"
+#include "./process_exit.h"  // 1.13.1
 #include "./ngx_param_vtable.hpp"
 #include "./module_scan.hpp"
 #include "./cuda_temporal.hpp"
@@ -833,6 +835,9 @@ bool PinResident(const char* when) {
 // create_device for Vulkan comes before vkCreateInstance: the vulkan-1 hooks and the provider mode go in there.
 bool OnCreateDeviceXmxVulkan(reshade::api::device_api api, uint32_t& version) {
   if (api != reshade::api::device_api::vulkan) return false;
+  // 1.13.1: a Vulkan game without DLSS presents through DirectX 12 (scene_feed/feed_vulkan.cpp); none of the others then.
+  const uint32_t asked = version;
+  if (mfgunlock::scenefeed::BeginVulkan(version)) return version != asked;
   // XMX's provider first (it sets the device's provider edit), then Streamline's hosted mode for games with
   // DLSS SR only; either may raise the instance to Vulkan 1.3.
   bool raised = mfgunlock::xemfg::native::vulkan::BeginXmxProvider(version);
@@ -847,6 +852,7 @@ void OnPresentStartDiscovery(reshade::api::command_queue* /*queue*/,
                              const reshade::api::rect* /*dest_rect*/,
                              uint32_t /*dirty_rect_count*/,
                              const reshade::api::rect* /*dirty_rects*/) {
+  mfgunlock::slexit::g_presents.fetch_add(1, std::memory_order_relaxed);
   if (mfgunlock::slhost::Hosting() && swapchain != nullptr)
     mfgunlock::slhost::OnPresent(reinterpret_cast<void*>(swapchain->get_native()));
   // 1.11.0 (X4): Dynamic MFG support, asked by the addon when the game never asks.
@@ -1901,7 +1907,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       // 1.12.2 (item 5): always, read-only: the panel reports a game's FP16 HDR swap chain under DLSS-G too.
       mfgunlock::scguard::Register();
 #if defined(MFGUNLOCK_NATIVE_XEMFG) && defined(MFGUNLOCK_XEMFG_VULKAN)
-      if (mfgunlock::xemfg::native::vulkan::XmxProviderWanted() || mfgunlock::xemfg::native::vulkan::StreamlineHostWanted())
+      if (scenefeeddrive::OptionOn() || mfgunlock::xemfg::native::vulkan::XmxProviderWanted() || mfgunlock::xemfg::native::vulkan::StreamlineHostWanted())
         reshade::register_event<reshade::addon_event::create_device>(OnCreateDeviceXmxVulkan);
 #endif
       reshade::register_event<reshade::addon_event::init_swapchain>(OnInitSwapchain);

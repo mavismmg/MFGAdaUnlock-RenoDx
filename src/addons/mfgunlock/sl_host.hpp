@@ -40,6 +40,7 @@
 #include "scene_feed/feed_host.hpp"
 #include "backend_selection.hpp"
 #include "force_fg.hpp"
+#include "sl_exit.hpp"
 #include "sl_module.hpp"
 #include "streamline_location.hpp"
 #include "swapchain_format_guard.hpp"
@@ -506,6 +507,7 @@ inline void OnDevice(ID3D12Device* device) {
     return;
   }
   slmodule::HostLoaded(module);
+  slexit::Watch(module);
   const auto get = [&](const char* name) { return GetProcAddress(module, name); };
   init = reinterpret_cast<PFun_slInit*>(get("slInit"));
   set_device = reinterpret_cast<PFun_slSetD3DDevice*>(get("slSetD3DDevice"));

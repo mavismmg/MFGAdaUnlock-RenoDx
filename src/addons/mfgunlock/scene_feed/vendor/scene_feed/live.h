@@ -22,6 +22,9 @@
 //                        generation until proven
 //   Depth=scene          scene | blank (a flat far plane)
 //   BridgeD3D11=1        DirectX 11 games get the DirectX 12 presentation chain
+//   BridgeVulkan=1       V1.8.1: so do Vulkan games, and DirectX 8 and 9 games on DXVK (vulkan_front.h). Read at start
+//   ObserveVulkan=1      V1.8.1: and their depth and motion vectors are looked for where the game hands an upscaler none
+//                        (vulkan_observer.h). Read at start
 //   D3D12=1              DirectX 12 games are observed and fed
 //   Force=0              feed even when the game ships an upscaler or frame generation of its own
 //   Trace=1              a status line in the log every few seconds
@@ -48,8 +51,8 @@
 //                        In a Unity game (V1.8 alpha.4) a command buffer on the main camera calls the feed when the
 //                        scene is finished (the scene event, live_bridge.h SceneEvent): DLSS runs there on the scene
 //                        alone, writes the window-sized image into the back buffer, and the interface the game then
-//                        draws into its smaller screen texture is drawn into the back buffer at the window's size
-//                        (live_d3d11.h OpenRedirect). Unity's own stretch of its smaller frame is left out
+//                        draws into its smaller screen texture is drawn at the window's size, which is what Unity's
+//                        own stretch of its frame over the back buffer then reads (live_d3d11.h OpenRedirect)
 //   LayerView=off        layerview.1: off | depth | motion | check | grid. What the generator is given, drawn over the
 //                        frame (scene_feed/layer_view.h says what each shows): the depth, the motion vectors, the vectors
 //                        checked against how the picture moved, or all of them beside the picture. The menu's Advanced
@@ -68,6 +71,9 @@
 #include "live_types.h"
 #include <dxgi1_6.h>
 
+namespace scene_feed::vulkan_front { struct Request; }
+struct VkSwapchainKHR_T;   // VkSwapchainKHR is a pointer to it (vulkan_core.h)
+
 // optiscaler_plugin.h "FG input"
 struct OptiFgAttach;
 struct OptiFgPresent;
@@ -79,6 +85,15 @@ const live_policy::Settings& Config() noexcept;
 // Whether the feed may act in this process. A verified OptiScaler plugin uses
 // either the selected FG input or explicitly requested NGX-only upscaling.
 bool Wanted() noexcept;
+// MFG Unlock: DLSS Super Resolution of the game's own, beside it or loaded.
+bool GameHasDlss() noexcept;
+// Whether the calls a game makes to its own upscaler may feed it ([SceneFeed] GameInputs).
+bool GameInputsWanted() noexcept;
+// Registers the answer to NGX's question whether it may take the cached DLSS models (model_override_policy.h). Only
+// stores pointers, so DllMain may call it.
+void AnswerModelOverride() noexcept;
+// A DirectX 11 game just looked up NGX's Init and calls it next: the read hook goes in if the answer would be ours.
+void BeforeNgxD3D11Init() noexcept;
 // Published after provider negotiation, without file I/O or device work under the loader lock.
 void OptiPluginReady() noexcept;
 bool OptiUpscaleOnly() noexcept;
@@ -88,7 +103,8 @@ const char* Refusal() noexcept;
 // ---- creation: called by the menu's DXGI layer and the device gateways
 // A DirectX 12 device the game created (D3D12CreateDevice gateway).
 void OnDeviceD3D12(IUnknown* device) noexcept;
-// The game took an adapter from the menu's DXGI factory (d3d12taa.1): a game whose D3D12CreateDevice no gateway sees
+// The game took an adapter from the menu's DXGI factory (d3d12taa.1), or its executable looked a D3D12 entry up by
+// ordinal (V1.8.1: Unreal Engine 5's delay-loaded runtime): a game whose D3D12CreateDevice no gateway sees
 // (it links it in its import table) makes its device next, and the DirectX 12 observer watches for it
 // (live12::WatchDeviceCreation), so its hooks see the game's root signatures and pipelines being made.
 void OnAdapterEnumerated() noexcept;
@@ -104,6 +120,11 @@ bool CreateD3D11(IDXGIFactory* factory, IUnknown* device, HWND window, const DXG
 bool WouldBridgeD3D11() noexcept;
 // Inside CreateD3D11's bridge: the seat the presentation chain being created belongs to.
 live_policy::Seat PendingSeat() noexcept;
+// V1.8.1, a Vulkan game. Whether its chains would go through the bridge, decided once, when the game makes its instance:
+// the instance and the device are prepared for it then. False under the loader lock (and not remembered).
+bool VulkanPrepared() noexcept;
+// The game's chain. True: *chain is the front's. False: the caller creates it as before, after vulkan_front::GiveBack.
+bool CreateVulkan(const vulkan_front::Request& request, VkSwapchainKHR_T** chain) noexcept;
 
 // ---- the presentation chain (a DirectX 12 game's own, or the bridge's): `chain` is the object behind the menu's
 // proxy, the one Present is forwarded to.
@@ -170,12 +191,17 @@ struct Status
 {
     bool wanted = false;
     const char* refusal = "";            // why the feed is off for this process
+    const char* refusalFile = "";        // the file beside the game that keeps it off, relative to the game's folder
+                                         // (UTF-8), while the game has loaded no Streamline; else ""
     live_policy::FeedState state = live_policy::FeedState::eOff;
     live_policy::Seat seat = live_policy::Seat::eNone;
     const char* seatWhy = "";            // live_policy::ChooseSeat's reason
     const char* dlssgFilesWhy = "";      // before the seat started: what its files lack (seat_dlssg::Available), or ""
-    bool bridged = false;                // DirectX 11 game on the DirectX 12 presentation chain
+    const char* dlssgStartWhy = "";      // the step its start failed at (seat_dlssg::Status::why), or ""
+    bool bridged = false;                // DirectX 11 or Vulkan game on the DirectX 12 presentation chain
+    bool vulkan = false;                 // and it is a Vulkan one (or on DXVK)
     bool depth = false;                  // scene depth reaches the generator
+    bool depthEmpty = false;             // the game keeps a depth target it never writes to: a 2D game (DepthContents)
     bool reversedKnown = false, reversed = false;
     live_policy::MotionSource motion = live_policy::MotionSource::eNone;
     live_policy::AuditState audit = live_policy::AuditState::eLearning;
@@ -206,7 +232,12 @@ struct Status
     bool mipBiasD3D12 = false;
     bool mipBiasHooked = false;
     // The DLSS mode the menu picked ([SceneFeed] DlssMode) and where it stands (live_policy::PlanResolution).
-    live_policy::DlssMode dlssMode = live_policy::DlssMode::eGame;
+    live_policy::DlssMode dlssMode = live_policy::kDefaultDlssMode;
+    // gameprofile.7: the frame rate this game's speed is right up to (0: it has none), [SceneFeed] GameSpeed as last read,
+    // and the mod that sees to the speed already ("": none).
+    uint32_t gameSpeedFps = 0;
+    bool gameSpeedSwitch = true;
+    const char* gameSpeedMod = "";
     const char* resolutionWhy = "";      // PlanResolution's code: game_decides, at_mode, asking, asked, game_sets_resolution...
     uint32_t resolutionWidth = 0, resolutionHeight = 0;   // the mode's size in the window (0: none)
     bool unityRuntime = false;           // a Unity scripting runtime is loaded: the feed can ask the game itself

@@ -172,6 +172,9 @@ bool HooksPlaced() noexcept;
 bool Force(ID3D12Device* device) noexcept;
 bool Reflected(ID3D12PipelineState* pipeline, bool compute) noexcept;
 void ObserveStream(ID3D12PipelineState* pipeline, const D3D12_PIPELINE_STATE_STREAM_DESC& desc) noexcept;
+// How many passes the last frame's trace back from the screen took for the anti-aliasing, and for other effects with a history.
+struct TracedPasses { uint32_t temporal = 0, others = 0; };
+TracedPasses Traced() noexcept;
 void Reset() noexcept;
 }
 #endif

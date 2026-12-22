@@ -14,7 +14,7 @@ STRICT = ("/O3", "/Gis")
 PROGRAMS = {
     "compose": [(entry, entry, "cs_5_0", STRICT) for entry in (
         "ComposeCS", "LumaCS", "AuditCS", "FitCS", "SolveCS", "JudgeCS", "DecideCS",
-        "GameCameraCS", "CoarseCS", "FlowCS",
+        "GameCameraCS", "CoarseCS", "FlowCS", "StayCS", "LayerVoteCS", "LayerTakeCS", "LayerCostCS", "LayerPickCS",
     )],
     "camera": [("CameraCS", "main", "cs_5_0", ("/O3",))],
     "depth": [
@@ -28,7 +28,11 @@ PROGRAMS = {
         ("RestorePS", "RestorePS", "ps_5_0", ()),
     ],
     "seed": [("SeedCS", "Seed", "cs_5_0", ("/WX",))],
-    "show": [("ShowVS", "ShowVS", "vs_5_0", ()), ("ShowPS", "ShowPS", "ps_5_0", ())],
+    "show": [
+        ("ShowVS", "ShowVS", "vs_5_0", ()),
+        ("ShowPS", "ShowPS", "ps_5_0", ()),
+        ("ShowDecodedPS", "ShowDecodedPS", "ps_5_0", ()),
+    ],
     "stretch": [
         ("StretchVS", "StretchVS", "vs_5_0", ("/O3",)),
         ("StretchPS", "StretchPS", "ps_5_0", ("/O3",)),

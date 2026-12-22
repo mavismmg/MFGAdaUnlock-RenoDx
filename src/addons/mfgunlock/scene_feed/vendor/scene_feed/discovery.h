@@ -20,12 +20,19 @@
 #include <cstdint>
 #include <string>
 
+namespace scene_feed::engine_motion { enum class Family : uint32_t; }
+
 namespace scene_feed::discovery
 {
 // The feed's gate was decided (live.cpp DecideGate). Starts the card's thread once a process; the card is written
 // when the game's first swap chain is seen (its code is unpacked and its window exists by then), or after 20 s.
 // `detail`: the module or file behind a refusal, or null.
 void OnGate(bool wanted, const char* refusal, const wchar_t* detail) noexcept;
+
+// enginedll.1: called by the patch worker about once a second. The gate is decided when the game makes its first swap
+// chain, so a game whose DirectX the mod never sees got no card at all, only a log that stops (GitHub issue 251). After
+// 30 s without one the card is written anyway, with the game's DLLs that look DirectX up themselves.
+void WatchForGraphics() noexcept;
 
 // A swap chain the game asked for (live.cpp SeatForD3D12 / CreateD3D11), before the feed decides anything about it.
 // `api`: "d3d11" or "d3d12".
@@ -41,6 +48,7 @@ struct Facts
     uint64_t frames = 0, fed = 0;
 
     bool depth = false;                // scene depth reaches the generator this frame
+    bool depthEmpty = false;             // the target found is one the game never writes to (2D)
     uint32_t depthWidth = 0, depthHeight = 0, depthFormat = 0, depthDraws = 0, depthTargets = 0;
     bool reversedKnown = false, reversed = false;
     bool rowsMirrored = false;
@@ -98,6 +106,10 @@ struct Card
     char confidence[8]{};
 };
 Card Snapshot() noexcept;
+
+// gameprofile.1: whose motion-vector encoding this game's is expected to be (engine_motion.h), eNone before the card is
+// written, with Discovery=0 and for an engine none is known of. No lock: the feed asks every frame while it learns.
+engine_motion::Family MotionFamily() noexcept;
 
 // ",\"discoveryEngine\":...,..." for the status file (flat keys, discovery_status.h), or "" before the card is written.
 std::string StatusJson();

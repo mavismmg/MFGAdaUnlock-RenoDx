@@ -81,8 +81,41 @@ inline D3D12_TEXTURE_BARRIER ForCopy(ID3D12Resource* resource, D3D12_BARRIER_LAY
     return b;
 }
 
+// Where a resource's memory is, as it was made (V1.8.1): its heap and the bytes it takes there, or its own when it was
+// committed: no aliasing barrier takes that, not even one that names no texture at all. An aliasing barrier that names only the texture coming in ("anything could have been here", what
+// Unreal Engine 5's transient allocator records) takes the contents of what shares its memory, and nothing else's.
+struct Placement
+{
+    const void* heap = nullptr;   // an identity; the resource keeps its heap alive
+    uint64_t offset = 0, bytes = 0;
+    bool own = false;
+    bool Known() const noexcept { return own || (heap && bytes); }
+    bool operator==(const Placement&) const = default;
+};
+// Both places are known and share no byte. False says nothing: unknown memory may be anyone's.
+inline bool Apart(const Placement& a, const Placement& b) noexcept
+{
+    if (a.own || b.own) return true;
+    return a.Known() && b.Known()
+        && (a.heap != b.heap || (a.offset < b.offset ? b.offset - a.offset >= a.bytes : a.offset - b.offset >= b.bytes));
+}
+
 inline constexpr uint32_t kQueues = 16, kFences = 64, kInvalid = UINT32_MAX;
 struct Ticket { uint32_t queue = kInvalid; uint64_t value = 0; };
+
+// Why a fence says nothing about the order of the queues any more.
+enum class Refusal : uint32_t { eNone, eRewound, eTwoQueues, eElsewhere, eCpu, eNoQueue };
+inline const char* RefusalName(Refusal why) noexcept
+{
+    switch (why) {
+    case Refusal::eRewound: return "it already had that value when first seen";
+    case Refusal::eTwoQueues: return "signalled by two queues";
+    case Refusal::eElsewhere: return "signalled where the observer does not see it";
+    case Refusal::eCpu: return "signalled by the CPU";
+    case Refusal::eNoQueue: return "signalled by a queue past the ones followed";
+    default: return "-";
+    }
+}
 
 // Queue and fence indices refer to strong identities held by the observer for
 // this attachment. Track only observed, successful, monotonically increasing
@@ -90,25 +123,98 @@ struct Ticket { uint32_t queue = kInvalid; uint64_t value = 0; };
 // CPU submission order, frame counters or GetCompletedValue alone.
 class Order
 {
+public:
     using Clock = std::array<uint64_t, kQueues>;
-    struct Timeline { Clock seen{}; uint64_t value = 0; uint32_t writer = kInvalid; bool refused = false; };
+    static constexpr uint32_t kMarks = 16;
+    // What a signal going onto a queue now stands for (Here).
+    struct Point { uint32_t queue = kInvalid; Clock seen{}; };
+private:
+    // V1.8.1: a queue's last signals of a fence, since the other queue may be told to wait for one that is not the
+    // latest any more, and its waits for a value not signalled yet, which count once that signal is seen.
+    struct Mark { uint64_t value = 0; Clock seen{}; };
+    struct Timeline { std::array<Mark, kMarks> marks{}; uint64_t value = 0; uint32_t writer = kInvalid, next = 0; Refusal refused = Refusal::eNone; };
+    struct Waiting { uint32_t reader = kInvalid, fence = kInvalid; uint64_t value = 0; };
+    std::array<Waiting, 16> waiting_{};
+    uint32_t waitingNext_ = 0;
     std::array<Clock, kQueues> clocks_{};
     std::array<Timeline, kFences> fences_{};
     std::array<uint32_t, kQueues> active_{};
     // ExecuteCommandLists may be entered by different CPU threads at once.
     // The order of entry is then insufficient to reconstruct resource state.
     Clock disputedThrough_{};
+    // The calls inside ExecuteCommandLists now, by queue, oldest first. `more`: one did not fit, so any may be inside.
+    struct Open { std::array<uint64_t, 8> values{}; uint32_t count = 0; bool more = false; };
+    std::array<Open, kQueues> open_{};
+    // The latest signal kept that has run once the fence reads `value`. Values only rise, on one queue, so every signal
+    // up to that value has. A value past the last signal is none's yet (Await).
+    const Mark* Find(uint32_t f, uint64_t value) const noexcept
+    {
+        if (f >= kFences || !value || fences_[f].refused != Refusal::eNone || value > fences_[f].value) return nullptr;
+        const Mark* best = nullptr;
+        for (const Mark& mark : fences_[f].marks)
+            if (mark.value && mark.value <= value && (!best || mark.value > best->value)) best = &mark;
+        return best;
+    }
+    void Join(uint32_t reader, const Clock& seen) noexcept
+    {
+        for (uint32_t i = 0; i < kQueues; ++i) clocks_[reader][i] = (std::max)(clocks_[reader][i], seen[i]);
+    }
 public:
+    // In place: the whole of it is too large for a temporary on a game's thread.
+    void Reset() noexcept
+    {
+        clocks_ = {};
+        for (auto& line : fences_) line = {};
+        active_ = {};
+        disputedThrough_ = {};
+        open_ = {};
+        waiting_ = {};
+        waitingNext_ = 0;
+    }
+    uint32_t Refused() const noexcept
+    {
+        uint32_t count = 0;
+        for (const auto& line : fences_) count += line.refused != Refusal::eNone;
+        return count;
+    }
+    Refusal Why(uint32_t f) const noexcept { return f < kFences ? fences_[f].refused : Refusal::eNone; }
     Ticket Begin(uint32_t q) noexcept
     {
         if (q >= kQueues) return {};
         const uint64_t next = ++clocks_[q][q];
         if (++active_[q] > 1) disputedThrough_[q] = next;
+        Open& open = open_[q];
+        if (open.count < open.values.size()) open.values[open.count++] = next;
+        else open.more = true;
         return {q, next};
     }
     void Complete(Ticket t) noexcept
     {
-        if (t.queue < kQueues && active_[t.queue]) --active_[t.queue];
+        if (t.queue >= kQueues || !active_[t.queue]) return;
+        Open& open = open_[t.queue];
+        if (!--active_[t.queue]) { open = {}; return; }
+        for (uint32_t i = 0; i < open.count; ++i) {
+            if (open.values[i] != t.value) continue;
+            for (--open.count; i < open.count; ++i) open.values[i] = open.values[i + 1];
+            break;
+        }
+    }
+    // Whether a call numbered from..to on the queue is still inside ExecuteCommandLists.
+    bool Inside(uint32_t q, uint64_t from, uint64_t to) const noexcept
+    {
+        if (q >= kQueues || open_[q].more) return true;
+        for (uint32_t i = 0; i < open_[q].count; ++i)
+            if (open_[q].values[i] >= from && open_[q].values[i] <= to) return true;
+        return false;
+    }
+    // V1.8.1: what `reader` runs from now on comes after the calls from..producer. On one queue a call that has returned
+    // precedes one that goes in later, whatever other calls overlapped either; between queues a fence says so, and one is
+    // followed only when no call of the producer's queue was inside. Reliable() instead disputes every earlier call of
+    // the queue once two overlap, which is right for a whole frame's order and far too much for one texture.
+    bool Follows(uint32_t reader, Ticket producer, uint64_t from) const noexcept
+    {
+        return reader < kQueues && producer.queue < kQueues && producer.value
+            && clocks_[reader][producer.queue] >= producer.value && !Inside(producer.queue, from, producer.value);
     }
     bool Reliable(Ticket t) const noexcept
     {
@@ -123,6 +229,20 @@ public:
     {
         return Reliable(t) && !active_[t.queue] && clocks_[t.queue][t.queue] == t.value;
     }
+    // V1.8.1: what a signal going onto the queue now stands for: every call that has returned, and what those came
+    // after. A call of another thread's still inside may go in before the signal or after it (a frame generator submits
+    // beside the game all the time), so it and the ones after it are not counted. One such overlap used to refuse the
+    // fence for the rest of the session.
+    Point Here(uint32_t q) const noexcept
+    {
+        Point point;
+        if (q >= kQueues) return point;
+        point.queue = q;
+        point.seen = clocks_[q];
+        if (open_[q].more) point.seen[q] = 0;
+        else if (open_[q].count) point.seen[q] = open_[q].values[0] - 1;
+        return point;
+    }
     Ticket Snapshot(uint32_t q) const noexcept
     {
         if (q >= kQueues || active_[q]) return {};
@@ -130,41 +250,103 @@ public:
     }
     bool Published(uint32_t f, uint64_t value) const noexcept
     {
-        return f < kFences && value && !fences_[f].refused && fences_[f].value == value;
+        return Find(f, value) != nullptr;
     }
-    void Reject(uint32_t f) noexcept
+    void Reject(uint32_t f, Refusal why = Refusal::eCpu) noexcept
     {
-        if (f >= kFences || fences_[f].refused) return;
-        fences_[f].refused = true;
+        if (f >= kFences || fences_[f].refused != Refusal::eNone) return;
+        fences_[f].refused = why;
         // A CPU signal or fence rewind may also satisfy an already queued wait.
         // Keep local ordering but require fresh evidence for dependent queues.
         for (uint32_t i = 0; i < kQueues; ++i)
             for (uint32_t j = 0; j < kQueues; ++j) if (i != j) clocks_[i][j] = 0;
-        for (auto& other : fences_) other.seen = {};
+        for (auto& other : fences_) other.marks = {};
+        for (auto& wait : waiting_) if (wait.fence == f) wait = {};
     }
-    bool Signal(uint32_t f, uint64_t value, Ticket writer, uint64_t completed) noexcept
+    // `at`: Here(queue) from before the call, `completed`: what the fence read then. False: the fence is refused.
+    // A value the queue has already given the fence is no news and does no harm: the marks keep the first time each value
+    // was reached, and whatever waits for one comes after that, however often it is given again. It happens without the
+    // game doing it: a layer over the queue may pass the call on later, on a thread of its own (Direct3D's debug layer,
+    // while the queue still waits for a fence), so that one signal is seen twice, the second time after newer ones.
+    bool Signal(uint32_t f, uint64_t value, const Point& at, uint64_t completed) noexcept
     {
         if (f >= kFences) return false;
         Timeline& line = fences_[f];
-        if (line.refused || value <= completed || value <= line.value || value == UINT64_MAX
-            || (line.writer != kInvalid && writer.queue != line.writer) || writer.queue >= kQueues
-            || active_[writer.queue] || writer.value != clocks_[writer.queue][writer.queue]) {
-            Reject(f);
+        if (line.refused != Refusal::eNone) return false;
+        const bool known = line.writer != kInvalid;
+        const Refusal why = at.queue >= kQueues ? Refusal::eNoQueue
+            : known && at.queue != line.writer ? Refusal::eTwoQueues
+            : known && completed > line.value ? Refusal::eElsewhere
+            : value == UINT64_MAX || (value <= completed && value > line.value) ? Refusal::eRewound : Refusal::eNone;
+        if (why != Refusal::eNone) {
+            Reject(f, why);
             return false;
         }
+        if (known && value <= line.value) {
+            // Of the two sightings of one signal the earlier stands for less, and is the right one.
+            for (Mark& mark : line.marks)
+                if (mark.value == value)
+                    for (uint32_t i = 0; i < kQueues; ++i) mark.seen[i] = (std::min)(mark.seen[i], at.seen[i]);
+            return true;
+        }
         line.value = value;
-        line.writer = writer.queue;
-        line.seen = clocks_[writer.queue];
+        line.writer = at.queue;
+        Mark& mark = line.marks[line.next++ % line.marks.size()];
+        mark.value = value;
+        mark.seen = at.seen;
+        // The waits this signal lets go: nothing before it had reached their value (Await).
+        for (auto& wait : waiting_)
+            if (wait.fence == f && wait.value <= value) {
+                Join(wait.reader, mark.seen);
+                wait = {};
+            }
         return true;
     }
+    // Once the wait's call has returned. It says something of what the queue is given from now on, and a call that is
+    // inside was judged when it went in, without it.
     bool Wait(uint32_t reader, uint32_t f, uint64_t value) noexcept
     {
-        if (reader >= kQueues || f >= kFences || !value || active_[reader]) return false;
-        const Timeline& line = fences_[f];
-        if (line.refused || line.value != value || line.writer == kInvalid) return false;
-        auto& clock = clocks_[reader];
-        for (uint32_t i = 0; i < kQueues; ++i) clock[i] = (std::max)(clock[i], line.seen[i]);
+        const Mark* const mark = reader < kQueues ? Find(f, value) : nullptr;
+        if (!mark) return false;
+        Join(reader, mark->seen);
         return true;
+    }
+    // A wait put on the queue before the signal it waits for. Only for a value above every signal seen: a lower one was
+    // reached by a signal no longer kept, which the next one does not stand for.
+    void Await(uint32_t reader, uint32_t f, uint64_t value) noexcept
+    {
+        if (reader >= kQueues || f >= kFences || fences_[f].refused != Refusal::eNone || value <= fences_[f].value) return;
+        waiting_[waitingNext_++ % waiting_.size()] = {reader, f, value};
+    }
+};
+
+// V1.8.1: the reads of one texture, by queue. A read changes neither what the texture holds nor its state. Unreal Engine 5
+// reads its depth on the compute queue while the direct queue goes on reading it, with no fence between the two, and
+// needs none. Only what moves the texture to another state, as the feed's copy does, has to come after every read.
+struct Readers
+{
+    struct Span { uint64_t from = 0, last = 0; };   // the last call that read it, or the first of those that overlapped
+    std::array<Span, kQueues> queues{};
+    void Note(const Order& order, Ticket now) noexcept
+    {
+        if (now.queue >= kQueues || !now.value) return;
+        Span& span = queues[now.queue];
+        if (span.last == now.value) return;
+        if (!span.last || !order.Inside(now.queue, span.from, span.last)) span.from = now.value;
+        span.last = now.value;
+    }
+    // A queue whose reads `reader` is not known to come after; kInvalid when it comes after them all.
+    uint32_t Ahead(const Order& order, uint32_t reader) const noexcept
+    {
+        for (uint32_t q = 0; q < kQueues; ++q)
+            if (queues[q].last && !order.Follows(reader, {q, queues[q].last}, queues[q].from)) return q;
+        return kInvalid;
+    }
+    uint32_t Mask() const noexcept
+    {
+        uint32_t mask = 0;
+        for (uint32_t q = 0; q < kQueues; ++q) mask |= queues[q].last ? 1u << q : 0u;
+        return mask;
     }
 };
 }

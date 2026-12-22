@@ -39,11 +39,17 @@ constexpr uint64_t kCreateSwapChainWrapDx12 = 0x00030001u, kConfigureSwapChainUi
     kCreateSwapChainNewDx12 = 0x00030005u, kCreateSwapChainForHwndDx12 = 0x00030006u,
     kDispatchSwapChainWaitDx12 = 0x00030007u, kConfigureSwapChainKeyValueDx12 = 0x00030008u,
     kQuerySwapChainMemoryDx12 = 0x00030009u;
+// ffx_api_vk.h: the frame generation swap chain of a Vulkan game.
+constexpr uint64_t kCreateSwapChainVk = 0x00040001u;
 constexpr uint64_t kEffectMask = 0xffff0000u, kEffectFrameGeneration = 0x00020000u, kEffectSwapChainDx12 = 0x00030000u;
 
 // FfxApiCreateContextUpscaleFlags and FfxApiCreateContextFramegenerationFlags (the same bits for these).
 constexpr uint32_t kHdr = 1u << 0, kDisplayResolutionMv = 1u << 1, kJitteredMv = 1u << 2, kDepthInverted = 1u << 3,
     kDepthInfinite = 1u << 4, kAutoExposure = 1u << 5;
+// FfxApiResourceUsage and FfxApiResourceState
+constexpr uint32_t kUsageDepth = 1u << 2, kUsageStencil = 1u << 5;
+constexpr uint32_t kStateCommon = 1u << 0, kStateUnorderedAccess = 1u << 1, kStateComputeRead = 1u << 2, kStatePixelRead = 1u << 3,
+    kStateCopySource = 1u << 4;
 constexpr uint32_t kFrameGenerationHdr = 1u << 5;   // FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE
 // FfxApiUiCompositionFlags
 constexpr uint32_t kUiPremultipliedAlpha = 1u << 0;
@@ -232,6 +238,27 @@ struct ExecuteParams   // xess_d3d12_execute_params_t and xess_d3d11_execute_par
     Coord inputColorBase, inputMotionVectorBase, inputDepthBase, inputResponsiveMaskBase, reserved0, outputColorBase;
 };
 static_assert(offsetof(ExecuteParams, inputColorBase) == 72 && offsetof(ExecuteParams, outputColorBase) == 112);
+// xess_vk_image_view_info and xess_vk_execute_params_t (xess_vk.h, XeSS 2.0 and later; packed to 8).
+struct VkView
+{
+    uint64_t view, image;
+    uint32_t aspectMask, baseMipLevel, levelCount, baseArrayLayer, layerCount;   // VkImageSubresourceRange
+    int32_t format;
+    uint32_t width, height;
+};
+static_assert(sizeof(VkView) == 48 && offsetof(VkView, format) == 36);
+struct VkExecuteParams
+{
+    VkView color, velocity, depth, exposureScale, responsiveMask, output;
+    float jitterOffsetX, jitterOffsetY;
+    float exposureScaleValue;
+    uint32_t resetHistory;
+    uint32_t inputWidth, inputHeight;
+    Coord inputColorBase, inputMotionVectorBase, inputDepthBase, inputResponsiveMaskBase, reserved0, outputColorBase;
+};
+static_assert(offsetof(VkExecuteParams, jitterOffsetX) == 288 && offsetof(VkExecuteParams, inputWidth) == 304
+    && offsetof(VkExecuteParams, outputColorBase) == 352);
+// The start of xess_d3d12_init_params_t, xess_d3d11_init_params_t and xess_vk_init_params_t alike.
 struct InitParams { Coord outputResolution; int32_t qualitySetting; uint32_t initFlags; };
 // xess_init_flags_t
 constexpr uint32_t kHighResMv = 1u << 0, kInvertedDepth = 1u << 1, kExposureTexture = 1u << 2, kResponsiveMask = 1u << 3,
@@ -239,6 +266,7 @@ constexpr uint32_t kHighResMv = 1u << 0, kInvertedDepth = 1u << 1, kExposureText
 struct Version { uint16_t major, minor, patch, reserved; };
 using D3D12ExecuteFn = int32_t (*)(void* context, void* list, const ExecuteParams* params);
 using D3D11ExecuteFn = int32_t (*)(void* context, const ExecuteParams* params);
+using VkExecuteFn = int32_t (*)(void* context, void* commandBuffer, const VkExecuteParams* params);
 using GetInitParamsFn = int32_t (*)(void* context, void* params);
 using GetScaleFn = int32_t (*)(void* context, float* x, float* y);
 using GetVersionFn = int32_t (*)(Version* version);

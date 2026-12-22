@@ -142,9 +142,17 @@ inline void LogRead(uint32_t id, int result, uint32_t value, const Answer& answe
   reshade::log::message(reshade::log::level::info, text.str().c_str());
 }
 
+// 1.13.1 (scene_feed/feed_host.hpp OnDrsRead): NGX's question whether it may take NVIDIA's downloaded DLSS models.
+inline std::atomic<int (*)(uint32_t, int, void*, HMODULE) noexcept> g_feed_read{nullptr};
 inline int __cdecl HookedGetSetting(void* session, void* profile, uint32_t setting_id, void* setting) {
   const int result = g_real_get_setting(session, profile, setting_id, setting);
   if (setting == nullptr) return result;
+  if (const auto feed = g_feed_read.load(std::memory_order_acquire); feed != nullptr && !IsWatched(setting_id)) {
+    HMODULE caller = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       static_cast<LPCWSTR>(_ReturnAddress()), &caller);
+    return feed(setting_id, result, setting, caller);
+  }
   auto* bytes = static_cast<uint8_t*>(setting);
   uint32_t version = 0;
   std::memcpy(&version, bytes, sizeof(version));

@@ -136,6 +136,25 @@ inline std::wstring_view OptiscalerDlssgPick(std::span<const std::wstring> names
     return first;
 }
 
+// sdkreplace.1: whether a module is a DLSS-G replacement, so never Intel's XeFG or XeLL, whatever else it exports.
+// FakeXEMFG's dlssg_to_xefg exports XeFG's public API too, and its loader brings it in before the XeFG it drives.
+// Such a DLL exports NGX's init, or lies in OptiScaler's folder for them (custom\<name>\dlssg). Intel's own files keep
+// their names there and stay eligible.
+inline bool IsDlssgReplacement(std::wstring_view path, bool exportsNgx) noexcept
+{
+    if (exportsNgx) return true;
+    // The last part of `path`, which is cut off it.
+    const auto leaf = [&path]() noexcept {
+        const size_t slash = path.find_last_of(L"\\/");
+        const std::wstring_view part = slash == std::wstring_view::npos ? path : path.substr(slash + 1);
+        path = slash == std::wstring_view::npos ? std::wstring_view{} : path.substr(0, slash);
+        return part;
+    };
+    const std::wstring_view file = leaf(), folder = leaf(), name = leaf(), root = leaf();
+    if (!SameName(folder, L"dlssg") || name.empty() || !SameName(root, L"custom")) return false;
+    return !SameName(file.substr(0, 10), L"libxess_fg") && !SameName(file.substr(0, 7), L"libxell");
+}
+
 // D3D12: the format of the provider's back-buffer copies and of XeFG's outputs. XeFG writes its outputs through UAVs,
 // so an sRGB or typeless back buffer maps to the UNORM (FLOAT) member of its group; copies within a group are allowed.
 // UNKNOWN for a format XeFG's swap chain doesn't take as a back buffer.

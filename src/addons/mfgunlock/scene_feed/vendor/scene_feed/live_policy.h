@@ -39,10 +39,13 @@ enum class DepthMode : uint32_t { eScene = 0, eBlank = 1 };
 // another fault in one run.
 enum class Flip : uint32_t { eAuto = 0, eOn = 1, eOff = 2 };
 // The DLSS mode the menu picks for a game that has no DLSS setting of its own (PlanResolution). eGame: the game's
-// own resolution decides, as before (DLAA at its window's size, upscaling below it). The others line up with
-// DlssQuality, so a mode and the quality DlssQualityFor names for its size are one value.
+// own resolution decides (DLAA at its window's size, upscaling below it). The others line up with DlssQuality, so a mode
+// and the quality DlssQualityFor names for its size are one value.
+// gameprofile.6: eGame is no longer offered for the feed's own mode (ParseFeedDlssMode); it stays OptiDlssMode's Auto.
 enum class DlssMode : uint32_t { eGame = 0, eDlaa = 1, eQuality = 2, eBalanced = 3, ePerformance = 4, eUltraPerformance = 5 };
 inline constexpr uint32_t kDlssModes = 6;
+// gameprofile.6: the feed's mode until one is picked. A game may be too heavy for DLAA.
+inline constexpr DlssMode kDefaultDlssMode = DlssMode::ePerformance;
 // layerview.1: what the feed hands the frame generator, drawn over the frame about to be presented ([SceneFeed]
 // LayerView, scene_feed/layer_view.h): the depth, the motion vectors, the vectors checked against how the picture
 // moved since the frame before, or all three beside the picture. The menu's order; the values are the menu's indices.
@@ -62,6 +65,10 @@ inline constexpr uint32_t kLayerViewOpacityMin = 10, kLayerViewOpacityMax = 100;
 // (CameraMotionFor). Subnautica's plants carry vectors of their own without the camera's motion in them (6 Dec census).
 enum class CameraMotion : uint32_t { eGame = 0, eAll = 1, eJudged = 2, eAuto = 3 };
 
+// V1.8 game inputs: the identity a capture of the game's own upscaler or frame generation inputs carries, with the
+// runtime (game_inputs::Runtime) in the low bits, so a change of runtime restarts the audit.
+inline constexpr uint64_t kGameKey = 0x47414d4500000000ull;
+
 struct Settings
 {
     bool enabled = true;
@@ -69,6 +76,8 @@ struct Settings
     MotionMode motion = MotionMode::eAuto;
     DepthMode depth = DepthMode::eScene;
     bool bridgeD3D11 = true;      // take DirectX 11 swap chains through the DirectX 12 bridge
+    bool bridgeVulkan = true;     // V1.8.1: and Vulkan ones
+    bool observeVulkan = true;    // V1.8.1: their depth and vectors, where no upscaler call hands them over
     bool takeD3D12 = true;        // attach to DirectX 12 games that show no inputs of their own
     bool force = false;           // feed even when the game ships an upscaler or frame generation of its own
     bool optiUpscaleOnly = false; // explicit per-game request, read before swap chain creation
@@ -132,6 +141,19 @@ struct Settings
     // before, with the scene's depth where there is one (MotionSource::ePicture, compose's picture camera). False:
     // zero vectors, as before.
     bool pictureCamera = true;    // [SceneFeed] PictureCamera
+    // flat2d.1, for 2D games, all three read again while the game runs.
+    // Without the scene's depth, each part of the picture gets the motion that fits it best of several measured from the
+    // picture: the camera's, or one of the game's layers' (compose::Inputs::layers). False: the camera's everywhere, and
+    // in a 2D game (DepthContents) none at all. Off since flat2d.4: with it Vampire Survivors' grass shimmered in the
+    // generated frames, which DLSS-G working on the picture alone kept clean (22 Dec).
+    bool pictureLayers = false;   // [SceneFeed] PictureLayers
+    // A depth target that holds one value everywhere, frame after frame, is taken as not found (DepthContents). False:
+    // it is the scene's depth, as before.
+    bool depthContents = true;    // [SceneFeed] DepthContents
+    // Of what a game draws over its finished scene, only what stands still on the screen is kept apart as its interface
+    // (layers::Detector::Pair::standing). False: all of it, as before. Off until a game that uses it has been played with it:
+    // it reaches 3D games too, whose interface it keeps apart half a second later.
+    bool interfaceStands = false; // [SceneFeed] InterfaceStands
     // A Unity game's main camera is asked to draw its motion vectors (unity_screen.h), so the game has a velocity
     // texture whatever its own effects need, and its lens is read for the generator. False: neither.
     bool unityVectors = true;     // [SceneFeed] UnityVectors
@@ -141,7 +163,9 @@ struct Settings
     bool ignoreDepth = false;     // [SceneFeed] IgnoreDepth
     bool ignoreVelocity = false;  // [SceneFeed] IgnoreVelocity
     Flip flip = Flip::eAuto;     // read again while the game runs, like the four above
-    DlssMode dlssMode = DlssMode::eGame;   // [SceneFeed] DlssMode, read again while the game runs (the menu writes it)
+    DlssMode dlssMode = kDefaultDlssMode;  // [SceneFeed] DlssMode, read again while the game runs (the menu writes it)
+    bool gameSpeed = true;        // [SceneFeed] GameSpeed: a game whose physics follow its frame rate is held at theirs
+    DlssMode namedDlssMode = DlssMode::eGame; // the mode the file names there; eGame: none, or "game"
     DlssMode optiDlssMode = DlssMode::eGame; // [SceneFeed] OptiDlssMode, eGame = Auto (OptiScaler's ratio)
     // V1.8 game inputs (game_inputs/game_inputs.h). Read once: the game's own FSR, XeSS and DLSS Super Resolution calls
     // are read for the generator (and a game that ships them is fed at all; one that ships DLSS-G still is not), and its
@@ -183,6 +207,15 @@ inline DlssMode ParseDlssMode(const wchar_t* text) noexcept
     if (!_wcsicmp(text, L"performance")) return DlssMode::ePerformance;
     if (!_wcsicmp(text, L"ultra_performance") || !_wcsicmp(text, L"ultraperformance")) return DlssMode::eUltraPerformance;
     return DlssMode::eGame;
+}
+// gameprofile.6: [SceneFeed] DlssMode. "game", which older versions wrote for Game's resolution, reads as DLAA, which is
+// the full size too: with it DLSS never took the place of the game's anti-aliasing, so a game with one ran without DLSS
+// (Fallout 4, 22 Dec 2026). No mode, or none known: the default. The DLSS switch is what turns DLSS off.
+inline DlssMode ParseFeedDlssMode(const wchar_t* text) noexcept
+{
+    if (text && !_wcsicmp(text, L"game")) return DlssMode::eDlaa;
+    const DlssMode mode = ParseDlssMode(text);
+    return mode == DlssMode::eGame ? kDefaultDlssMode : mode;
 }
 // What the settings file and the log call a mode (ParseDlssMode reads it back).
 inline const wchar_t* DlssModeKey(DlssMode mode) noexcept
@@ -319,7 +352,18 @@ inline bool PrivateRuntimeFile(const wchar_t* folder, const wchar_t* selected, c
     if (!folder || !selected || !*selected || !executable || !*executable || !file || _wcsicmp(folder, selected)) return false;
     const size_t n = wcslen(selected);
     if (!_wcsnicmp(executable, selected, n) && executable[n] == L'\\') return false;
-    return !_wcsicmp(file, L"sl.interposer.dll") || !_wcsicmp(file, L"nvngx_dlssg.dll") || !_wcsicmp(file, L"nvngx_dlss.dll");
+    return !_wcsicmp(file, L"sl.interposer.dll") || !_wcsicmp(file, L"sl.dlss_g.dll") || !_wcsicmp(file, L"nvngx_dlssg.dll")
+        || !_wcsicmp(file, L"nvngx_dlss.dll");
+}
+
+// startnote.1: what the menu says of a DLSS-G start that failed although the seat found its files, instead of asking
+// for them. `files`: what they lack (seat_dlssg::Available); `start`: the step that failed (seat_dlssg::Status::why),
+// "" before a start. eDriver: the driver is too old to start DLSS-G without a model in the folder.
+enum class StartNote : uint8_t { eNone, eDriver, eFailed };
+inline StartNote StartNoteFor(const char* files, const char* start) noexcept
+{
+    if (!start || !*start || (files && !std::strncmp(files, "missing_", 8))) return StartNote::eNone;
+    return std::strncmp(start, "driver_needs_model", 18) ? StartNote::eFailed : StartNote::eDriver;
 }
 
 // The paired route. `pluginRoute`: OptiScaler loaded the mod as its plugin and handed it the plugin API;
@@ -442,6 +486,15 @@ inline DXGI_FORMAT DepthCopyFormat(DXGI_FORMAT format) noexcept
     default: return DXGI_FORMAT_UNKNOWN;
     }
 }
+// dlss11input.1: a depth a game keeps in a colour texture for its upscaler, as the depth format it is copied and read as.
+inline DXGI_FORMAT HandedDepthFormat(DXGI_FORMAT format) noexcept
+{
+    switch (format) {
+    case DXGI_FORMAT_R32_FLOAT: return DXGI_FORMAT_R32_TYPELESS;
+    case DXGI_FORMAT_R16_UNORM: return DXGI_FORMAT_R16_TYPELESS;
+    default: return format;
+    }
+}
 inline DXGI_FORMAT DepthReadFormat(DXGI_FORMAT format) noexcept
 {
     switch (DepthCopyFormat(format)) {
@@ -505,6 +558,9 @@ inline bool SceneSized(uint32_t width, uint32_t height, uint32_t outputWidth, ui
 // anti-aliasing. `left`, `top`, `width`, `height`: the viewport the scene's depth draws ran through. A part is one at
 // the origin, smaller than the target both ways and of its shape (within two rows): a letterboxed or split view, a
 // viewport at an offset, or one smaller than 64 pixels keeps the whole target.
+// V1.8.1: Unreal Engine 5 makes its targets as large as the view, rounded up to whole blocks of pixels: at 67 % of
+// 2560x1440 the view is 1716x965 and its targets are 1716x968. That is a part too, though not smaller both ways.
+inline constexpr uint32_t kTargetRounding = 8;
 struct SceneRegion
 {
     uint32_t width = 0, height = 0;   // the target's size when `part` is false
@@ -523,9 +579,11 @@ inline SceneRegion RegionOf(float left, float top, float width, float height, ui
         || (!uniqueWindow && (left > 0.5f || top > 0.5f)))
         return out;
     const long w = std::lround(width), h = std::lround(height);
-    if (w < 64 || h < 64 || w >= long(targetWidth) || h >= long(targetHeight)) return out;
+    const bool rounded = uniqueWindow && long(targetWidth) - w < long(kTargetRounding) && long(targetHeight) - h < long(kTargetRounding)
+        && (w != long(targetWidth) || h != long(targetHeight));
+    if (w < 64 || h < 64 || (!rounded && (w >= long(targetWidth) || h >= long(targetHeight)))) return out;
     const double shaped = double(w) * double(targetHeight) / double(targetWidth);
-    if (std::fabs(shaped - double(h)) > 2.0) return out;
+    if (!rounded && std::fabs(shaped - double(h)) > 2.0) return out;
     const long x = left <= 0.5f ? 0 : std::lround(left);
     const long y = top <= 0.5f ? 0 : std::lround(top);
     if (x > long(targetWidth) - w || y > long(targetHeight) - h) return out;
@@ -608,6 +666,62 @@ struct DepthUse
 {
     uint64_t key = 0;        // the texture's identity, never dereferenced here
     uint32_t draws = 0;      // draws with depth writes possible while it was bound, this frame
+};
+
+// indiefix.2: a game that draws its scene into two targets in turns, a frame into the one and the next into the other
+// (Grunn; three in turns are followed the same way). The picker holds on to one of them, rightly, since the other never
+// is the busiest for long: every second frame then had no depth, and DLSS and the frame generator had it come and go.
+// Which one the next frame draws into is known from the order they came in.
+// depthturns.1: up to kMost of them. Unreal Engine 4 with screen-space global illumination on DirectX 11 takes four
+// (Queen's Domain, GitHub 254): the picker met the right one every third frame, and DLSS, which starts on a run of good
+// frames, never did.
+class DepthTurns
+{
+public:
+    static constexpr uint32_t kHistory = 12, kProof = 6, kMost = kHistory / 2;
+    // The frame's uses, as the picker gets them, and the target the scene graph prefers (DepthPicker::Update). The next
+    // frame's target; 0: no turns, or not sure of them yet.
+    uint64_t Update(const DepthUse* uses, size_t count, uint64_t preferred = 0) noexcept
+    {
+        uint64_t busiest = 0;
+        uint32_t draws = 0;
+        for (size_t i = 0; i < count; ++i)
+            if (uses[i].draws > draws) { draws = uses[i].draws; busiest = uses[i].key; }
+        for (uint32_t i = kHistory - 1; i; --i) history_[i] = history_[i - 1];
+        history_[0] = draws >= kMinSceneDraws ? busiest : 0;
+        uint32_t period = 0;
+        for (uint32_t turns = 2; turns <= kMost && !period; ++turns) if (Repeats(turns)) period = turns;
+        // Each frame draws its scene into one of them and leaves the others alone. The target of a scene's depth pass and
+        // the one its colours are drawn with are both drawn into in every frame, whichever is the busier. A few draws are
+        // no scene (kDepthDesertedDraws): in GitHub 254 every frame draws once into the target of two frames before.
+        const auto rests = [&](uint64_t key) {
+            for (size_t i = 0; i < count; ++i)
+                if (uses[i].key == key) return uses[i].draws < kDepthDesertedDraws && uses[i].draws * 2 < draws;
+            return true;
+        };
+        bool alone = period != 0;
+        for (uint32_t turn = 1; turn < period; ++turn) alone = alone && rests(history_[turn]);
+        proof_ = alone ? (std::min)(proof_ + 1, kProof) : 0;
+        turns_ = proof_ >= kProof ? period : 0;
+        // What the scene graph found leads to the screen has the last word, as it has with the picker.
+        if (preferred && preferred != busiest && !rests(preferred)) turns_ = 0;
+        return turns_ ? history_[turns_ - 1] : 0;
+    }
+    // How many targets take turns (0: none do, or not sure of them yet).
+    uint32_t Turns() const noexcept { return turns_; }
+
+private:
+    bool Repeats(uint32_t period) const noexcept
+    {
+        for (uint32_t i = 0; i < period; ++i) {
+            if (!history_[i]) return false;
+            for (uint32_t j = 0; j < i; ++j) if (history_[i] == history_[j]) return false;
+        }
+        for (uint32_t i = 0; i + period < kHistory; ++i) if (history_[i] != history_[i + period]) return false;
+        return true;
+    }
+    uint64_t history_[kHistory]{};   // each frame's busiest target, the latest first
+    uint32_t proof_ = 0, turns_ = 0;
 };
 
 class DepthPicker
@@ -695,6 +809,7 @@ struct GeneratorDepth
         bool bridge = false;     // preserve generation through a short gap
         bool hold = false;       // don't publish textures or flags to the host
         bool reset = false;
+        uint32_t missed = 0;     // frames in a row without depth: so far, or on the frame it is back, how many it was away
     };
     static constexpr uint32_t kShortGap = 6;
 
@@ -722,9 +837,11 @@ struct GeneratorDepth
                 if (encoding_.known && missing_ > kShortGap) step.reset = true;
             }
             step.bridge = encoding_.known && missing_ <= kShortGap;
+            step.missed = missing_;
             return step;
         }
         const bool returning = missing_ && missing_ <= kShortGap;
+        step.missed = missing_;
         missing_ = 0;
         if (!sample.known) {
             // A real texture cannot be reinterpreted using the blank plane's convention.
@@ -774,6 +891,7 @@ public:
     {
         const uint32_t draws = draws_;
         draws_ = 0;
+        largest_ = (std::max)(largest_, draws);
         if (draws < minDraws_ || draws <= frameBest_) return false;
         // The frame's last chance takes whatever is there when nothing was copied yet: a scene with fewer draws than
         // the last one (the camera turned to the sky) still has its depth.
@@ -788,6 +906,8 @@ public:
     // A copy taken this frame holds the frame's busiest segment.
     bool Captured() const noexcept { return frameBest_ != 0; }
     uint32_t CapturedDraws() const noexcept { return frameBest_; }
+    // The frame's longest stretch, taken or not (depthmiss.1: for the log of a frame that got none).
+    uint32_t Largest() const noexcept { return largest_; }
 
     // After the frame's last EndSegment.
     void EndFrame() noexcept
@@ -811,9 +931,9 @@ public:
         threshold_ = uint32_t(uint64_t(learned_) * 4 / 10);
         if (recovery_) threshold_ = (std::min)(threshold_,ceiling_);
         frameBest_ = 0;
-        draws_ = 0;
+        draws_ = largest_ = 0;
     }
-    void Reset() noexcept { draws_ = frameBest_ = learned_ = threshold_ = missed_ = withheld_ = ceiling_ = recovery_ = 0; }
+    void Reset() noexcept { draws_ = frameBest_ = largest_ = learned_ = threshold_ = missed_ = withheld_ = ceiling_ = recovery_ = 0; }
     uint64_t Copies() const noexcept { return copies_; }
     uint32_t Threshold() const noexcept { return threshold_; }
 
@@ -821,6 +941,7 @@ private:
     uint32_t minDraws_;
     uint32_t draws_ = 0, frameBest_ = 0, learned_ = 0, threshold_ = 0, missed_ = 0;
     uint32_t withheld_ = 0, ceiling_ = 0, recovery_ = 0;
+    uint32_t largest_ = 0;
     uint64_t copies_ = 0;
 };
 
@@ -834,6 +955,10 @@ enum class Bias : uint8_t
     eNone = 0,       // signed or float values, used as they are
     eHalf = 1,       // unsigned values centred on one half, spanning -1..1
     eUnreal = 2,     // Unreal Engine 4: (stored - 32767/65535) / (0.499 * 0.5), and a stored x of 0 is "no data"
+    // Unreal Engine 5 on shader model 5 and later: the same packing around a square-root curve, so that small moves keep
+    // more of the 16 bits. With e what eUnreal gives, the vector is e * |e| / 2. Read as eUnreal, a move of one pixel at
+    // 1920 across comes out as 44: no straight reading fits such a texture.
+    eUnreal5 = 3,
 };
 enum class Units : uint8_t
 {
@@ -859,9 +984,11 @@ struct Hypothesis
 };
 inline constexpr uint32_t kMaxHypotheses = 32;
 
-// The hypotheses worth testing for a view format. Float and signed formats: 3 units x 4 signs. Unsigned formats: the
-// centred reading in 3 units x 4 signs, and Unreal's encoding (fixed units) x 4 signs. Then all of them once more
-// with the rows mirrored. The upright readings come first: where the picture cannot tell two readings apart, the
+// The hypotheses worth testing for a view format. Float and signed formats: 3 units x 4 signs. Unsigned formats: Unreal
+// Engine 4's and 5's encodings (fixed units) x 4 signs, and the centred reading in 2 units x 4 signs. The centred reading
+// in uv is left out: it says what Unreal Engine 4's does to 0.2 %, and a set with the same reading in it twice can never
+// have one that is clearly the best (Dominant; 75 of 75 tables in the logs up to 22 Dec 2026 had the pair side by side).
+// Then all of them once more with the rows mirrored. The upright readings come first: where the picture cannot tell two readings apart, the
 // earlier one is taken.
 inline uint32_t BuildHypotheses(DXGI_FORMAT viewFormat, Hypothesis out[kMaxHypotheses]) noexcept
 {
@@ -876,7 +1003,7 @@ inline uint32_t BuildHypotheses(DXGI_FORMAT viewFormat, Hypothesis out[kMaxHypot
         };
         if (UnormVelocity(viewFormat)) {
             add(Bias::eUnreal, Units::eNdc);
-            add(Bias::eHalf, Units::eUv);
+            add(Bias::eUnreal5, Units::eNdc);
             add(Bias::eHalf, Units::eNdc);
             add(Bias::eHalf, Units::ePixels);
         } else {
@@ -959,6 +1086,7 @@ inline bool MirrorMap(const Hypothesis* set, uint32_t count, uint32_t out[kMaxHy
 struct Decode
 {
     float biasX = 0, biasY = 0, scaleX = 0, scaleY = 0;
+    uint32_t curve = 0;      // 1: pixels = e * |e| * scale with e = stored - bias (Bias::eUnreal5), not e * scale
     uint32_t marker = 0;     // 1: a stored x of exactly 0 is "no data"
     uint32_t flipped = 0;    // 1: the texel that belongs to a pixel is in the mirrored row
 };
@@ -972,6 +1100,12 @@ inline Decode DecodeOf(const Hypothesis& hypothesis, uint32_t width, uint32_t he
         decode.biasX = decode.biasY = 32767.0f / 65535.0f;
         span = 1.0f / (0.499f * 0.5f);
         decode.marker = 1;
+        break;
+    case Bias::eUnreal5:
+        decode.biasX = decode.biasY = 32767.0f / 65535.0f;
+        span = 0.5f / ((0.499f * 0.5f) * (0.499f * 0.5f));
+        decode.marker = 1;
+        decode.curve = 1;
         break;
     default: break;
     }
@@ -989,20 +1123,26 @@ inline Decode DecodeOf(const Hypothesis& hypothesis, uint32_t width, uint32_t he
 // The same decoding on the CPU, for the tests and for logging a sample.
 inline void DecodeValue(const Decode& decode, float storedX, float storedY, float& pixelsX, float& pixelsY) noexcept
 {
-    if (decode.marker && storedX == 0.0f) { pixelsX = pixelsY = 0.0f; return; }
-    pixelsX = (storedX - decode.biasX) * decode.scaleX;
-    pixelsY = (storedY - decode.biasY) * decode.scaleY;
+    pixelsX = pixelsY = 0.0f;
+    if (decode.marker && storedX == 0.0f) return;
+    float x = storedX - decode.biasX, y = storedY - decode.biasY;
+    if (decode.curve) {
+        x *= std::fabs(x);
+        y *= std::fabs(y);
+    }
+    pixelsX = x * decode.scaleX;
+    pixelsY = y * decode.scaleY;
 }
 inline void DescribeHypothesis(const Hypothesis& hypothesis, char* text, size_t count) noexcept
 {
-    static constexpr const char* kBias[] = {"plain", "half", "unreal"};
+    static constexpr const char* kBias[] = {"plain", "half", "unreal", "unreal5"};
     static constexpr const char* kUnits[] = {"uv", "ndc", "pixels"};
     if (hypothesis.declared) {   // V1.8: the game's own declaration, its signs and way up
         snprintf(text, count, "game/x%c/y%c%s", hypothesis.signX < 0 ? '-' : '+', hypothesis.signY < 0 ? '-' : '+',
             hypothesis.flipped ? "/flip" : "");
         return;
     }
-    snprintf(text, count, "%s/%s/x%c/y%c%s", kBias[size_t(hypothesis.bias) % 3], kUnits[size_t(hypothesis.units) % 3],
+    snprintf(text, count, "%s/%s/x%c/y%c%s", kBias[size_t(hypothesis.bias) % 4], kUnits[size_t(hypothesis.units) % 3],
         hypothesis.signX < 0 ? '-' : '+', hypothesis.signY < 0 ? '-' : '+', hypothesis.flipped ? "/flip" : "");
 }
 
@@ -1036,6 +1176,9 @@ struct AuditPair
     // False: the frame only measured the depth's orientation, and the four members above say nothing.
     bool compared = true;
     OrientSums orient{};
+    // With the orientation (flat2d.1): the grid's points, and those where the stored depth differs at all from one
+    // neighbour to the other (DepthContents). No points: the depth was not measured.
+    uint32_t depthPoints = 0, depthVaried = 0;
     bool alternative = false;
     uint64_t depthKey = 0, velocityKey = 0;
     uint32_t velocityWidth = 0, velocityHeight = 0;
@@ -1048,6 +1191,16 @@ inline constexpr double kMinStillCost = 1.5;
 // ...over at least this many samples. A camera standing still leaves a velocity texture empty but for what moves
 // on its own: such a pair is skipped, however much the picture changed.
 inline constexpr uint32_t kMinAuditSamples = 2000;
+// V1.8.1: with a reading the game declared, a pair in which every reading, the opposite ones too, costs within this share
+// of "nothing moved" tells nothing about it: the vectors were next to zero, as a camera standing still leaves them, and
+// the picture changed for another reason. Enshrouded, 22 Dec 2026: vectors just off zero nearly everywhere, and a menu
+// opening over the still scene counted 48 such pairs in 1.2 s, three times over.
+inline constexpr double kNeutralShare = 0.02;
+// gameprofile.7: and with a reading expected beforehand (Audit::Hint, Hold, Carry). Fallout 4, 22 Dec 2026: the player
+// stood still, DLSS's sub-pixel offset alone changed the picture, and 48 such pairs rejected the right reading every two
+// seconds, taking the game to its full size and down again each time.
+// Unless the picture's own camera fit moved by this many pixels: vectors that say nothing then are wrong.
+inline constexpr double kCameraMovedPixels = 1.5;
 // Proven: at least this many counted pairs, the best hypothesis' total cost at most this share of "nothing moved",
 // and it was (within 5 %) the cheapest in at least three quarters of them.
 inline constexpr uint32_t kMinAuditPairs = 12;
@@ -1065,8 +1218,7 @@ inline constexpr double kDominantMargin = 1.2;
 // was the cheapest in too few of them). The texture is not velocity (or not in any encoding tested), and the next
 // candidate gets its turn.
 inline constexpr uint32_t kRejectAuditPairs = 48;
-// Two readings whose total costs are this close cannot be told apart (Unreal's encoding and the centred one in
-// screen units agree to 0.2 %): the earlier one in BuildHypotheses' order is taken, so the pick does not flip.
+// Two readings whose total costs are this close cannot be told apart: the earlier one in BuildHypotheses' order is taken, so the pick does not flip.
 inline constexpr double kTieShare = 1.005;
 // After proof the audit keeps running at a low rate. A proven decoding whose cost over the last window is at least
 // this share of "nothing moved" is dropped: it does no better than zero vectors (the game changed what the texture
@@ -1082,6 +1234,13 @@ inline constexpr uint32_t kLostWindows = 2;
 // picture makes it the best again, with kWinShare of the pairs: Elden Ring learned again in the menu and found the
 // same reading best twice, at 0.741 and 0.782, over kProvenRatio; zero vectors stood instead.
 inline constexpr double kReprovenRatio = 0.85;
+// gameprofile.1: a reading expected beforehand (Audit::Hint: proven on an earlier run of this game, or the one its engine
+// is known to use, engine_motion.h) is proven after this many pairs when it was the cheapest in every one of them, meets
+// kProvenRatio and is clearly the best (Dominant, and apart from its FlipPartners). Later it meets the looser bar a
+// reading proven before does (kReprovenRatio). Up to 22 Dec 2026 the early proof asked for a cost under 0.45, which right
+// readings seldom have (0.32 to 0.80): 3 of 38 hinted proofs in the logs came early. No verdict in those logs that
+// named another reading had the expected one the cheapest in every pair.
+inline constexpr uint32_t kHintPairs = 4;
 // Which way up the texture is counts as known once the reading costs under this share of either of its
 // FlipPartners. Until then the proven reading's vectors are used (they are the partners' vectors too on everything
 // seen so far), every frame is still compared, and a partner that turns out this much cheaper takes over.
@@ -1095,6 +1254,9 @@ inline constexpr uint32_t kMinOpenPairs = 4;
 // pairs were counted within a second, and the rejection stood for the rest of the run).
 inline constexpr uint32_t kRetryFrames = 900;
 inline constexpr uint32_t kRetryFramesMax = 7200;
+// motionkeep.3: the wait of a texture whose kind of vectors was proven in this session already (Audit::Hold, or proven
+// itself before): it is velocity, and the picture could not show it for a while. Not doubled.
+inline constexpr uint32_t kRetryHeldFrames = 60;
 
 enum class AuditState : uint32_t { eLearning = 0, eProven = 1, eRejected = 2 };
 inline const char* AuditStateName(AuditState state) noexcept
@@ -1111,6 +1273,7 @@ public:
     {
         *this = Audit{};
         count_ = std::min(hypotheses, kMaxHypotheses);
+        declared_ = set && count_ && set[0].declared;
         for (uint32_t i = 0; i < count_; ++i) partnerCount_[i] = uint8_t(FlipPartners(set, count_, i, partners_[i]));
     }
     // The same game's velocity texture made again at another size, in the same format (its resolution changed): the
@@ -1124,13 +1287,28 @@ public:
         best_ = best;
         state_ = AuditState::eProven;
         flipKnown_ = flipKnown;
+        expected_ = true;
     }
     // floor.2: the image the picture is compared with was turned over (MirrorMap): every reading's sums, wins and the
     // proof go to its counterpart, which says against the new image what the reading said against the old one. The
     // counts of what went wrong before stay. `map` from MirrorMap over the set Start was given.
     // Cached readings must win on this run. Four strong independent observations
     // can confirm a matching layout early, otherwise the normal audit continues.
-    void Hint(uint32_t index) noexcept { hint_ = index < count_ ? index : UINT32_MAX; }
+    void Hint(uint32_t index) noexcept
+    {
+        hint_ = index < count_ ? index : UINT32_MAX;
+        expected_ = expected_ || Hinted();
+    }
+    bool Hinted() const noexcept { return hint_ < count_; }
+    // The reading proven earlier in this session on another texture of the same format: held as one lost on this
+    // texture is (kReprovenRatio, kRetryHeldFrames). It proves nothing by itself.
+    void Hold(uint32_t index) noexcept
+    {
+        if (index >= count_) return;
+        held_ = true;
+        heldBest_ = index;
+        expected_ = true;
+    }
 
     void Mirror(const uint32_t map[kMaxHypotheses]) noexcept
     {
@@ -1175,16 +1353,22 @@ public:
     {
         if (state_ != AuditState::eRejected || !count_) return false;
         const uint32_t doubled = kRetryFrames << std::min(rejections_ ? rejections_ - 1 : 0u, 3u);
-        if (++resting_ < std::min(doubled, kRetryFramesMax)) return false;
+        if (++resting_ < (held_ ? kRetryHeldFrames : std::min(doubled, kRetryFramesMax))) return false;
         Relearn();
         return true;
     }
 
-    // A pair of frames was compared. Returns the state after it.
-    AuditState Add(const AuditPair& pair) noexcept
+    // A pair of frames was compared. Returns the state after it. `cameraMoved`: the picture's own camera fit moved
+    // (kCameraMovedPixels); without one, a pair that tells nothing of a declared or expected reading is left out
+    // (kNeutralShare), and an expected one is not rejected on pairs that were mostly such: they are counted afresh.
+    AuditState Add(const AuditPair& pair, bool cameraMoved = true) noexcept
     {
         if (!count_ || state_ == AuditState::eRejected) return state_;
         if (pair.samples < kMinAuditSamples || double(pair.still) < kMinStillCost * double(pair.samples)) {
+            ++skipped_;
+            return state_;
+        }
+        if ((declared_ || expected_) && !cameraMoved && Neutral(pair)) {
             ++skipped_;
             return state_;
         }
@@ -1193,6 +1377,7 @@ public:
             return Watch(pair);
         }
         ++pairs_;
+        if (cameraMoved) ++moved_;
         still_ += pair.still;
         samples_ += pair.samples;
         noData_ += pair.noData;
@@ -1210,9 +1395,9 @@ public:
         for (uint32_t i = 0; i < lowest; ++i)
             if (double(warped_[i]) <= double(warped_[lowest]) * kTieShare) { best_ = i; break; }
         const bool under = BestRatio() <= kProvenRatio && double(wins_[best_]) >= kWinShare * double(pairs_);
-        const bool again = held_ && best_ == heldBest_ && BestRatio() <= kReprovenRatio
+        const bool again = ((held_ && best_ == heldBest_) || best_ == hint_) && BestRatio() <= kReprovenRatio
             && double(wins_[best_]) >= kWinShare * double(pairs_);
-        const bool revalidated = pairs_ >= 4 && best_ == hint_ && wins_[best_] == pairs_ && BestRatio() < 0.45
+        const bool revalidated = pairs_ >= kHintPairs && best_ == hint_ && wins_[best_] == pairs_ && BestRatio() <= kProvenRatio
             && Apart(warped_) && Dominant();
         if (revalidated || (pairs_ >= kMinAuditPairs && (under || again || Dominant()))) {
             state_ = AuditState::eProven;
@@ -1224,6 +1409,8 @@ public:
             open_.fill(0);
             openPairs_ = 0;
             flipKnown_ = Apart(warped_);
+        } else if (pairs_ >= kRejectAuditPairs && expected_ && moved_ * 2 < pairs_) {
+            Recount();
         } else if (pairs_ >= kRejectAuditPairs) {
             state_ = AuditState::eRejected;
             ++rejections_;
@@ -1243,6 +1430,12 @@ public:
     }
 
 private:
+    bool Neutral(const AuditPair& pair) const noexcept
+    {
+        for (uint32_t i = 0; i < count_; ++i)
+            if (std::fabs(double(pair.warped[i]) - double(pair.still)) > kNeutralShare * double(pair.still)) return false;
+        return true;
+    }
     // The best reading costs clearly less than each of its partners (always, for a reading without partners).
     bool Apart(const std::array<uint64_t, kMaxHypotheses>& sums) const noexcept
     {
@@ -1290,6 +1483,14 @@ private:
         }
         return state_;
     }
+    // The pairs counted so far say nothing either way: learning goes on from none, with what is expected.
+    void Recount() noexcept
+    {
+        pairs_ = moved_ = 0;
+        still_ = samples_ = noData_ = 0;
+        warped_.fill(0);
+        wins_.fill(0);
+    }
     // The sums go; the hypotheses, their partners and the counts of what went wrong before stay.
     void Relearn() noexcept
     {
@@ -1299,7 +1500,7 @@ private:
         }
         lostWindows_ = 0;
         hint_ = UINT32_MAX;
-        best_ = pairs_ = skipped_ = 0;
+        best_ = pairs_ = moved_ = skipped_ = 0;
         still_ = samples_ = noData_ = 0;
         warped_.fill(0);
         wins_.fill(0);
@@ -1319,7 +1520,10 @@ public:
     uint32_t HeldBest() const noexcept { return heldBest_; }
 
 private:
+    bool declared_ = false;                    // the first reading is the game's own declaration (BuildDeclaredHypotheses)
     uint32_t hint_ = UINT32_MAX;
+    bool expected_ = false;                    // a reading was expected of this texture (Hint, Hold, Carry), for good
+    uint32_t moved_ = 0;                       // of the pairs counted, those in which the camera moved
     uint32_t count_ = 0, best_ = 0, pairs_ = 0, skipped_ = 0, losses_ = 0;
     uint64_t still_ = 0, samples_ = 0, noData_ = 0;
     std::array<uint64_t, kMaxHypotheses> warped_{};
@@ -1395,6 +1599,93 @@ private:
     uint32_t votes_[2]{};
     uint32_t neither_ = 0;
     Orient verdict_ = Orient::eUnknown;
+};
+
+// Whether the scene's depth target holds a scene (flat2d.1). It is found by the draws made while it was bound, and a 2D
+// game often keeps one bound for all its sprites without ever writing to it. It then holds what it was cleared to
+// everywhere, and taken for the scene's depth it put DLSS, and the camera offset DLSS needs, on a game drawn in layers. So the
+// composer counts where the stored depth changes at all from one place to the next: any 3D scene does over most of the
+// screen, seen from any side. A target where it did once is the scene's from then on (a camera may look into an empty
+// sky); one where it did not for kFlatDepthFrames measured frames holds nothing, until it does.
+// flat2d.7: behind a flat camera that is not enough (FlatPicture). A 2D game can have a prop or two that do write to it,
+// and a few hundred points of a small house made Hell Maiden a 3D game for as long as it was in view. There the depth has
+// to change in a good part of the picture, kFlatDepthFrames measured frames in a row: Full.
+inline constexpr uint32_t kFlatDepthFrames = 24;
+inline constexpr uint32_t kVariedDepthShare = 200;   // a frame shows a scene when one point in this many differs
+inline constexpr uint32_t kFullDepthShare = 10;      // and one that fills the picture when one in this many does
+class DepthContents
+{
+public:
+    void Start(uint64_t key) noexcept { *this = DepthContents{}; key_ = key; }
+    // A frame's measurement of target `key`. True: whether the target counts as empty changed with it.
+    bool Add(uint64_t key, uint32_t points, uint32_t varied) noexcept
+    {
+        if (!key || key != key_ || !points) return false;
+        most_ = std::max(most_, float(varied) / float(points));
+        if (full_ < kFlatDepthFrames) full_ = uint64_t(varied) * kFullDepthShare >= points ? full_ + 1 : 0;
+        if (scene_) return false;
+        if (uint64_t(varied) * kVariedDepthShare >= points) {
+            const bool empty = flat_ >= kFlatDepthFrames;
+            scene_ = true;
+            flat_ = 0;
+            return empty;
+        }
+        if (flat_ >= kFlatDepthFrames) return false;
+        return ++flat_ == kFlatDepthFrames;
+    }
+    bool Empty(uint64_t key) const noexcept { return key && key == key_ && flat_ >= kFlatDepthFrames; }
+    // Nothing more to measure: the target held a scene. Behind a flat camera it is measured on, until Full.
+    bool Settled(uint64_t key) const noexcept { return key && key == key_ && scene_; }
+    bool Full(uint64_t key) const noexcept { return key && key == key_ && full_ >= kFlatDepthFrames; }
+    // The largest share of a frame's points that differed, 0 to 1.
+    float Most() const noexcept { return most_; }
+    const char* Name() const noexcept { return scene_ ? "scene" : flat_ >= kFlatDepthFrames ? "empty" : "unknown"; }
+
+private:
+    uint64_t key_ = 0;
+    uint32_t flat_ = 0, full_ = 0;
+    float most_ = 0.0f;
+    bool scene_ = false;
+};
+
+// Whether a frame's picture is a flat one, a 2D game's (flat2d.6): no depth for DLSS, and no motion made up for the
+// generator, which finds its own. The depth target's contents say so (DepthContents), or the game's main camera does where
+// they don't: `orthographic`, it projects without perspective (unity_screen::MainCameraProjection). Hell Maiden's depth
+// target was found and never copied on DirectX 11 (22 Dec), so its contents were never seen. A 3D game may look through such
+// a camera too: there the depth has the last word, as soon as it was seen to fill the picture. A camera with a perspective
+// makes the picture a 3D game's whatever its depth holds: Unity can have left that flat by the present (alpha.15), and
+// DLSS stays with such a game as before. Neither projection: the camera was not read, or is not Unity's.
+// flat2d.7: behind a flat camera the answer is kept. The observer's pick moves between a game's targets, and each starts
+// out unknown, so an answer per target switched DLSS on and off 12 times in four minutes (Hell Maiden). It takes a
+// target's contents to change it: one that fills the picture makes it a 3D game's, and then it takes kNoSceneFrames
+// frames in a row without a depth, or with an empty one, to go back. No answer is for good.
+inline constexpr uint32_t kNoSceneFrames = 600;
+class FlatPicture
+{
+public:
+    // This frame's answer. `depth`: its depth was captured; `measurable`: which end of it is far is known, without which
+    // its contents are never measured; `empty`, `full`: what those are (DepthContents).
+    bool Update(bool depth, bool measurable, bool empty, bool full, bool orthographic, bool perspective) noexcept
+    {
+        if (perspective) {
+            // A flat camera after this one starts from a 3D game, until its first frame without a scene.
+            scene_ = true;
+            proven_ = false;
+            none_ = 0;
+            return false;
+        }
+        if (!orthographic) return depth && empty;
+        if (depth && full) scene_ = proven_ = true;
+        if (depth && !empty) none_ = 0;
+        else if (none_ < kNoSceneFrames) ++none_;
+        if (none_ >= (proven_ ? kNoSceneFrames : 1u)) scene_ = proven_ = false;
+        return !scene_ && (!depth || empty || measurable);
+    }
+
+private:
+    uint32_t none_ = 0;     // frames in a row without a scene's depth
+    bool scene_ = false;    // the answer kept: a 3D game's
+    bool proven_ = false;   // on a full target's word
 };
 
 // What the depth is read as, and on whose word.
@@ -1515,6 +1806,58 @@ inline FlipDecision DecideFlip(Flip setting, bool velocityKnown, bool velocityFl
 
 // How often two consecutive frames are compared: every pair while learning, then one pair in this many frames.
 inline constexpr uint32_t kWatchEveryFrames = 32;
+
+// motionkeep.1: the render layouts one velocity texture has been seen in. A game's anti-aliasing pass may change shape
+// from frame to frame around the same texture (Frostbite, Mirror's Edge Catalyst, 22 Dec: two shapes in turn, and each
+// change threw the proof away, restarted DLSS and dropped the game's vectors for the picture's, about once a second).
+// What the texture stores does not change with that, so the audit goes on. A layout new to the texture has every frame
+// compared for a while: where the reading no longer fits, the watch drops it within a few pairs.
+struct LayoutMemory
+{
+    static constexpr uint32_t kKept = 8;
+    static constexpr uint64_t kRecheckFrames = 120;
+    uint64_t seen[kKept]{};
+    uint32_t next = 0;
+    uint64_t recheckUntil = 0;
+
+    // Whether the audit of a texture first seen in layout `from` goes on in `to`: the same texture, the same route
+    // (ReadingSignature's upper bits).
+    static bool Follows(bool sameTexture, uint64_t from, uint64_t to) noexcept
+    {
+        return sameTexture && from && to && (from >> 60) == (to >> 60);
+    }
+    bool Has(uint64_t layout) const noexcept
+    {
+        for (const uint64_t one : seen) if (layout && one == layout) return true;
+        return false;
+    }
+    void Restart(uint64_t layout) noexcept
+    {
+        *this = LayoutMemory{};
+        Add(layout);
+    }
+    // True for a layout this texture had not been seen in.
+    bool Follow(uint64_t layout, uint64_t frame) noexcept
+    {
+        if (!layout || Has(layout)) return false;
+        Add(layout);
+        recheckUntil = frame + kRecheckFrames;
+        return true;
+    }
+    bool Recheck(uint64_t frame) const noexcept { return frame < recheckUntil; }
+
+private:
+    void Add(uint64_t layout) noexcept { if (layout) seen[next++ % kKept] = layout; }
+};
+
+// motionkeep.1: whether a game whose camera the feed can read is known well enough to take what it left without a vector
+// as the world, however near, on the frames whose camera is a fit as well (compose::Inputs::worldNear; the frames with
+// the game's camera do already). `used`: frames composed with its camera; `distrusts`: rounds CameraTrust decided
+// against it. A camera that is none is distrusted within a round of 60 votes and never gets there.
+inline bool WorldNear(uint64_t used, uint32_t distrusts) noexcept
+{
+    return used >= 60 + uint64_t(distrusts) * 300;
+}
 // The audit's sample grid: one sample every this many pixels on each axis, in blocks of kAuditBlock x kAuditBlock
 // samples per shader thread.
 inline constexpr uint32_t kAuditStride = 4;
@@ -1543,6 +1886,26 @@ inline const char* FeedStateName(FeedState state) noexcept
 }
 // ePicture (floor.1): no vectors of the game's; the camera's motion solved from the picture, zero where that fails.
 enum class MotionSource : uint32_t { eNone = 0, eZero = 1, eVelocity = 2, ePicture = 3 };
+// motionkeep.3: from the game's vectors to the picture camera or back over the same picture. Both keep the camera, the
+// luma and its coarse level going (compose::Inputs::fillPicture), so nothing has to start again: a history dropped here
+// was a frame without any motion at each change.
+inline bool MotionHandover(MotionSource from, MotionSource to) noexcept
+{
+    const auto moves = [](MotionSource source) { return source == MotionSource::eVelocity || source == MotionSource::ePicture; };
+    return moves(from) && moves(to);
+}
+// depthmiss.1: the scene's depth missed on one frame alone, in a game whose motion the picture camera gives. Whether the
+// camera goes on, on the missed frame and on the one after it. Both used to start it over, and it took three more frames
+// until a fit was back: SWORN's menu misses every fifth frame, and DLSS, which waits for the camera, ran on one in five.
+// Nothing old is used for it. The missed frame only leaves its picture behind and solves nothing (compose::Inputs::
+// depthMissed; DLSS is held there, DlssGate), and the frame after it is solved from its own depth and those two pictures.
+// Anything else that changed, a second miss in a row, a cut, another target or another size starts over as before.
+// `before`, `now`: live.cpp's word for where the inputs come from (bit 0 the depth, bits 1 and 2 the motion).
+inline bool CameraThroughMiss(const GeneratorDepth::Step& step, uint32_t before, uint32_t now, bool cut, bool newTarget) noexcept
+{
+    return before && (before ^ now) == 1u && MotionSource((now >> 1) & 3u) == MotionSource::ePicture && !cut && !newTarget
+        && step.bridge && !step.hold && !step.reset && step.missed == 1;
+}
 inline const char* MotionSourceName(MotionSource source) noexcept
 {
     switch (source) {
@@ -1687,7 +2050,8 @@ template<class ReadRatio>
 inline double OptiDlssRatio(const Settings& settings, ReadRatio readRatio) noexcept
 {
     const double scale = DlssModeScale(settings.optiDlssMode);
-    return scale > 0.0 ? 1.0 / scale : readRatio(settings.dlssMode);
+    // gameprofile.6: only a mode the file names; the feed's default is not the host's.
+    return scale > 0.0 ? 1.0 / scale : readRatio(settings.namedDlssMode);
 }
 // The mode a per-axis scale stands for: DLAA at 1, else the one DlssQualityFor names for that scale.
 inline DlssMode DlssModeForScale(double scale) noexcept
@@ -1794,6 +2158,43 @@ inline OutputPlan PlanOutput(bool allowed, uint32_t gameWidth, uint32_t gameHeig
     if (!allowed || quality == DlssQuality::eNone || quality == DlssQuality::eDlaa) return {gameWidth, gameHeight, false};
     return {displayWidth, displayHeight, true};
 }
+
+// fromsoftres.5: the WM_SIZE a game in fullscreen is owed after its ResizeTarget. A display mode change resizes the
+// window, and some engines resize their buffers on that message alone: Elden Ring's ResizeTarget is followed by
+// ResizeBuffers only when the full-screen state changed, else its window procedure notes WM_SIZE and the next update
+// resizes (eldenring.exe 2.7.2.0: 0x1419F0DD0, 0x140E93160, 0x140E95450). Where the display keeps its size (PlanOutput)
+// the window keeps its too and no message comes: the engine took 1280x720 and went on rendering 3840x2160 (22 Dec 2026).
+// Due when the window did not change and the game's buffers have another size than it asked for. A size is told again at
+// most kTimes times, kAgainMs apart, until the buffers have it: a game that calls ResizeTarget from its WM_SIZE handler
+// is not kept going round.
+struct SizeNotice
+{
+    static constexpr uint32_t kTimes = 3;
+    static constexpr uint64_t kAgainMs = 1000;
+    uint32_t width = 0, height = 0, times = 0;
+    uint64_t at = 0;
+
+    bool Due(uint32_t askedWidth, uint32_t askedHeight, uint32_t gameWidth, uint32_t gameHeight, bool windowChanged,
+        uint64_t now) noexcept
+    {
+        if (!askedWidth || !askedHeight || !gameWidth || !gameHeight) return false;
+        if (askedWidth == gameWidth && askedHeight == gameHeight) {
+            *this = {};
+            return false;
+        }
+        if (windowChanged) return false;   // the window has its own message
+        if (askedWidth != width || askedHeight != height) *this = {askedWidth, askedHeight, 0, 0};
+        if (times >= kTimes || (times && now - at < kAgainMs)) return false;
+        ++times;
+        at = now;
+        return true;
+    }
+    // The game's buffers were resized: a size told and taken is told anew the next time.
+    void Followed(uint32_t gameWidth, uint32_t gameHeight) noexcept
+    {
+        if (gameWidth == width && gameHeight == height) *this = {};
+    }
+};
 
 struct ResolutionInputs
 {
@@ -1914,6 +2315,75 @@ inline bool SceneSize(const ResolutionInputs& in, double scale, uint32_t& w, uin
     h = std::max(1u, uint32_t(float(in.windowHeight) * float(scale)));
     return true;
 }
+
+// urpdirect.1: what a game on Unity's Universal Render Pipeline is asked for (unity_screen.h UrpTarget). `scale` is the
+// camera scale of the picked mode; 0 asks for URP's own motion vectors alone and leaves the game's scale and Screen as
+// they are (frame generation without DLSS, or the game's own resolution). Through V1.8.0 only OptiScaler's DirectX 11
+// route asked for either. Behind the bridge the game's Screen was made smaller instead, which Unity stretches over its
+// swap chain itself: DLSS was handed the window-sized picture with the smaller depth and refused it ("depth_size"), and
+// the vectors were the picture camera's, which smear whatever moves of itself.
+struct UrpPlan
+{
+    bool ask = false;
+    double scale = 0.0;
+};
+inline UrpPlan PlanUrp(const ResolutionInputs& in, const ResolutionStep& step) noexcept
+{
+    UrpPlan out;
+    if (!in.windowWidth || !in.windowHeight) return out;
+    out.ask = true;
+    if (!in.engine || !in.dlss || !in.atWindow || !step.width || !step.height) return out;
+    const double scale = step.mode == in.mode && in.scale > 0.0 ? in.scale : DlssModeScale(step.mode);
+    if (scale > 0.0 && scale <= 1.0) out.scale = scale;
+    return out;
+}
+
+// indiefix.2: a URP game that draws its scene into a picture of its own, at a size of its own, and stretches that over the
+// window itself (Grunn: 1535x863 in a 2560x1440 window). The pipeline's scale is no part of that size: read back as asked,
+// it leaves the scene at another one than it should give. Nothing is asked of such a game any more; its own scale comes
+// back, and DLSS takes the picture where the game stretches it.
+struct OwnScene
+{
+    static constexpr uint32_t kMismatches = 120, kSteady = 30;
+    uint32_t windowWidth = 0, windowHeight = 0, width = 0, height = 0, mismatches = 0, steady = 0;
+    bool on = false;
+
+    // Once a frame. `verified`: the pipeline and the Screen are as asked, which should draw the scene at wanted x wanted.
+    // game: the size of this frame's depth (0: none).
+    void Update(bool active, bool verified, uint32_t wantedWidth, uint32_t wantedHeight, uint32_t gameWidth, uint32_t gameHeight,
+        uint32_t windowW, uint32_t windowH) noexcept
+    {
+        if (!active || windowW != windowWidth || windowH != windowHeight) {
+            *this = {};
+            windowWidth = windowW;
+            windowHeight = windowH;
+            if (!active) return;
+        }
+        if (!gameWidth || !gameHeight) return;
+        if (!on) {
+            const auto near2 = [](uint32_t a, uint32_t b) { return a <= b + 2 && b <= a + 2; };
+            if (!verified) return;
+            mismatches = near2(gameWidth, wantedWidth) && near2(gameHeight, wantedHeight) ? 0 : mismatches + 1;
+            on = mismatches >= kMismatches;
+            return;
+        }
+        if (gameWidth != width || gameHeight != height) {
+            width = gameWidth;
+            height = gameHeight;
+            steady = 0;
+        }
+        if (steady < kSteady) ++steady;
+        // The game's own setting reached the window's size: the ordinary way is tried again.
+        else if (width >= windowWidth && height >= windowHeight) *this = {windowW, windowH};
+    }
+    // Its size is one DLSS can bring to the window's: smaller, no less than a third, and of the window's shape.
+    bool Ready() const noexcept
+    {
+        return on && steady >= kSteady && width < windowWidth && height < windowHeight && uint64_t(width) * 3 >= windowWidth
+            && uint64_t(height) * 3 >= windowHeight
+            && std::fabs(double(width) * double(windowHeight) / double(windowWidth) - double(height)) <= 1.5;
+    }
+};
 
 // A depth-sized render viewport is not proof that the corresponding color
 // ever arrived. Only undo a reduction we asked for. Latch the fallback on
@@ -2054,6 +2524,50 @@ inline uint64_t NextSceneWait(uint64_t waitMs, bool events) noexcept
     if (events || waitMs < kSceneAskMs) return kSceneAskMs;
     return (std::min)(waitMs * 2, kSceneAskMaxMs);
 }
+
+// The game's own screen texture, while DLSS upscales at the scene event (live_d3d11.h OpenRedirect; screenrole.1): the
+// smaller texture the game stretches over the back buffer at the end. Known by that part, from the windows before: the
+// texture the first draw into the back buffer read. It was the first texture of the camera's size bound after the scene
+// before, which in Jalopy (Unity 2017.4) is an image effect's scratch texture (22 Dec: a black screen).
+//   A game that takes a fresh texture for it every frame is followed by its place instead: how many binds of textures of
+// the camera's size came before its first.
+struct ScreenTexture
+{
+    static constexpr uint32_t kWindows = 2;        // windows in a row that have to agree
+    static constexpr uint32_t kRestWindows = 120;  // windows left alone after one that lost what the game drew there
+
+    uint64_t serial = 0;                           // the last window's (0 none)
+    uint32_t bind = 0;
+    uint32_t sameTexture = 0, sameBind = 0;        // windows in a row with that texture, and with that place
+    uint32_t rest = 0;
+
+    // Whether the texture `id`, first bound in this window after `at` binds of textures of its size, is the screen's.
+    bool Is(uint64_t id, uint32_t at) const noexcept
+    {
+        if (!id || rest) return false;
+        if (sameTexture >= kWindows) return id == serial;
+        return sameBind >= kWindows && at == bind;
+    }
+    // A window closed: the texture its stretch read (0: no draw into the back buffer read one of that size).
+    void Shown(uint64_t id, uint32_t at) noexcept
+    {
+        const uint32_t left = rest ? rest - 1 : 0;
+        if (!id) *this = ScreenTexture{};
+        else {
+            sameTexture = id == serial ? (std::min)(sameTexture + 1, kWindows) : 1;
+            sameBind = sameBind && at == bind ? (std::min)(sameBind + 1, kWindows) : 1;
+            serial = id;
+            bind = at;
+        }
+        rest = left;
+    }
+    // A window that had taken the screen's draws lost them (it closed early, or a read of them could not be given ours).
+    void Lost() noexcept
+    {
+        *this = ScreenTexture{};
+        rest = kRestWindows;
+    }
+};
 
 // Whether DLSS at the scene event reaches the screen (floor.2). DLSS's image of the camera's scene reaches it only when
 // the game goes on to read the camera's image (live_d3d11.h OpenRedirect); a camera whose image the game does not use
@@ -2487,13 +3001,17 @@ inline EffectVerdict JudgeEffect(const EffectRead* reads, uint32_t readCount, co
 // that picture, and besides them only images smaller than the scene both ways (Unreal's pass writes a half-size copy
 // for its bloom when motion blur is off). Motion blur in compute is not looked for.
 // An image of `baseWidth` x `baseHeight`'s shape (within two rows) at that size or larger, up to four times it each way:
-// what Unreal's temporal upsampling writes, and keeps as its history, at the output's size (alpha.31).
+// what Unreal's temporal upsampling writes, and keeps as its history, at the output's size (alpha.31). V1.8.1: the base
+// may be the view's size rounded up to whole blocks (kTargetRounding), so any view that could have been rounded up to it
+// counts: 2560x1440 is four rows off the shape of 1716x968, and is what a view of 1716x965 in it becomes.
 inline bool ShapedLike(uint32_t width, uint32_t height, uint32_t baseWidth, uint32_t baseHeight) noexcept
 {
     if (!baseWidth || !baseHeight || width < baseWidth || height < baseHeight || width > baseWidth * 4u || height > baseHeight * 4u)
         return false;
-    const double shaped = double(width) * double(baseHeight) / double(baseWidth);
-    return std::fabs(shaped - double(height)) <= 2.0;
+    const double slack = baseWidth >= 256 && baseHeight >= 128 ? double(kTargetRounding - 1) : 0.0;
+    const double least = double(width) * (double(baseHeight) - slack) / double(baseWidth);
+    const double most = double(width) * double(baseHeight) / (double(baseWidth) - slack);
+    return double(height) >= least - 2.0 && double(height) <= most + 2.0;
 }
 
 inline EffectVerdict JudgeComputeEffect(const EffectRead* reads, uint32_t readCount, const EffectWrite* writes,
@@ -2542,6 +3060,58 @@ inline EffectVerdict JudgeComputeEffect(const EffectRead* reads, uint32_t readCo
     if (shows) verdict.effect = GameEffect::eTemporalAa;
     return verdict;
 }
+
+// gameprofile.4: an anti-aliasing draw that writes the image the player sees itself, and its history beside it (Creation
+// Engine: two targets, the second one the back buffer; the interface is drawn over it after). What it writes says that
+// it is the last pass, so no path to the screen has to be traced; the rest is told as a compute pass is, by a history of
+// the frame before, the vectors and the picture drawn last. `screen`: which of the two targets is the back buffer.
+inline EffectVerdict JudgeDirectEffect(const EffectRead* reads, uint32_t readCount, const EffectWrite* writes,
+    uint32_t writeCount, int screen, uint32_t sceneWidth, uint32_t sceneHeight) noexcept
+{
+    if (writeCount != 2 || screen < 0 || screen > 1 || writes[0].id == writes[1].id) return {};
+    return JudgeComputeEffect(reads, readCount, writes, writeCount, sceneWidth, sceneHeight);
+}
+
+// gameprofile.4: whether an engine that leaves its smaller picture in a corner of the screen may render smaller. Only
+// while the mod is seen to fill the screen at that engine's own pass, frame after frame, and not a frame longer: what is
+// not filled shows as a corner picture. A few frames are let pass: a change of size can cost one or two.
+// gameprofile.5: and only while DLSS does the filling. Where it refuses the smaller size for a second or two the player
+// would be left with a stretched picture (Fallout 4, 22 Dec 2026: six seconds of 1279x719, one pixel short of what DLSS
+// takes): back to the full size then, and tried again after a while.
+// gameprofile.7: a pass lost again kShort times running, each within kBrief frames of the smaller size, is lost because of
+// it: the picture would jump between two sizes for as long as that lasts. A pause of kPause frames each time then.
+struct ScaleWhileTaken
+{
+    static constexpr uint32_t kTaken = 30, kMissed = 4, kIdle = 90, kRest = 900;
+    static constexpr uint32_t kBrief = 120, kShort = 3, kPause = 600;
+    uint32_t run = 0, missed = 0, idle = 0, rest = 0, held = 0, brief = 0;
+    bool on = false;
+    // `taken`: the pass was filled in this frame, by DLSS or stretched; `upscaled`: by DLSS.
+    bool Update(bool asked, bool taken, bool upscaled) noexcept
+    {
+        if (!asked) {
+            *this = {};
+            return false;
+        }
+        run = taken && upscaled ? (std::min)(run + 1, kTaken) : 0;
+        missed = taken ? 0 : missed + 1;
+        idle = upscaled ? 0 : idle + 1;
+        if (rest) --rest;
+        if (on && idle > kIdle) rest = kRest;
+        const bool was = on;
+        on = on ? missed <= kMissed && idle <= kIdle : !rest && run >= kTaken;
+        if (on) {
+            if (++held >= kBrief) brief = 0;
+        } else {
+            if (was && held < kBrief && ++brief >= kShort) {
+                rest = (std::max)(rest, kPause);
+                brief = kShort - 1;
+            }
+            held = 0;
+        }
+        return on;
+    }
+};
 
 // Only the traced path can replace a temporal pixel upscaler. The native
 // bypass can only copy equal sizes. Look for a history at the output
@@ -2593,13 +3163,137 @@ inline bool CopiesTo(DXGI_FORMAT from, DXGI_FORMAT to) noexcept
     return from == to || (CopyGroup(from) != DXGI_FORMAT_UNKNOWN && CopyGroup(from) == CopyGroup(to));
 }
 
+// The formats DLSS writes as they are, so that a copy brings its image into an output of that format whatever format the
+// picture it reads has (live.cpp's DlssOutputFormatLocked).
+inline bool DlssWrites(DXGI_FORMAT format) noexcept
+{
+    return format == DXGI_FORMAT_R16G16B16A16_FLOAT || format == DXGI_FORMAT_R11G11B10_FLOAT
+        || format == DXGI_FORMAT_R10G10B10A2_UNORM || format == DXGI_FORMAT_R8G8B8A8_UNORM;
+}
+
+// ---- What an anti-aliasing pass makes of an 8-bit picture it writes as floats (taatone.1) ----
+// The colour format a texture's values are shared and read as they are stored: a typeless texture's plain one.
+inline DXGI_FORMAT TypedColour(DXGI_FORMAT format) noexcept
+{
+    switch (format) {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS: return DXGI_FORMAT_R10G10B10A2_UNORM;
+    default: return format;
+    }
+}
+// A finished 8-bit picture read and a float image written (Prey: R8G8B8A8 typeless into R16G16B16A16). No copy goes
+// between the two, and the formats do not say what the floats are: the picture's values as stored (read through a plain
+// view), or out of sRGB (read through an sRGB view, or decoded by the shader). An image of the other kind in the pass's
+// place would leave the frame too bright or too dark, so what the game's own pass writes is measured first.
+inline bool ToneOutput(DXGI_FORMAT picture, DXGI_FORMAT written) noexcept
+{
+    const DXGI_FORMAT group = CopyGroup(picture);
+    return written == DXGI_FORMAT_R16G16B16A16_FLOAT
+        && (group == DXGI_FORMAT_R8G8B8A8_TYPELESS || group == DXGI_FORMAT_B8G8R8A8_TYPELESS);
+}
+inline float SrgbDecode(float value) noexcept
+{
+    if (!(value > 0.0f)) return 0.0f;
+    return value <= 0.04045f ? value / 12.92f : std::pow((value + 0.055f) / 1.055f, 2.4f);
+}
+enum class PassTone : uint32_t
+{
+    eUnknown = 0,
+    ePlain = 1,      // the picture's values as stored
+    eDecoded = 2,    // out of sRGB
+    eOther = 3,      // neither: the game's pass keeps its place
+};
+inline const char* PassToneName(PassTone tone) noexcept
+{
+    switch (tone) {
+    case PassTone::ePlain: return "as stored";
+    case PassTone::eDecoded: return "out of sRGB";
+    case PassTone::eOther: return "neither";
+    default: return "unknown";
+    }
+}
+// One small square of the frame, the mean of its pixels' three channels: of the picture as stored, of the picture out
+// of sRGB (each value decoded, then the mean), and of what the pass wrote there.
+struct ToneTile
+{
+    float plain = 0.0f, decoded = 0.0f, written = 0.0f;
+};
+constexpr uint32_t kToneTiles = 48, kToneTilesLeast = 8;
+struct ToneRead
+{
+    PassTone tone = PassTone::eUnknown;
+    uint32_t tiles = 0;                  // those that could tell
+    float plain = 0.0f, decoded = 0.0f;  // the median distance to each, 1 being the distance between the two
+};
+// Anti-aliasing moves a square's mean little, so what was written lies near one of the two. Squares where the two are
+// close (near black and white) tell nothing; the medians leave out squares that something moved through. Over one
+// brightness alone a darkened picture looks like one out of sRGB, so the squares have to differ. Unknown: too few of
+// them, or too alike (a fade, a loading screen).
+inline ToneRead ReadPassTone(const ToneTile* tiles, uint32_t count) noexcept
+{
+    constexpr float kGapLeast = 0.06f, kNear = 0.15f, kSpreadLeast = 0.15f;
+    ToneRead out;
+    float plain[kToneTiles], decoded[kToneTiles], darkest = 1.0f, brightest = 0.0f;
+    for (uint32_t index = 0; tiles && index < count && out.tiles < kToneTiles; ++index)
+    {
+        const ToneTile& tile = tiles[index];
+        const float gap = tile.plain - tile.decoded;
+        if (!(gap >= kGapLeast) || !std::isfinite(tile.written)) continue;
+        plain[out.tiles] = std::fabs(tile.written - tile.plain) / gap;
+        decoded[out.tiles] = std::fabs(tile.written - tile.decoded) / gap;
+        darkest = (std::min)(darkest, tile.plain);
+        brightest = (std::max)(brightest, tile.plain);
+        ++out.tiles;
+    }
+    if (out.tiles < kToneTilesLeast || brightest - darkest < kSpreadLeast) return out;
+    std::nth_element(plain, plain + out.tiles / 2, plain + out.tiles);
+    std::nth_element(decoded, decoded + out.tiles / 2, decoded + out.tiles);
+    out.plain = plain[out.tiles / 2];
+    out.decoded = decoded[out.tiles / 2];
+    out.tone = out.plain <= kNear ? PassTone::ePlain : out.decoded <= kNear ? PassTone::eDecoded : PassTone::eOther;
+    return out;
+}
+// Settled once the reads that told anything agree kToneAgree times in a row. Every frame is measured at first, fewer
+// later; a pass found to write neither is still looked at now and then: a menu or a film may be what was measured.
+class PassToneProof
+{
+public:
+    static constexpr uint32_t kToneAgree = 3, kToneQuick = 24, kToneLater = 8, kToneSlow = 60;
+    void Add(const ToneRead& read) noexcept
+    {
+        if (reads_ < kToneQuick) ++reads_;
+        if (read.tone == PassTone::eUnknown) return;
+        last_ = read;
+        if (read.tone != candidate_) {
+            candidate_ = read.tone;
+            agree_ = 0;
+        }
+        if (agree_ < kToneAgree) ++agree_;
+    }
+    PassTone Tone() const noexcept { return agree_ >= kToneAgree ? candidate_ : PassTone::eUnknown; }
+    // DLSS's image can go where the pass writes, in the values the game expects there.
+    bool Known() const noexcept { return Tone() == PassTone::ePlain || Tone() == PassTone::eDecoded; }
+    const ToneRead& Last() const noexcept { return last_; }
+    uint32_t FramesToNext() const noexcept
+    {
+        return reads_ < kToneQuick ? 1u : Tone() == PassTone::eOther ? kToneSlow : kToneLater;
+    }
+
+private:
+    ToneRead last_;
+    PassTone candidate_ = PassTone::eUnknown;
+    uint32_t agree_ = 0, reads_ = 0;
+};
+
 // The outputs of a pass judged temporal anti-aliasing (JudgeComputeEffect, or JudgeEffect for a full-screen draw) and
 // what each can take. `takes`: bit i set where output i is written whole at the picture's size in its copy family, so
 // the picture can be copied over it (the pass left out) or DLSS's image at that size can. `dlss`: the output DLSS's
-// image goes into when DLSS takes the pass's place: the first that takes the picture, else (alpha.31: a pass that
-// upsamples) the first written whole, in its family, larger than the picture in its shape and covered by the pass's
-// thread groups (0, 0: not known, a draw). `others`: outputs that take nothing (a reduced copy for the game's bloom):
-// the pass has to run for them.
+// image goes into when DLSS takes the pass's place: the first that takes the picture, else the first written whole, of
+// the picture's shape at its size or larger (alpha.31: a pass that upsamples), in its family or (V1.8.1: Unreal Engine 5
+// reads an R11G11B10 picture and writes R16G16B16A16) in a format DLSS writes, and covered by the pass's thread groups
+// (0, 0: not known, a draw). `others`: outputs that take nothing (a reduced copy for the game's bloom): the pass has to
+// run for them.
 struct TaaOutputs
 {
     uint32_t takes = 0;
@@ -2628,8 +3322,8 @@ inline TaaOutputs PlaceTaaOutputs(const EffectRead& picture, const EffectWrite* 
     for (uint32_t index = 0; index < limit; ++index)
     {
         const EffectWrite& write = writes[index];
-        if (whole[index] && CopiesTo(picture.format, write.format) && ShapedLike(write.width, write.height, picture.width, picture.height)
-            && (write.width > picture.width || write.height > picture.height)
+        if (whole[index] && (CopiesTo(picture.format, write.format) || DlssWrites(write.format))
+            && ShapedLike(write.width, write.height, picture.width, picture.height)
             && (CoversImage(groupsX, groupsY, write.width, write.height, threads) || (!groupsX && !groupsY))) {
             out.dlss = int(index);
             --out.others;   // DLSS's image covers it
@@ -2708,6 +3402,31 @@ inline bool ConsoleEntryOf(const ConsoleMapEntry& entry, uint64_t name, int32_t 
     return entry.name == name && entry.length == length && entry.capacity >= length && entry.capacity < 4096 && entry.object
         && (entry.object & 7) == 0;
 }
+// indiefix.2: the engine's own way to a variable's value. A TAutoConsoleVariable<T> is a static object of the game's: its
+// vtable, the console object, and a pointer to the value pair inside that object, through which the engine reads it
+// (`mov rax, [record + 16]; movss xmm, [rax]`: Fallen Order on Unreal Engine 4 and Subnautica 2 on 5). Where the pair lies
+// in the object, from the two pointers side by side; -1: not such a record.
+inline int ConsoleRecordOffset(uint64_t object, uint64_t value, size_t from, size_t size) noexcept
+{
+    if (!object || value <= object || (value & 3) || size < 8 || size > INT32_MAX) return -1;
+    const uint64_t offset = value - object;
+    return offset >= from && offset <= size - 8 ? int(offset) : -1;
+}
+// The pair there, the same twice (while nothing is changing it).
+inline bool SamePairAt(const uint8_t* bytes, size_t size, size_t at, uint32_t& bits) noexcept
+{
+    if (!bytes || size < 8 || at > size - 8 || (at & 3)) return false;
+    uint32_t second = 0;
+    std::memcpy(&bits, bytes + at, sizeof(bits));
+    std::memcpy(&second, bytes + at + 4, sizeof(second));
+    return bits == second;
+}
+// r.ScreenPercentage: 0 or less is Unreal Engine 5's default, "determined by r.ScreenPercentage.Default".
+inline bool PercentageValue(uint32_t bits, float& percent) noexcept
+{
+    std::memcpy(&percent, &bits, sizeof(percent));
+    return percent >= -100.0f && percent <= 400.0f;   // false for a NaN
+}
 // In a copy of an FConsoleVariable<float>'s first bytes: where its value is kept, twice (TConsoleVariableData: the game
 // thread's copy and the render thread's, the same while nothing is changing it). Refuse multiple plausible
 // fields or an unaligned pair. Publication compares both halves of one aligned 64-bit word.
@@ -2727,6 +3446,15 @@ inline int ValuePairOffset(const uint8_t* bytes, size_t size, size_t from, float
     }
     return found;
 }
+// V1.8.1, for the log of what such an object holds: a float of up to three decimals or a third (67, 66.667, 1.5), as a
+// setting has. Addresses, text and measured values are none, but for the odd one that happens to look like it.
+inline bool SettingNumber(uint32_t bits, float& value) noexcept
+{
+    std::memcpy(&value, &bits, sizeof(value));
+    if (!(value >= 0.01f && value <= 1000.0f)) return false;
+    const double thirds = double(value) * 3000.0;
+    return std::fabs(thirds - std::round(thirds)) <= 0.02 + thirds * 1.2e-7;
+}
 // The int variables are FConsoleVariable<int32>, of the same layout: their pair at the float one's place, equal and
 // within [low, high].
 inline bool IntPairAt(const uint8_t* bytes, size_t size, size_t at, int32_t low, int32_t high, int32_t& value) noexcept
@@ -2738,6 +3466,152 @@ inline bool IntPairAt(const uint8_t* bytes, size_t size, size_t at, int32_t low,
     value = first;
     return first == second && first >= low && first <= high;
 }
+
+// V1.8.1: a depth that keeps going away for longer than a running DLSS rides through (kDlssHoldFrames) would switch DLSS
+// off and on for as long as that lasts, and change the frame generator's inputs with it. After a few such gaps close
+// together the depth is left out until it has been there without a break for a while. Shorter gaps are none of this.
+struct DepthSteady
+{
+    static constexpr uint32_t kGaps = 4, kWindow = 600, kCalm = 180;
+    std::array<uint64_t, kGaps> gaps{};
+    uint64_t frame = 0;
+    uint32_t next = 0, missing = 0, calm = 0;
+    bool seen = false, held = false;
+    // Once a frame: whether its depth is used.
+    bool Update(bool fresh) noexcept
+    {
+        ++frame;
+        if (!fresh) {
+            calm = 0;
+            if (seen && ++missing == kDlssHoldFrames + 1) {
+                gaps[next++ % kGaps] = frame;
+                if (next >= kGaps && frame - gaps[next % kGaps] < kWindow) held = true;
+            }
+            return false;
+        }
+        seen = true;
+        missing = 0;
+        if (held && ++calm >= kCalm) {
+            held = false;
+            next = 0;
+        }
+        return !held;
+    }
+};
+
+// V1.8.1 (DirectX 12; indiefix.2: DirectX 11 too): a game whose anti-aliasing pass is found every frame and never taken (an output, a size or a camera
+// offset the observer cannot follow) would hold DLSS back for good. After this many such frames in a row DLSS runs on the
+// finished picture, as it does in a game with no such pass, until the pass is taken or the scene's size changes.
+struct KeptTaa
+{
+    static constexpr uint32_t kFrames = 600;
+    static constexpr uint32_t kGone = 120;
+    uint32_t frames = 0, width = 0, height = 0;
+    bool over = false;
+    uint32_t unseen = 0;
+    // indiefix.2, once a frame in which the pass was not found: the game switched it off, or it was switched off for it.
+    void Unseen() noexcept
+    {
+        if (over && ++unseen >= kGone) Taken();
+    }
+    // Once a frame with the scene's depth size: `held`: DLSS had everything but that pass. True: `over` changed.
+    bool Update(bool held, uint32_t w, uint32_t h) noexcept
+    {
+        const bool before = over;
+        if (w && h && (w != width || h != height)) *this = {0, w, h, false};
+        unseen = 0;
+        if (held && !over && ++frames >= kFrames) over = true;
+        return over != before;
+    }
+    void Taken() noexcept
+    {
+        frames = unseen = 0;
+        over = false;
+    }
+};
+
+// V1.8.1, a DirectX 12 Unreal game: the screen percentage is set only once the value found in the game's memory says
+// what the scene is seen to render at. A value that does not is another field, or one the game does not follow.
+inline bool ScreenPercentageFits(float percent, uint32_t scene, uint32_t window) noexcept
+{
+    return percent >= 10.0f && percent <= 400.0f && scene && window
+        && std::fabs(100.0 * double(scene) / double(window) - double(percent)) <= 2.0;
+}
+// When it is set: after DLSS has taken the place of the game's anti-aliasing pass for a while at the game's own size, so
+// that something is there to upscale. The smaller size makes the engine run another version of the pass, which has to
+// be found again; when DLSS does not come back at it the game gets its own size again, and a few tries are all.
+struct UnrealScale
+{
+    static constexpr uint32_t kTaken = 30, kHold = 240, kAttempts = 3;
+    bool on = false;
+    uint32_t attempts = 0;
+    uint64_t since = 0;
+    // `takenFrame`: the last frame DLSS took the pass in; `takenRun`: how many in a row.
+    bool Update(bool asked, bool fits, uint64_t frame, uint64_t takenFrame, uint32_t takenRun) noexcept
+    {
+        if (!asked) {
+            *this = {};
+            return false;
+        }
+        if (on) {
+            if (frame > (std::max)(since, takenFrame) + kHold) on = false;
+        } else if (fits && takenFrame + 2 >= frame && takenRun >= kTaken && attempts < kAttempts) {
+            on = true;
+            since = frame;
+            ++attempts;
+        }
+        return on;
+    }
+};
+
+// unrealup.1: a DirectX 12 Unreal game below 100 % with r.TemporalAA.Upsampling at 0 (Grounded: 77 %, 1480x832 of
+// 1920x1080). Its anti-aliasing pass works at the scene's size and a later pass stretches the picture, so there is no
+// pass for DLSS to upscale in, and UnrealScale waits for DLSS to take one. True: a pass seen like that. Its output is as
+// large as the part of the picture the scene fills, or that rounded up to whole blocks, and smaller than the window.
+inline bool TaaAtSceneSize(uint32_t width, uint32_t height, uint32_t outputWidth, uint32_t outputHeight, uint32_t windowWidth,
+    uint32_t windowHeight) noexcept
+{
+    return width && height && outputWidth >= width && outputWidth - width < kTargetRounding && outputHeight >= height
+        && outputHeight - height < kTargetRounding && outputWidth < windowWidth && outputHeight < windowHeight;
+}
+// When temporal upsampling is set for such a game, at the size it renders at already: the pass then writes the window's
+// size, and DLSS can take its place. It is given back when DLSS does not take the pass for a while with a scene on the
+// screen, and a few tries are all. Loading screens and menus count for nothing. UnrealScale's smaller size loses the pass
+// for a while too: that one gives up first (kHold), and this one goes on at the game's size.
+struct UnrealUpsample
+{
+    static constexpr uint32_t kSeen = 30, kMissed = 2 * UnrealScale::kHold, kAttempts = 3, kSteady = 600;
+    bool on = false;
+    uint32_t attempts = 0, seen = 0, missed = 0, taken = 0;
+    // A frame DLSS did not take the pass in. `scene`: its depth was drawn. `atSceneSize`: TaaAtSceneSize.
+    void Frame(bool scene, bool atSceneSize) noexcept
+    {
+        if (!scene) return;
+        seen = atSceneSize ? (std::min)(seen + 1, kSeen) : 0;
+        if (on && missed < kMissed) ++missed;
+    }
+    // One it took it in. Once that has lasted, the tries start over: a later scene is not judged by an earlier one.
+    void Taken() noexcept
+    {
+        seen = missed = 0;
+        if (taken < kSteady && ++taken == kSteady) attempts = 0;
+    }
+    // `asked`: DLSS wants the pass's place. `fits`: the screen percentage found says what the scene renders at, so the
+    // variables found are the ones the game follows.
+    bool Update(bool asked, bool fits) noexcept
+    {
+        if (!asked) {
+            *this = {};
+            return false;
+        }
+        if (on ? missed >= kMissed : fits && seen >= kSeen && attempts < kAttempts) {
+            on = !on;
+            if (on) ++attempts;
+            seen = missed = taken = 0;
+        }
+        return on;
+    }
+};
 
 // A CVar is ours only after a successful replacement. If the game changes it during an
 // override, preserve that newer value on the next Off transition.
@@ -2966,6 +3840,92 @@ inline GameJitterFind RefindGameJitter(const float* rows, uint32_t frames, uint3
     return out;
 }
 
+// ---- slowspells.1: what is copied out of the game's constant buffers, and what a frame costs ----
+// What a game writes into a buffer it mapped is copied out of memory meant for writing only, which is slow to read. The
+// scene's camera is in one buffer of its size; a game may keep every object's constants in buffers of that size too
+// (Prey: 256 bytes, near a thousand writes a frame). The buffers the frame's camera is found in are learnt over
+// kLearnFrames frames with a camera, and from then on they alone are copied, until a frame that drew the scene has no
+// camera in them. A camera that is in more buffers than there is room for, or leaves them soon each time (kTries times
+// in a row before kSteady frames), is looked for in every buffer of its size, as before.
+class CameraOwners
+{
+public:
+    static constexpr uint32_t kMost = 4, kLearnFrames = 30, kSteady = 240, kTries = 8;
+    // A frame that drew the scene, and the buffer its camera was found in (0: none). True: Alone() changed.
+    bool Frame(uintptr_t buffer) noexcept
+    {
+        if (alone_) {
+            if (buffer) {
+                if (++held_ == kSteady) tries_ = 0;
+                return false;
+            }
+            if (held_ < kSteady) ++tries_;
+            alone_ = false;
+            count_ = learnt_ = 0;
+            return true;
+        }
+        if (!buffer || tries_ >= kTries) return false;
+        bool known = false;
+        for (uint32_t index = 0; index < count_; ++index) known = known || owners_[index] == buffer;
+        if (!known) {
+            if (count_ == kMost) {
+                ++tries_;
+                count_ = learnt_ = 0;
+                return false;
+            }
+            owners_[count_++] = buffer;
+        }
+        if (++learnt_ < kLearnFrames) return false;
+        alone_ = true;
+        held_ = 0;
+        return true;
+    }
+    bool Alone() const noexcept { return alone_; }
+    bool Has(uintptr_t buffer) const noexcept
+    {
+        for (uint32_t index = 0; index < count_; ++index)
+            if (owners_[index] == buffer) return true;
+        return false;
+    }
+    uint32_t Count() const noexcept { return count_; }
+    uintptr_t Owner(uint32_t index) const noexcept { return index < count_ ? owners_[index] : 0; }
+    uint32_t Held() const noexcept { return held_; }
+
+private:
+    uintptr_t owners_[kMost]{};
+    uint32_t count_ = 0, learnt_ = 0, held_ = 0, tries_ = 0;
+    bool alone_ = false;
+};
+
+// While no camera is found for long, every buffer is still looked at, an eighth of them a frame: which frames of eight
+// are a buffer's.
+inline constexpr uint32_t kCameraTurns = 8;
+inline bool CameraTurn(uintptr_t buffer, uint64_t frame) noexcept
+{
+    return (uint64_t(buffer) * 0x9E3779B97F4A7C15ull) >> 61 == frame % kCameraTurns;
+}
+
+// The frames between two status lines: how long each took from one present to the next, and how much of the longest was
+// the mod's own work (cost.h). A pause of seconds (loading, the game in the background) is not a frame.
+struct FrameSpans
+{
+    static constexpr double kSlow = 50.0, kPause = 2000.0;
+    uint32_t frames = 0, slow = 0;
+    double total = 0.0, own = 0.0, slowest = 0.0, slowestOwn = 0.0;
+    void Add(double milliseconds, double ownMilliseconds) noexcept
+    {
+        if (!(milliseconds >= 0.0) || milliseconds >= kPause) return;
+        ++frames;
+        total += milliseconds;
+        own += ownMilliseconds;
+        if (milliseconds >= kSlow) ++slow;
+        if (milliseconds > slowest) {
+            slowest = milliseconds;
+            slowestOwn = ownMilliseconds;
+        }
+    }
+};
+
 // ---- Unreal Engine's view buffer, read as the game writes it (ue4view.1) ----
 // Unreal Engine 4 hands the passes of a view one uniform buffer (FViewUniformShaderParameters) and writes it with
 // Map(WRITE_DISCARD) just before they use it: the observer copies what the game wrote at its Unmap, and at the
@@ -2997,6 +3957,10 @@ struct UnrealView
     bool cameraKnown = false;
     float camera[11]{};          // ClipToPrevClip in live::FeedFrame::camera's form (UnrealCamera)
 };
+
+// slowspells.1: the smallest constant buffer looked at for it. The engine's own is over 2 KB in every version; one as small
+// as this cannot be, and a game that is not Unreal's may write hundreds of small ones a frame.
+inline constexpr uint32_t kUnrealViewBytes = 1024;
 
 // A 4x4 matrix (16 floats, row after row) shaped as a perspective projection: a scale on x and y, the depth's terms in
 // the third and fourth rows' third column, w = view z (the third row's last entry 1), and nothing else but the
@@ -3035,6 +3999,40 @@ inline bool UnrealCamera(const float* m, float out[11]) noexcept
 inline const float* UnrealMatrix(const float* values, uint32_t floats, int row) noexcept
 {
     return row >= 0 && uint32_t(row) * 4 + 16 <= floats ? values + size_t(row) * 4 : nullptr;
+}
+
+// V1.8.1: the part of targets of `width` x `height` the view is drawn in, from the view buffer's own rows: ViewSizeAndInvSize
+// (w, h, 1/w, 1/h) with BufferSizeAndInvSize of the same form within three rows after it, and ViewRectMin (x, y) in the
+// row before. False: this buffer does not hold them for targets of that size.
+inline bool UnrealViewRegion(const float* values, uint32_t floats, uint32_t width, uint32_t height, SceneRegion& out) noexcept
+{
+    if (!values || width < 64 || height < 64) return false;
+    const uint32_t rows = floats / 4;
+    const auto sized = [](const float* row, double w, double h) {
+        return double(row[0]) == w && double(row[1]) == h && std::fabs(double(row[2]) * w - 1.0) <= 1e-3
+            && std::fabs(double(row[3]) * h - 1.0) <= 1e-3;
+    };
+    const auto whole = [](float value) { return std::isfinite(value) && value >= 0.0f && value <= 16384.0f && value == std::floor(value); };
+    for (uint32_t r = 1; r < rows; ++r)
+    {
+        const float* const view = values + size_t(r) * 4;
+        const float* const corner = view - 4;
+        if (!whole(view[0]) || !whole(view[1]) || view[0] < 64.0f || view[1] < 64.0f || view[0] > float(width) || view[1] > float(height)
+            || !sized(view, view[0], view[1])) continue;
+        bool buffer = false;
+        for (uint32_t next = r + 1; next <= r + 3 && next < rows && !buffer; ++next)
+            buffer = sized(values + size_t(next) * 4, width, height);
+        if (!buffer || !whole(corner[0]) || !whole(corner[1]) || corner[0] + view[0] > float(width) || corner[1] + view[1] > float(height))
+            continue;
+        out = SceneRegion{};
+        out.width = uint32_t(view[0]);
+        out.height = uint32_t(view[1]);
+        out.x = uint32_t(corner[0]);
+        out.y = uint32_t(corner[1]);
+        out.part = out.width != width || out.height != height;
+        return true;
+    }
+    return false;
 }
 
 // The view buffer at a layout found before (`known`), or searched afresh (`known` not found): `values` is what the
@@ -3418,6 +4416,12 @@ inline double CameraTurnPixels(const float c[11], uint32_t width, uint32_t heigh
 //            not move while the picture does, Elden Ring's misread on gamecam.2; one that moves it the wrong way).
 // A vote against needs the world to refute the camera, or not to speak (vectors nearly everywhere, as in Elden Ring):
 // a still world under a still camera, with the hands moving, does not put it out either.
+// picturetrust.1: in a game that writes no vectors at all, the world is the only witness (Shift At Midnight, 22 Dec: a
+// camera whose motion fitted the picture up to eight times worse than none, used on every frame because nothing could
+// vote). There it backs the camera as above, and refutes it only where the camera's motion is clearly worse than
+// none, moved at least kPictureAloneShare of still: grain, a flickering lamp and fog bring the two level for a camera
+// that is right. JudgeCS leaves out the places that stay put on the screen (staymask.1), so an interface or a weapon
+// over a moving world says nothing against it.
 struct CameraPicture
 {
     uint64_t points = 0, still = 0, moved = 0;
@@ -3434,7 +4438,7 @@ struct CameraTrust
     static constexpr uint64_t kTurningFrames = 8;      // frames a turn counts for (the counts come back a few late)
     static constexpr uint64_t kPictureMinPoints = 64;  // places of the world a frame (JUDGE_MIN_POINTS)
     static constexpr double kPictureMinSteps = 1.0;    // luma steps a place, on average
-    static constexpr double kPictureBackShare = 0.75, kPictureRefuteShare = 0.95;
+    static constexpr double kPictureBackShare = 0.75, kPictureRefuteShare = 0.95, kPictureAloneShare = 1.25;
 
     // This round's votes; the frame the camera rests until; rounds decided, of them against; votes in all; the last
     // telling frame's share off the camera and, of that, backed by the picture; its world's moved/still (below 0 when
@@ -3444,6 +4448,7 @@ struct CameraTrust
     uint32_t rounds = 0, distrusts = 0;
     uint64_t allFor = 0, allAgainst = 0;
     double lastOff = 0.0, lastBacked = 0.0, lastWorld = -1.0;
+    bool lastAlone = false;                            // the last telling frame had no vectors: the world told alone
 
     bool Trusted(uint64_t frame) const noexcept { return frame >= restUntil; }
 
@@ -3455,24 +4460,28 @@ struct CameraTrust
         bool turning, const CameraPicture& world = {}) noexcept
     {
         if (!frames || !texels || !Trusted(frame)) return false;
-        if (double(vectored) < kTellShare * double(texels)) return false;
+        const bool alone = !vectored;
+        if (!alone && double(vectored) < kTellShare * double(texels)) return false;
         off = (std::min)(off, vectored);
         backed = (std::min)(backed, off);
-        const double offShare = double(off) / double(vectored);
+        const double offShare = alone ? 0.0 : double(off) / double(vectored);
         const double backedShare = off ? double(backed) / double(off) : 0.0;
         const bool speaks = judged && world.points >= kPictureMinPoints * frames;
         const double still = double(world.still), moved = double(world.moved), places = double(world.points);
         const bool backs = speaks && still >= kPictureMinSteps * places && moved <= kPictureBackShare * still;
-        const bool refutes = speaks && moved >= kPictureRefuteShare * still && moved >= kPictureMinSteps * places;
+        const bool refutes = speaks && moved >= (alone ? kPictureAloneShare : kPictureRefuteShare) * still
+            && moved >= kPictureMinSteps * places;
+        if (alone && !backs && !refutes) return false;
+        lastAlone = alone;
         lastOff = offShare;
         lastBacked = backedShare;
         lastWorld = speaks && world.still ? moved / still : -1.0;
-        if (judged && offShare >= kAgainstShare && backedShare < kBackedShare && (!speaks || refutes))
+        if (alone ? refutes : judged && offShare >= kAgainstShare && backedShare < kBackedShare && (!speaks || refutes))
         {
             votesAgainst += frames;
             allAgainst += frames;
         }
-        else if ((offShare <= kForShare && turning) || (judged && off && backedShare >= kForBackedShare) || backs)
+        else if ((!alone && offShare <= kForShare && turning) || (judged && off && backedShare >= kForBackedShare) || backs)
         {
             votesFor += frames;
             allFor += frames;

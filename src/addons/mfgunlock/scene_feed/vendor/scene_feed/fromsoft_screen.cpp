@@ -56,7 +56,8 @@ bool WriteGuarded(uintptr_t at, int32_t value) noexcept
 }
 
 // fromsoftres.4: a width and height as one aligned 8-byte store (`at` 8-byte aligned), which the engine's update, reading
-// the pair as one 8-byte value (0x140E95E30), sees either all old or all new.
+// the pair as one 8-byte value (0x140E95E30), sees either all old or all new. fromsoftres.5: the current struct's pairs
+// are only 4-byte aligned (+0x74); x64 stores those too, and the engine only compares them.
 bool WritePairGuarded(uintptr_t at, int32_t width, int32_t height) noexcept
 {
     __try {
@@ -235,6 +236,26 @@ struct PendingAsk
     uint32_t step = 0;
 };
 PendingAsk gPending;
+// fromsoftres.5: the player's own resolution, read before an ask of ours replaced it; `held`: put back in the engine's
+// structs while the game still renders at the size asked (gAskedWidth x gAskedHeight).
+constexpr ULONGLONG kPutBackMs = 1000;     // after the ask: the engine's resize is over by then
+constexpr ULONGLONG kReturnedMs = 10000;   // a return to the player's size sooner after it is not the player's doing
+struct PlayerSize
+{
+    int32_t mode = -1, width = 0, height = 0;
+    bool held = false;
+    ULONGLONG heldAt = 0;
+};
+PlayerSize gPlayer;
+bool gOurs = false;                      // the structs hold a size asked here
+bool gReturned = false;                  // TakeReturned
+std::atomic<bool> gHeld{false};          // gPlayer.held, for GiveBack's early way out
+void HoldLocked(bool held) noexcept
+{
+    gPlayer.held = held;
+    gHeld = held;
+    if (held) gPlayer.heldAt = GetTickCount64();
+}
 
 void Fail(const char* why, const char*& out) noexcept
 {
@@ -329,6 +350,26 @@ void RefreshListsLocked() noexcept
         lists.lists[1].entries, lists.lists[2].count, lists.lists[2].entries, fp::ScreenModeName(mode), sizes);
 }
 
+// fromsoftres.5: the player's own resolution back in both structs (fromsoft_policy.h PlanPutBack), the current one first:
+// an update between the two stores then applies the size the game has already. Under gMutex.
+void PutBackLocked(const fp::ScreenBlock& current, const fp::ScreenBlock& wanted, bool reached) noexcept
+{
+    if (gPlayer.mode != gPending.mode) return;
+    const fp::PutBack plan = fp::PlanPutBack(gFound, current, wanted, gPending.mode, gPending.width, gPending.height,
+        gPlayer.width, gPlayer.height);
+    if (!plan.write) return;
+    const bool written = WritePairGuarded(gObject + plan.currentAt, gPlayer.width, gPlayer.height)
+        && WritePairGuarded(gObject + plan.wantedAt, gPlayer.width, gPlayer.height);
+    if (!written) { gObject = 0; return; }
+    gOurs = false;
+    HoldLocked(reached);
+    static std::atomic<uint32_t> logged{0};
+    if (logged.fetch_add(1) < 12)
+        Log(L"the player's own %hs resolution %dx%d is back in the engine's settings, so that it saves that one; %hs",
+            fp::ScreenModeName(gPending.mode), gPlayer.width, gPlayer.height,
+            reached ? "the game goes on rendering at the size asked" : "the game did not follow the ask");
+}
+
 // fromsoftres.3: the last ask read back from the engine's two structs, kReadBackMs after it: taken, put back, replaced,
 // still waiting or the mode changed (fromsoft_policy.h JudgeAsk), with what the game renders then. Under gMutex.
 void WatchAskLocked(uint32_t gameWidth, uint32_t gameHeight) noexcept
@@ -355,6 +396,14 @@ void WatchAskLocked(uint32_t gameWidth, uint32_t gameHeight) noexcept
         static_cast<unsigned long long>(since), gPending.width, gPending.height, fp::ScreenModeName(mode), fp::AskOutcomeName(outcome),
         haveWanted ? fp::ScreenModeName(wanted.mode) : "-", haveWanted ? wanted.width[mode] : 0, haveWanted ? wanted.height[mode] : 0,
         fp::ScreenModeName(current.mode), current.width[mode], current.height[mode], gameWidth, gameHeight);
+    // fromsoftres.5: applied, and the game renders at it (or did not follow within the last look): the player's own again.
+    const bool reached = gameWidth == uint32_t(gPending.width) && gameHeight == uint32_t(gPending.height);
+    if (outcome == fp::AskOutcome::eTaken && gOurs && haveWanted
+        && ((reached && since >= kPutBackMs) || gPending.step + 1 >= std::size(kReadBackMs))) {
+        PutBackLocked(current, wanted, reached);
+        gPending.on = false;
+        return;
+    }
     ++gPending.step;
     if (gPending.step >= std::size(kReadBackMs) || outcome == fp::AskOutcome::ePutBack || outcome == fp::AskOutcome::eReplaced
         || outcome == fp::AskOutcome::eModeChanged)
@@ -370,8 +419,11 @@ bool LocateLocked(uint32_t gameWidth, uint32_t gameHeight, const char*& why) noe
         // (once the engine applied an ask it holds the ask a frame or two before the game renders at it).
         const size_t size = ReadObject(gObject, bytes);
         fp::ScreenBlock block;
+        // fromsoftres.5: or the player's own, put back while the game renders at the size asked.
         if (size && fp::ReadBlock(bytes, size, gFound.current, block)
-            && fp::ScreenStruct(block, gameWidth, gameHeight, gAskedWidth, gAskedHeight)) {
+            && (fp::ScreenStruct(block, gameWidth, gameHeight, gAskedWidth, gAskedHeight)
+                || (gPlayer.held && block.mode == gPlayer.mode
+                    && fp::ScreenStruct(block, uint32_t(gPlayer.width), uint32_t(gPlayer.height))))) {
             gFound.block = block;
             gMode = block.mode;
             return true;
@@ -417,7 +469,9 @@ bool LocateLocked(uint32_t gameWidth, uint32_t gameHeight, const char*& why) noe
             static_cast<unsigned long long>(gWindow), static_cast<unsigned long long>(scan.pointers));
     }
     const size_t size = ReadObject(gWindow, bytes);
-    const fp::Found found = size ? fp::FindScreenBlock(bytes, size, gameWidth, gameHeight, gAskedWidth, gAskedHeight) : fp::Found{};
+    const fp::Found found = !size ? fp::Found{}
+        : gPlayer.held ? fp::FindScreenBlock(bytes, size, gameWidth, gameHeight, uint32_t(gPlayer.width), uint32_t(gPlayer.height))
+        : fp::FindScreenBlock(bytes, size, gameWidth, gameHeight, gAskedWidth, gAskedHeight);
     if (!found.found) {
         static std::atomic<uint32_t> logged{0};
         if (logged.fetch_add(1) < 4) Log(L"CS::CSWindowImp at 0x%llX: no screen settings for the game's %ux%u (%hs, %u structs, %u of the shape)",
@@ -437,6 +491,60 @@ bool LocateLocked(uint32_t gameWidth, uint32_t gameHeight, const char*& why) noe
             found.why, fp::ScreenModeName(found.block.mode), found.block.width[0], found.block.height[0], found.block.width[1],
             found.block.height[1], found.block.width[2], found.block.height[2]);
     }
+    return true;
+}
+
+// Under gMutex. `own`: the player's resolution again (GiveBack), which the engine had before and is not looked up.
+bool AskLocked(uint32_t gameWidth, uint32_t gameHeight, uint32_t width, uint32_t height, bool own, const char*& why) noexcept
+{
+    if (!LocateLocked(gameWidth, gameHeight, why)) return false;
+    const fp::Write planned = fp::PlanWrite(gFound, width, height);
+    if (!planned.write) { Fail(planned.why, why); return false; }
+    const int32_t mode = gFound.block.mode;
+    int32_t oldWidth = gFound.block.width[mode], oldHeight = gFound.block.height[mode];
+    // fromsoftres.4: a size the engine's list for the mode does not hold is not asked for. The engine would write the
+    // desktop's size over it, after rebuilding its lists from the display's modes (0.4 s without a frame, 23:23:41).
+    if (!own && gLists.found && !fp::Listed(gLists.lists[mode], width, height)) {
+        static std::atomic<uint32_t> logged{0};
+        if (logged.fetch_add(1) < 4)
+            Log(L"not asked for %ux%u in %hs: the engine's list for the mode does not hold it", width, height, fp::ScreenModeName(mode));
+        Fail("not_listed", why);
+        return false;
+    }
+    // fromsoftres.4: the pair as one 8-byte store where it is aligned (the engine reads it as one); else the height
+    // first, as before.
+    const uintptr_t pairAt = gObject + planned.widthAt;
+    const bool whole = !(pairAt & 0x7) && planned.heightAt == planned.widthAt + 4;
+    bool written = whole ? WritePairGuarded(pairAt, int32_t(width), int32_t(height))
+        : WriteGuarded(gObject + planned.heightAt, int32_t(height)) && WriteGuarded(pairAt, int32_t(width));
+    const bool differ = fp::NeedsDifference(gFound, width, height, gameWidth, gameHeight);
+    if (written && differ) {
+        written = WritePairGuarded(gObject + gFound.current + size_t(mode) * 8, int32_t(gameWidth), int32_t(gameHeight));
+        oldWidth = int32_t(gameWidth);
+        oldHeight = int32_t(gameHeight);
+    }
+    if (!written) {
+        gObject = 0;
+        Fail("write_fault", why);
+        return false;
+    }
+    // fromsoftres.5: what the structs held is the player's own, unless an ask of ours is still in them.
+    if (!gOurs || gPlayer.mode != mode) {
+        gPlayer.mode = mode;
+        gPlayer.width = gFound.block.width[mode];
+        gPlayer.height = gFound.block.height[mode];
+    }
+    gOurs = int32_t(width) != gPlayer.width || int32_t(height) != gPlayer.height;
+    HoldLocked(false);
+    gAskedWidth = width;
+    gAskedHeight = height;
+    gWhy = "asked";
+    Log(L"asked the engine for %ux%u in %hs (its %hs resolution was %dx%d; the game renders %ux%u; written at +0x%llX%hs%hs; %hs)",
+        width, height, fp::ScreenModeName(mode), fp::ScreenModeName(mode), oldWidth, oldHeight, gameWidth, gameHeight,
+        static_cast<unsigned long long>(planned.widthAt), whole ? " as one store" : " in two stores",
+        differ ? ", the current struct set to the game's size" : "",
+        own ? "the player's own" : gLists.found ? "in the engine's list for the mode" : "the engine's lists not known");
+    gPending = PendingAsk{true, GetTickCount64(), mode, int32_t(width), int32_t(height), oldWidth, oldHeight, 0};
     return true;
 }
 } // namespace
@@ -469,6 +577,11 @@ bool Askable(uint32_t gameWidth, uint32_t gameHeight, const char*& why) noexcept
         // fromsoftres.3: the last ask read back (before the struct is checked again: an engine that put back a size of
         // its own may no longer be at the game's).
         WatchAskLocked(gameWidth, gameHeight);
+        // fromsoftres.5: the engine went back to the player's resolution, which its settings hold.
+        if (gPlayer.held && gameWidth == uint32_t(gPlayer.width) && gameHeight == uint32_t(gPlayer.height)) {
+            gReturned = GetTickCount64() - gPlayer.heldAt >= kReturnedMs;
+            HoldLocked(false);
+        }
         if (!LocateLocked(gameWidth, gameHeight, why)) return false;
         if (gFound.block.mode == int32_t(fp::ScreenMode::eWindow)) { Fail("windowed", why); return false; }
         RefreshListsLocked();
@@ -486,44 +599,35 @@ bool Ask(uint32_t gameWidth, uint32_t gameHeight, uint32_t width, uint32_t heigh
     if (!Detect()) { why = "not_fromsoft"; return false; }
     try {
         std::lock_guard lock(gMutex);
-        if (!LocateLocked(gameWidth, gameHeight, why)) return false;
-        const fp::Write planned = fp::PlanWrite(gFound, width, height);
-        if (!planned.write) { Fail(planned.why, why); return false; }
-        const int32_t mode = gFound.block.mode;
-        const int32_t oldWidth = gFound.block.width[mode], oldHeight = gFound.block.height[mode];
-        // fromsoftres.4: a size the engine's list for the mode does not hold is not asked for. The engine would write the
-        // desktop's size over it, after rebuilding its lists from the display's modes (0.4 s without a frame, 23:23:41).
-        if (gLists.found && !fp::Listed(gLists.lists[mode], width, height)) {
-            static std::atomic<uint32_t> logged{0};
-            if (logged.fetch_add(1) < 4)
-                Log(L"not asked for %ux%u in %hs: the engine's list for the mode does not hold it", width, height, fp::ScreenModeName(mode));
-            Fail("not_listed", why);
-            return false;
-        }
-        // fromsoftres.4: the pair as one 8-byte store where it is aligned (the engine reads it as one); else the height
-        // first, as before.
-        const uintptr_t pairAt = gObject + planned.widthAt;
-        const bool whole = !(pairAt & 0x7) && planned.heightAt == planned.widthAt + 4;
-        const bool written = whole ? WritePairGuarded(pairAt, int32_t(width), int32_t(height))
-            : WriteGuarded(gObject + planned.heightAt, int32_t(height)) && WriteGuarded(pairAt, int32_t(width));
-        if (!written) {
-            gObject = 0;
-            Fail("write_fault", why);
-            return false;
-        }
-        gAskedWidth = width;
-        gAskedHeight = height;
-        gWhy = "asked";
-        Log(L"asked the engine for %ux%u in %hs (its %hs resolution was %dx%d; the game renders %ux%u; written at +0x%llX%hs; %hs)",
-            width, height, fp::ScreenModeName(mode), fp::ScreenModeName(mode), oldWidth, oldHeight, gameWidth, gameHeight,
-            static_cast<unsigned long long>(planned.widthAt), whole ? " as one store" : " in two stores",
-            gLists.found ? "in the engine's list for the mode" : "the engine's lists not known");
-        gPending = PendingAsk{true, GetTickCount64(), mode, int32_t(width), int32_t(height), oldWidth, oldHeight, 0};
-        return true;
+        return AskLocked(gameWidth, gameHeight, width, height, false, why);
     } catch (...) {
         why = "exception";
         return false;
     }
+}
+
+bool TakeReturned() noexcept
+{
+    try {
+        std::lock_guard lock(gMutex);
+        const bool returned = gReturned;
+        gReturned = false;
+        return returned;
+    } catch (...) {
+        return false;
+    }
+}
+
+void GiveBack(uint32_t gameWidth, uint32_t gameHeight) noexcept
+{
+    if (!gHeld.load()) return;
+    try {
+        std::lock_guard lock(gMutex);
+        if (!gPlayer.held) return;
+        if (gameWidth == uint32_t(gPlayer.width) && gameHeight == uint32_t(gPlayer.height)) { HoldLocked(false); return; }
+        const char* why = "";
+        if (AskLocked(gameWidth, gameHeight, uint32_t(gPlayer.width), uint32_t(gPlayer.height), true, why)) gPending.on = false;
+    } catch (...) {}
 }
 
 uint32_t ListedSizes(uint32_t* pairs, uint32_t capacity) noexcept

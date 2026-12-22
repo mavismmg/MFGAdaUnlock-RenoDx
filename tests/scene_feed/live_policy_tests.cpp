@@ -1,8 +1,12 @@
 // SceneFeed live: the decisions that need no graphics API (source/native/scene_feed/live_policy.h).
 // Built /W4 /WX, C++20, with source/native on the include path; no D3D. Exit code 0 when everything passed.
 #include "scene_feed/live_policy.h"
+#include "scene_feed/engine_motion.h"
+#include "scene_feed/creation_policy.h"
+#include "scene_feed/game_clock.h"
 #include "scene_feed/fullscreen_policy.h"
 #include "scene_feed/fromsoft_policy.h"
+#include "overlay_graphics_api.h"
 #include <algorithm>
 #include "scene_feed/camera_matrix.h"
 #include <cmath>
@@ -23,6 +27,31 @@ int gFailures = 0;
 
 bool Close(double a, double b, double tolerance = 1e-3) { return std::fabs(a - b) <= tolerance; }
 bool Same(const char* a, const char* b) { return std::strcmp(a, b) == 0; }
+
+// dx12helper.1: whose D3D11 swapchains are the game's, by the APIs seen and which came first (overlay_graphics_api.h).
+void TestPresentsD3D11()
+{
+    using namespace single_overlay::graphics_api;
+    CHECK(PresentsD3D11(0, 0));                                     // nothing seen yet
+    CHECK(PresentsD3D11(kD3D11, kD3D11));
+    CHECK(PresentsD3D11(kD3D11 | kD3D12, kD3D11));                  // an upscaler's D3D12 device (Metro Last Light Redux)
+    CHECK(!PresentsD3D11(kD3D11 | kD3D12, kD3D12));                 // the D3D12 device came first
+    CHECK(!PresentsD3D11(kD3D12, kD3D12));
+    CHECK(!PresentsD3D11(kD3D11 | kD3D12 | kD3D12Chain, kD3D11));   // it presents in D3D12
+    CHECK(!PresentsD3D11(kD3D12 | kD3D12Chain, kD3D12 | kD3D12Chain));
+    CHECK(!PresentsD3D11(kD3D11 | kVulkan, kD3D11));
+    CHECK(!PresentsD3D11(kD3D11 | kD3D12Linked, kD3D12Linked));
+    CHECK(!PresentsD3D11(kD3D11 | kVulkanLinked, kVulkanLinked));
+
+    // The same through Note, in the game's order: the older, strict answer (OptiScaler's routes) goes at the D3D12 device.
+    CHECK(D3D11Application() && D3D11Game() && !D3D12Helper());
+    Note(kD3D11);
+    CHECK(D3D11Application() && D3D11Game() && !D3D12Helper());
+    Note(kD3D12);
+    CHECK(!D3D11Application() && D3D11Game() && D3D12Helper() && First() == kD3D11);
+    Note(kD3D12 | kD3D12Chain);
+    CHECK(!D3D11Application() && !D3D11Game() && !D3D12Helper());
+}
 
 void TestSettings()
 {
@@ -147,6 +176,8 @@ void TestFullscreenEmulation()
     CHECK(!fp::Emulate(false, true, true));
     CHECK(!fp::Emulate(true, false, true));
     CHECK(!fp::Emulate(true, true, false));
+    // fromsoftres.6: and one on the DLSS-G seat in a game on FromSoftware's engine, with the same setting.
+    CHECK(fp::EmulateSeat(true, true) && !fp::EmulateSeat(false, true) && !fp::EmulateSeat(true, false));
 
     // A chain asked for in fullscreen is created windowed and starts in emulated fullscreen.
     fp::Creation creation = fp::AtCreation(true, false);
@@ -516,8 +547,12 @@ void TestSegmentCapture()
     SegmentCapture strict(3);
     strict.Draw(2);
     CHECK(!strict.EndSegment(true));
+    CHECK(strict.Largest() == 2 && !strict.Captured());
     strict.Draw(3);
     CHECK(strict.EndSegment(true));
+    CHECK(strict.Largest() == 3);
+    strict.EndFrame();
+    CHECK(!strict.Largest());
     SegmentCapture lenient(0);
     CHECK(!lenient.EndSegment(true));
     SegmentCapture alternating(kMinSceneDraws);
@@ -581,19 +616,40 @@ void TestHypotheses()
     CHECK(list[3].signX == -1 && list[3].signY == 1);
     CHECK(list[7].signX == -1 && list[7].signY == 1);
 
-    // Unsigned formats: Unreal's encoding first, then the centred reading in three units.
+    // Unsigned formats: Unreal Engine 4's encoding first, then 5's, then the centred reading in two units.
     for (const DXGI_FORMAT format : {DXGI_FORMAT_R16G16_UNORM, DXGI_FORMAT_R16G16B16A16_UNORM, DXGI_FORMAT_R8G8_UNORM})
     {
         CHECK(BuildHypotheses(format, list) == 32u);
         for (uint32_t index = 0; index < 32; ++index)
         {
             const uint32_t place = index % 16;
-            CHECK(list[index].bias == (place < 4 ? Bias::eUnreal : Bias::eHalf));
-            CHECK(list[index].units == (place < 4 || (place >= 8 && place < 12) ? Units::eNdc : place < 8 ? Units::eUv : Units::ePixels));
+            CHECK(list[index].bias == (place < 4 ? Bias::eUnreal : place < 8 ? Bias::eUnreal5 : Bias::eHalf));
+            CHECK(list[index].units == (place < 12 ? Units::eNdc : Units::ePixels));
             CHECK(list[index].flipped == (index >= 16));
             for (uint32_t earlier = 0; earlier < index; ++earlier)
                 CHECK(!SameHypothesis(list[earlier], list[index]));
         }
+    }
+
+    // gameprofile.1: no two readings of a set say the same of every value. With one in it twice, none is ever clearly the
+    // best (Dominant): the centred reading in uv stood beside Unreal Engine 4's until V1.8.1.
+    for (const DXGI_FORMAT format : {DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16_UNORM})
+    {
+        const uint32_t count = BuildHypotheses(format, list);
+        for (uint32_t a = 0; a < count; ++a)
+            for (uint32_t b = a + 1; b < count; ++b)
+            {
+                const Decode one = DecodeOf(list[a], 1920, 1080), other = DecodeOf(list[b], 1920, 1080);
+                bool apart = one.flipped != other.flipped;
+                for (const float stored : {0.45f, 0.48f, 0.53f, 0.6f})
+                {
+                    float ax = 0.0f, ay = 0.0f, bx = 0.0f, by = 0.0f;
+                    DecodeValue(one, stored, stored, ax, ay);
+                    DecodeValue(other, stored, stored, bx, by);
+                    apart = apart || std::fabs(ax - bx) > 0.02f * std::fabs(ax) || std::fabs(ay - by) > 0.02f * std::fabs(ay);
+                }
+                CHECK(apart);
+            }
     }
 
     // No candidate, no hypotheses.
@@ -611,7 +667,9 @@ void TestHypotheses()
     DescribeHypothesis(Hypothesis{Bias::eNone, Units::eUv, -1, 1, true}, text, sizeof(text));
     CHECK(Same(text, "plain/uv/x-/y+/flip"));
     DescribeHypothesis(Hypothesis{Bias::eUnreal, Units::ePixels, -1, -1, true}, text, sizeof(text));
-    CHECK(Same(text, "unreal/pixels/x-/y-/flip"));     // the longest name: it fits the 32 characters the callers give it
+    CHECK(Same(text, "unreal/pixels/x-/y-/flip"));
+    DescribeHypothesis(Hypothesis{Bias::eUnreal5, Units::ePixels, -1, -1, true}, text, sizeof(text));
+    CHECK(Same(text, "unreal5/pixels/x-/y-/flip"));    // the longest name: it fits the 32 characters the callers give it
     CHECK(DecodeOf(Hypothesis{Bias::eNone, Units::eUv, -1, 1, true}, 1920, 1080).flipped == 1u);
     CHECK(DecodeOf(Hypothesis{Bias::eNone, Units::eUv, -1, 1}, 1920, 1080).flipped == 0u);
     char cut[8]{};
@@ -678,6 +736,25 @@ void TestDecode()
     // As 16-bit texels: one step either side of the centre is a few hundredths of a pixel at this size.
     DecodeValue(decode, 32768.0f / 65535.0f, 32766.0f / 65535.0f, x, y);
     CHECK(std::fabs(x) < 0.07f && std::fabs(y) < 0.04f && x < 0.0f && y < 0.0f);
+
+    // Unreal Engine 5: the same packing around sign(v) * sqrt(2 * |v|).
+    const auto stored5 = [&](float v) { return (v < 0.0f ? -1.0f : 1.0f) * std::sqrt(2.0f * std::fabs(v)) * slope + centre; };
+    decode = DecodeOf(Hypothesis{Bias::eUnreal5, Units::eNdc, 1, 1}, 1920, 1080);
+    CHECK(decode.marker == 1u && decode.curve == 1u && decode.biasX == centre && decode.biasY == centre);
+    for (const float v : {0.0005f, 0.01f, 0.3f, 1.5f})
+    {
+        DecodeValue(decode, stored5(v), stored5(-2.0f * v), x, y);
+        CHECK(Close(x / (960.0f * v), 1.0, 0.01) && Close(y / (-1080.0f * v), 1.0, 0.01));
+    }
+    DecodeValue(decode, centre, centre, x, y);
+    CHECK(x == 0.0f && y == 0.0f);
+    DecodeValue(decode, 0.0f, 0.8f, x, y);         // the marker
+    CHECK(x == 0.0f && y == 0.0f);
+    // The straight reading of the same texel: one pixel at this size comes out as 44.
+    DecodeValue(DecodeOf(Hypothesis{Bias::eUnreal, Units::eNdc, 1, 1}, 1920, 1080), stored5(1.0f / 960.0f), centre, x, y);
+    CHECK(x > 40.0f && x < 48.0f);
+    CHECK(DecodeOf(Hypothesis{Bias::eUnreal, Units::eNdc, 1, 1}, 1920, 1080).curve == 0u);
+    CHECK(DecodeOf(Hypothesis{Bias::eNone, Units::eUv, 1, 1}, 1920, 1080).curve == 0u);
 }
 
 // A pair over `samples` points: "nothing moved" costs `stillMean` luma steps a point, hypothesis `right` costs
@@ -690,6 +767,303 @@ AuditPair Pair(uint32_t samples, double stillMean, uint32_t right, double rightR
     for (uint32_t index = 0; index < kMaxHypotheses; ++index)
         pair.warped[index] = static_cast<uint64_t>(static_cast<double>(pair.still) * (index == right ? rightRatio : wrongRatio));
     return pair;
+}
+
+// gameprofile.1: a reading expected beforehand (Audit::Hint).
+void TestAuditHint()
+{
+    // The cheapest in every pair, at a cost right readings have, and clearly the best: proven after kHintPairs.
+    static_assert(kHintPairs == 4 && kHintPairs < kMinAuditPairs);
+    Audit audit;
+    audit.Start(12);
+    CHECK(!audit.Hinted());
+    audit.Hint(5);
+    CHECK(audit.Hinted());
+    for (uint32_t pair = 1; pair < kHintPairs; ++pair)
+        CHECK(audit.Add(Pair(4000, 10.0, 5, 0.70, 1.0)) == AuditState::eLearning);
+    CHECK(audit.Add(Pair(4000, 10.0, 5, 0.70, 1.0)) == AuditState::eProven && audit.Best() == 5u);
+    // Another reading is the right one: the hint changes nothing, and that one is proven at its usual time.
+    audit.Start(12);
+    audit.Hint(5);
+    for (uint32_t pair = 1; pair < kMinAuditPairs; ++pair)
+        CHECK(audit.Add(Pair(4000, 10.0, 7, 0.45, 1.0)) == AuditState::eLearning);
+    CHECK(audit.Add(Pair(4000, 10.0, 7, 0.45, 1.0)) == AuditState::eProven && audit.Best() == 7u);
+    // One pair of the first four won by another: no early proof.
+    audit.Start(12);
+    audit.Hint(5);
+    audit.Add(Pair(4000, 10.0, 6, 0.5, 1.0));
+    for (uint32_t pair = 1; pair < kHintPairs; ++pair)
+        CHECK(audit.Add(Pair(4000, 10.0, 5, 0.3, 1.0)) == AuditState::eLearning);
+    // Another reading nearly as cheap: no early proof either, the usual one at kMinAuditPairs.
+    audit.Start(12);
+    audit.Hint(5);
+    for (uint32_t pair = 1; pair < kMinAuditPairs; ++pair)
+        CHECK(audit.Add(Pair(4000, 10.0, 5, 0.70, 0.78)) == AuditState::eLearning);
+    CHECK(audit.Add(Pair(4000, 10.0, 5, 0.70, 0.78)) == AuditState::eProven);
+    // Days Gone, 20 Dec 2026: 0.814 with the next at 0.975, in 47 of 48 pairs. Rejected without a hint; expected, it is
+    // proven at kMinAuditPairs, as a reading proven before would be. Over kReprovenRatio it is rejected all the same.
+    audit.Start(12);
+    for (uint32_t pair = 0; pair < kRejectAuditPairs; ++pair) audit.Add(Pair(4000, 10.0, 5, 0.814, 0.975));
+    CHECK(audit.State() == AuditState::eRejected);
+    audit.Start(12);
+    audit.Hint(5);
+    for (uint32_t pair = 1; pair < kMinAuditPairs; ++pair)
+        CHECK(audit.Add(Pair(4000, 10.0, 5, 0.814, 0.975)) == AuditState::eLearning);
+    CHECK(audit.Add(Pair(4000, 10.0, 5, 0.814, 0.975)) == AuditState::eProven && audit.Best() == 5u);
+    audit.Start(12);
+    audit.Hint(5);
+    for (uint32_t pair = 0; pair < kRejectAuditPairs; ++pair) audit.Add(Pair(4000, 10.0, 5, 0.86, 0.975));
+    CHECK(audit.State() == AuditState::eRejected);
+    // gameprofile.7: the camera stood still. Pairs in which every reading costs what "nothing moved" does are left out,
+    // others say nothing against the expected reading however many there are, and four with movement prove it.
+    audit.Start(12);
+    audit.Hint(5);
+    for (uint32_t pair = 0; pair < 4 * kRejectAuditPairs; ++pair)
+        CHECK(audit.Add(Pair(4000, 10.0, 5, 1.0, 1.0), false) == AuditState::eLearning);
+    CHECK(audit.Pairs() == 0u && audit.Skipped() == 4 * kRejectAuditPairs);
+    for (uint32_t pair = 0; pair < 3 * kRejectAuditPairs; ++pair)
+        CHECK(audit.Add(Pair(4000, 10.0, 5, 0.97, 1.0), false) == AuditState::eLearning);
+    CHECK(audit.Hinted() && audit.Pairs() == 0u && audit.Rejections() == 0u);
+    for (uint32_t pair = 1; pair < kHintPairs; ++pair) CHECK(audit.Add(Pair(4000, 10.0, 5, 0.43, 1.0)) == AuditState::eLearning);
+    CHECK(audit.Add(Pair(4000, 10.0, 5, 0.43, 1.0)) == AuditState::eProven && audit.Best() == 5u);
+    // Once proven, and carried over to another size: standing still does not take it back; vectors that miss a moving
+    // camera do.
+    audit.Carry(12, nullptr, 5, true);
+    for (uint32_t pair = 0; pair < 100; ++pair) CHECK(audit.Add(Pair(4000, 10.0, 5, 1.0, 1.0), false) == AuditState::eProven);
+    CHECK(audit.Losses() == 0u);
+    for (uint32_t pair = 0; pair < kLostWindows * kWatchWindowPairs; ++pair) audit.Add(Pair(4000, 10.0, 5, 1.0, 1.0));
+    CHECK(audit.State() == AuditState::eLearning && audit.Losses() == 1u);
+    // With the camera moving, or nothing expected, the same pairs reject as before.
+    audit.Start(12);
+    audit.Hint(5);
+    for (uint32_t pair = 0; pair < kRejectAuditPairs; ++pair) audit.Add(Pair(4000, 10.0, 5, 0.97, 1.0));
+    CHECK(audit.State() == AuditState::eRejected);
+    audit.Start(12);
+    for (uint32_t pair = 0; pair < kRejectAuditPairs; ++pair) audit.Add(Pair(4000, 10.0, 5, 1.0, 1.0), false);
+    CHECK(audit.State() == AuditState::eRejected);
+    // Out of range: no hint.
+    audit.Start(12);
+    audit.Hint(12);
+    CHECK(!audit.Hinted());
+}
+
+// gameprofile.4: Fallout 4's anti-aliasing pass, as its log of 22 Dec 2026 has it: the scene's picture drawn last, the
+// history, the vectors, the depth and a mask in; the next history and the back buffer out.
+void TestDirectEffect()
+{
+    EffectRead reads[6];
+    const auto read = [&](int at, uintptr_t id, uint32_t w, uint32_t h, DXGI_FORMAT format, bool drawn, bool before, uint32_t order) {
+        reads[at].id = id;
+        reads[at].width = w;
+        reads[at].height = h;
+        reads[at].format = format;
+        reads[at].drawn = drawn;
+        reads[at].drawnBefore = before;
+        reads[at].order = order;
+    };
+    read(0, 17, 3840, 2160, DXGI_FORMAT_R11G11B10_FLOAT, true, true, 9);
+    read(1, 19, 3840, 2160, DXGI_FORMAT_R8G8B8A8_UNORM, false, true, 0);
+    read(2, 18, 3840, 2160, DXGI_FORMAT_R16G16_FLOAT, true, true, 4);
+    reads[2].vectors = true;
+    read(3, 30, 3840, 2160, DXGI_FORMAT_R24_UNORM_X8_TYPELESS, false, false, 0);
+    read(4, 16, 3840, 2160, DXGI_FORMAT_R8G8B8A8_UNORM, true, true, 2);
+    read(5, 5, 1920, 1080, DXGI_FORMAT_R8G8B8A8_UNORM, true, true, 3);
+    EffectWrite writes[2];
+    writes[0] = EffectWrite{20, 3840, 2160, DXGI_FORMAT_R8G8B8A8_UNORM};
+    writes[1] = EffectWrite{99, 3840, 2160, DXGI_FORMAT_R8G8B8A8_UNORM};
+    // The rule for a single picture and one target finds nothing here.
+    CHECK(JudgeEffect(reads, 6, writes, 2, 3840, 2160).effect == GameEffect::eNone);
+    EffectVerdict verdict = JudgeDirectEffect(reads, 6, writes, 2, 1, 3840, 2160);
+    CHECK(verdict.effect == GameEffect::eTemporalAa && verdict.picture == 0 && verdict.histories == 1);
+    // Not without the back buffer among exactly two targets, without vectors, or without a history of the frame before.
+    CHECK(JudgeDirectEffect(reads, 6, writes, 2, -1, 3840, 2160).effect == GameEffect::eNone);
+    CHECK(JudgeDirectEffect(reads, 6, writes, 1, 0, 3840, 2160).effect == GameEffect::eNone);
+    reads[1].drawnBefore = false;
+    CHECK(JudgeDirectEffect(reads, 6, writes, 2, 1, 3840, 2160).effect == GameEffect::eNone);
+    reads[1].drawnBefore = true;
+    reads[2].vectors = false;
+    CHECK(JudgeDirectEffect(reads, 6, writes, 2, 1, 3840, 2160).effect == GameEffect::eNone);
+
+    // Smaller only after the pass was filled in for a while, and never on a frame it was not.
+    ScaleWhileTaken scale;
+    const auto run = [&](uint32_t frames, bool taken, bool upscaled) {
+        for (uint32_t frame = 0; frame < frames; ++frame) scale.Update(true, taken, upscaled);
+        return scale.on;
+    };
+    CHECK(!run(ScaleWhileTaken::kTaken - 1, true, true) && run(1, true, true));
+    // DLSS warming up on the new size: stretched meanwhile. A frame or two without the pass at all.
+    CHECK(run(8, true, false) && run(1, true, true) && run(ScaleWhileTaken::kMissed, false, true) && run(1, true, true));
+    // A menu without the pass: the full size, and small again only after a while of it.
+    CHECK(!run(ScaleWhileTaken::kMissed + 1, false, true) && !run(ScaleWhileTaken::kTaken - 1, true, true) && run(1, true, true));
+    // DLSS refuses the size: the full one, for longer.
+    CHECK(run(ScaleWhileTaken::kIdle, true, false) && !run(1, true, false));
+    CHECK(!run(ScaleWhileTaken::kRest - 1, true, true) && run(1, true, true));
+    // Not asked for: at once, and from the start.
+    CHECK(!scale.Update(false, true, true) && !run(ScaleWhileTaken::kTaken - 1, true, true) && run(1, true, true));
+    // gameprofile.7: lost soon after every time: the third time, and each one after it, it is let rest. One that held for
+    // a while in between counts from the start again.
+    const auto brief = [&]() { return run(ScaleWhileTaken::kTaken, true, true) && !run(ScaleWhileTaken::kMissed + 1, false, true); };
+    scale = {};
+    CHECK(brief() && brief() && brief());
+    CHECK(!run(ScaleWhileTaken::kPause - 1, true, true) && run(1, true, true) && !run(ScaleWhileTaken::kMissed + 1, false, true));
+    CHECK(!run(ScaleWhileTaken::kPause - 1, true, true) && run(1, true, true));
+    CHECK(run(ScaleWhileTaken::kBrief, true, true) && !run(ScaleWhileTaken::kMissed + 1, false, true) && brief() && brief());
+    CHECK(run(ScaleWhileTaken::kTaken, true, true));
+}
+
+// gameprofile.7: a game held at the rate its physics are made for.
+void TestGameClock()
+{
+    scene_feed::game_clock::Pace pace;
+    CHECK(pace.Due(1000, 100) == 1000 && pace.Due(1010, 100) == 1100 && pace.Due(1101, 100) == 1200);
+    // Late: at once, and the next one a whole step after it. A game slower than that is never held.
+    CHECK(pace.Due(1350, 100) == 1350 && pace.Due(1360, 100) == 1450 && pace.Due(1600, 100) == 1600 && pace.Due(1750, 100) == 1750);
+    // Let go, and held again: from where it stands. A clock that ran backwards does not hold it for longer than a step.
+    CHECK(pace.Due(1755, 0) == 1755 && pace.Due(1760, 100) == 1760 && pace.Due(500, 100) == 500 && pace.Due(510, 100) == 600);
+    CHECK(Settings{}.gameSpeed && scene_feed::creation_policy::kPhysicsFps == 60u);
+}
+
+// gameprofile.4: Creation Engine's resolution override and camera offset, by their shape (creation_policy.h).
+void TestCreationPolicy()
+{
+    using namespace scene_feed::creation_policy;
+    // The code of Fallout 4 1.11.240 at 0x14183A11C, with its call and the load of its object before that.
+    std::vector<uint8_t> code(0x600, 0xCC);
+    const auto put = [&](size_t at, std::initializer_list<int> bytes) { for (const int byte : bytes) code[at++] = uint8_t(byte); };
+    const auto word = [&](size_t at, int32_t value) { std::memcpy(&code[at], &value, sizeof(value)); };
+    put(0x400, {0xF3, 0x41, 0x0F, 0x10, 0x8A, 0xD8, 0x0F, 0, 0, 0x0F, 0x57, 0xC0, 0x0F, 0x2F, 0xC8, 0x76, 0x16, 0xF3, 0x0F, 0x5D, 0xCB,
+        0xF3, 0x41, 0x0F, 0x11, 0x8A, 0xB8, 0x0F, 0, 0, 0xF3, 0x41, 0x0F, 0x11, 0x8A, 0xBC, 0x0F, 0, 0});
+    RatioCode found;
+    CHECK(FindRatioCode(code.data(), code.size(), found) == 1u);
+    CHECK(found.at == 0x400u && found.override_ == 0xFD8u && found.width == 0xFB8u && found.height == 0xFBCu);
+    put(0x100, {0x48, 0x8D, 0x0D});
+    word(0x103, 0x20000);
+    put(0x180, {0xE8});
+    word(0x181, 0x380 - 0x185);   // the function starts at 0x380
+    size_t call = 0;
+    int64_t object = 0;
+    CHECK(FindCalls(code.data(), code.size(), 0x380, call) == 1u && call == 0x180u);
+    CHECK(ObjectOfCall(code.data(), call, object) && object == 0x100 + 7 + 0x20000);
+    CHECK(!ObjectOfCall(code.data(), 0x80, object));
+    // Twice is no answer, and fields that do not lie together are not it.
+    std::vector<uint8_t> twice(code);
+    std::copy(code.begin() + 0x400, code.begin() + 0x427, twice.begin() + 0x500);
+    CHECK(FindRatioCode(twice.data(), twice.size(), found) == 2u);
+    code[0x400 + 35] = 0xC0;
+    CHECK(FindRatioCode(code.data(), code.size(), found) == 0u);
+    CHECK(FindRatioCode(nullptr, 0, found) == 0u && FindRatioCode(code.data(), 10, found) == 0u);
+    CHECK(RatiosPlausible(1.0f, 1.0f, 0.0f) && !RatiosPlausible(1.0f, 1.0f, 0.5f) && !RatiosPlausible(0.0f, 1.0f, 0.0f));
+
+    // Its sizes: as drawn and as shown (22 Dec 2026), and the modes' on a few screens.
+    CHECK(WholePart(1279.0f) == 1280.0f && WholePart(719.0f) == 720.0f && WholePart(2223.0f) == 2224.0f && WholePart(1255.0f) == 1256.0f);
+    CHECK(WholePart(3840.0f) == 3840.0f && WholePart(1280.0f) == 1280.0f && WholePart(1281.0f) == 1281.0f && WholePart(1276.0f) == 1276.0f);
+    const auto part = [](double scale, uint32_t w, uint32_t h) { return uint32_t(std::lround(PartScale(scale, w, h) * w)); };
+    CHECK(part(2.0 / 3.0, 3840, 2160) == 2560u && part(0.58, 3840, 2160) == 2176u && part(0.5, 3840, 2160) == 1920u && part(1.0 / 3.0, 3840, 2160) == 1280u);
+    CHECK(part(2.0 / 3.0, 1920, 1080) == 1280u && part(0.5, 1920, 1080) == 1024u && part(1.0 / 3.0, 1920, 1080) == 640u);
+    CHECK(part(1.0 / 3.0, 2560, 1440) == 896u && part(0.5, 3440, 1440) == 1720u);
+    // gameprofile.6: its scene's viewports, a pixel short of such a part, made whole; every other one left alone.
+    const auto view = [](float left, float top, float w, float h, uint32_t screenW = 3840, uint32_t screenH = 2160) {
+        float wholeW = 0.0f, wholeH = 0.0f;
+        return WholeView(left, top, w, h, screenW, screenH, wholeW, wholeH) ? uint32_t(wholeW) * 10000u + uint32_t(wholeH) : 0u;
+    };
+    CHECK(view(0, 0, 1279, 719) == 12800720u && view(0, 0, 1919, 1079) == 19201080u && view(0, 0, 2175, 1223) == 21761224u
+        && view(0, 0, 2559, 1439) == 25601440u && view(0, 0, 639, 359, 1920, 1080) == 6400360u);
+    CHECK(!view(0, 0, 1280, 720) && !view(0, 0, 3840, 2160) && !view(0, 0, 3839, 2159) && !view(1, 0, 1279, 719) && !view(0, 0, 1279, 720));
+    CHECK(!view(0, 0, 1023, 1023) && !view(0, 0, 959, 539) && !view(0, 0, 2223, 1255) && !view(0, 0, 1279, 719, 0, 0));
+    CHECK(!view(0, 0, NAN, 719) && !view(0, 0, 1279, NAN) && !view(NAN, 0, 1279, 719) && !view(0, 0, 0, 0) && !view(0, 0, -1, -1));
+    CHECK(PartScale(0.5, 1366, 768) == 0.0 && PartScale(1.0, 3840, 2160) == 0.0 && PartScale(0.0, 3840, 2160) == 0.0 && PartScale(0.5, 0, 0) == 0.0);
+
+    // The values read from the running game, frame 62 on.
+    static constexpr float kSeen[8][2] = {{0.0f, -0.0001543f}, {-0.0001302f, 0.0001543f}, {0.0001302f, -0.0003601f}, {-0.0001953f, -0.0000514f},
+        {0.0000651f, 0.0002572f}, {-0.0000651f, -0.0002572f}, {0.0001953f, 0.0000514f}, {-0.0002279f, 0.0003601f}};
+    for (uint32_t frame = 0; frame < 8; ++frame) CHECK(OffsetIndex(kSeen[frame][0], kSeen[frame][1], 3840, 2160) == frame + 1);
+    CHECK(OffsetIndex(0.0f, 0.0f, 3840, 2160) == 0u && OffsetIndex(kSeen[1][0], kSeen[2][1], 3840, 2160) == 0u);
+    CHECK(OffsetIndex(kSeen[1][0], kSeen[1][1], 1920, 1080) == 0u && OffsetIndex(NAN, 0.0f, 3840, 2160) == 0u);
+
+    // Found among values that stand still at one of the cycle's, change to anything, or were never of it.
+    std::vector<float> data(4096, 0.37f);
+    const auto frame = [&](uint32_t index) {
+        OffsetAt(index, 3840, 2160, data[1201], data[1202]);
+        data[3000] = float(index) * 0.1f;
+        data[3001] = -0.0003601f;
+    };
+    OffsetAt(5, 3840, 2160, data[77], data[78]);
+    OffsetHunt hunt;
+    size_t place = 0;
+    bool done = false;
+    uint32_t looks = 0;
+    for (; looks < 20 && !done; ++looks) {
+        frame(1 + (looks * 3) % 8);
+        done = hunt.Look(data.data(), data.size(), 3840, 2160, place);
+    }
+    CHECK(done && place == 1201u && looks <= 8u);
+    // A menu: the engine holds it at 0, which rules nothing out and proves nothing.
+    hunt.Restart();
+    frame(2);
+    CHECK(!hunt.Look(data.data(), data.size(), 3840, 2160, place));
+    data[1201] = data[1202] = 0.0f;
+    for (int look = 0; look < 10; ++look) CHECK(!hunt.Look(data.data(), data.size(), 3840, 2160, place));
+    for (uint32_t index = 3; index < 8; ++index) {
+        frame(index);
+        done = hunt.Look(data.data(), data.size(), 3840, 2160, place);
+    }
+    CHECK(done && place == 1201u);
+}
+
+// gameprofile.1: which reading an engine's games are expected to use (engine_motion.h).
+void TestEngineMotion()
+{
+    using namespace scene_feed::engine_motion;
+    CHECK(FamilyOf("unreal", "ue4", "") == Family::eUnreal4 && FamilyOf("unreal", "ue5", "") == Family::eUnreal5);
+    CHECK(FamilyOf("unreal", "", "") == Family::eUnreal && FamilyOf("unreal", "ue3", "") == Family::eNone);
+    CHECK(FamilyOf("unity", "mono", "built-in") == Family::eUnityBuiltIn && FamilyOf("unity", "mono", "urp") == Family::eNone);
+    CHECK(FamilyOf("unity", "il2cpp", "") == Family::eNone && FamilyOf("", "", "") == Family::eNone && FamilyOf("godot", "", "") == Family::eNone);
+    CHECK(FamilyOf("fromsoftware", "", "") == Family::eFromSoftware && FamilyOf("frostbite", "", "") == Family::eFrostbite);
+    CHECK(FamilyOf("creation", "", "") == Family::eCreation);
+
+    struct Expected { Family family; DXGI_FORMAT format; const char* name; };
+    static constexpr Expected kExpected[] = {
+        {Family::eUnreal4, DXGI_FORMAT_R16G16_UNORM, "unreal/ndc/x-/y+"},
+        {Family::eUnreal4, DXGI_FORMAT_R16G16B16A16_UNORM, "unreal/ndc/x-/y+"},
+        {Family::eUnreal5, DXGI_FORMAT_R16G16_UNORM, "unreal5/ndc/x-/y+"},
+        {Family::eUnreal5, DXGI_FORMAT_R16G16B16A16_UNORM, "unreal5/ndc/x-/y+"},
+        {Family::eUnreal, DXGI_FORMAT_R16G16_UNORM, "unreal/ndc/x-/y+"},
+        {Family::eFromSoftware, DXGI_FORMAT_R16G16_FLOAT, "plain/ndc/x-/y-"},
+        {Family::eUnityBuiltIn, DXGI_FORMAT_R16G16_FLOAT, "plain/uv/x-/y+/flip"},
+        {Family::eFrostbite, DXGI_FORMAT_R16G16_FLOAT, "plain/ndc/x-/y+"},
+        {Family::eCreation, DXGI_FORMAT_R16G16_FLOAT, "plain/uv/x+/y+"},
+    };
+    for (const Expected& expected : kExpected)
+    {
+        Hypothesis usual, set[kMaxHypotheses];
+        CHECK(UsualReading(expected.family, expected.format, usual));
+        const uint32_t count = BuildHypotheses(expected.format, set);
+        const uint32_t index = IndexOf(set, count, usual);
+        CHECK(index < count);
+        char text[32]{};
+        if (index < count) DescribeHypothesis(set[index], text, sizeof(text));
+        CHECK(Same(text, expected.name));
+    }
+    // Unity's, against its camera's texture (stored upside down): what Subnautica's logs name.
+    Hypothesis unity, set[kMaxHypotheses];
+    CHECK(UsualReading(Family::eUnityBuiltIn, DXGI_FORMAT_R16G16_FLOAT, unity));
+    const uint32_t count = BuildHypotheses(DXGI_FORMAT_R16G16_FLOAT, set);
+    uint32_t map[kMaxHypotheses]{};
+    CHECK(MirrorMap(set, count, map));
+    char text[32]{};
+    DescribeHypothesis(set[map[IndexOf(set, count, unity)]], text, sizeof(text));
+    CHECK(Same(text, "plain/uv/x-/y-"));
+    // Nothing is expected where nothing is known: no engine, a version that cannot be told, a target of another kind.
+    Hypothesis none;
+    CHECK(!UsualReading(Family::eNone, DXGI_FORMAT_R16G16_FLOAT, none));
+    CHECK(!UsualReading(Family::eUnreal, DXGI_FORMAT_R16G16B16A16_UNORM, none));
+    CHECK(!UsualReading(Family::eUnreal4, DXGI_FORMAT_R8G8_UNORM, none));
+    CHECK(!UsualReading(Family::eUnreal5, DXGI_FORMAT_R16G16_FLOAT, none));
+    CHECK(!UsualReading(Family::eFromSoftware, DXGI_FORMAT_R16G16_UNORM, none));
+    CHECK(IndexOf(nullptr, 4, unity) == 4u);
+    // Creation Engine's normals are in a velocity's format; its vectors are not in that one.
+    CHECK(NeverVelocity(Family::eCreation, DXGI_FORMAT_R16G16_UNORM) && !NeverVelocity(Family::eCreation, DXGI_FORMAT_R16G16_FLOAT));
+    CHECK(!NeverVelocity(Family::eUnreal4, DXGI_FORMAT_R16G16_UNORM) && !NeverVelocity(Family::eNone, DXGI_FORMAT_R16G16_UNORM));
 }
 
 void TestAuditProves()
@@ -1013,6 +1387,52 @@ void TestAuditRetries()
     CHECK(expected == kRetryFramesMax);
 }
 
+// motionkeep.3: a texture whose kind of vectors was proven before gets its next chance soon, however often it is rejected,
+// and is held to the looser bar; the change between the game's vectors and the picture camera is a handover.
+void TestAuditHeld()
+{
+    const auto reject = [](Audit& audit) {
+        for (uint32_t pair = 0; pair < kRejectAuditPairs; ++pair) audit.Add(Pair(4000, 10.0, 3, 0.95, 1.0));
+    };
+    const auto wait = [](Audit& audit) {
+        uint32_t frames = 1;
+        while (!audit.Rest() && frames < 2 * kRetryFramesMax) ++frames;
+        return frames;
+    };
+    // Proven, lost and rejected on the same texture.
+    Audit audit;
+    audit.Start(12);
+    for (uint32_t pair = 0; pair < kMinAuditPairs; ++pair) audit.Add(Pair(4000, 10.0, 5, 0.4));
+    for (uint32_t pair = 0; pair < kLostWindows * kWatchWindowPairs; ++pair) audit.Add(Pair(4000, 10.0, 5, 1.0));
+    CHECK(audit.State() == AuditState::eLearning && audit.Held());
+    for (uint32_t round = 0; round < 3; ++round)
+    {
+        reject(audit);
+        CHECK(audit.State() == AuditState::eRejected && wait(audit) == kRetryHeldFrames);
+    }
+    // Proven on the texture before this one.
+    Audit next;
+    next.Start(12);
+    next.Hold(5);
+    CHECK(next.State() == AuditState::eLearning && next.Held() && next.HeldBest() == 5u);
+    reject(next);
+    CHECK(next.State() == AuditState::eRejected && wait(next) == kRetryHeldFrames);
+    for (uint32_t pair = 0; pair < kMinAuditPairs; ++pair) next.Add(CloseCall(5, 0.78, 6, 0.85));
+    CHECK(next.State() == AuditState::eProven && next.Best() == 5u);
+    // Out of range: nothing is held, and the usual wait stands.
+    Audit none;
+    none.Start(12);
+    none.Hold(12);
+    none.Hold(UINT32_MAX);
+    CHECK(!none.Held());
+    reject(none);
+    CHECK(wait(none) == kRetryFrames);
+
+    CHECK(MotionHandover(MotionSource::eVelocity, MotionSource::ePicture));
+    CHECK(MotionHandover(MotionSource::ePicture, MotionSource::eVelocity));
+    CHECK(!MotionHandover(MotionSource::eZero, MotionSource::ePicture) && !MotionHandover(MotionSource::eVelocity, MotionSource::eNone));
+}
+
 void TestAuditWayUp()
 {
     Hypothesis list[kMaxHypotheses];
@@ -1279,7 +1699,7 @@ void TestOptiRatio()
 
     // Auto preserves the legacy host ratio, including its per-quality selection. A fixed pick is feed-local.
     Settings plugin;
-    plugin.dlssMode = DlssMode::eBalanced;
+    plugin.dlssMode = plugin.namedDlssMode = DlssMode::eBalanced;
     int hostCalls = 0;
     const auto host = [&](DlssMode selected) {
         ++hostCalls;
@@ -1299,6 +1719,9 @@ void TestOptiRatio()
     CHECK(OptiDlssRatio(plugin, host) == 2.25 && hostCalls == 2);
     plugin.optiDlssMode = ParseDlssMode(L"bogus");
     CHECK(OptiDlssRatio(plugin, host) == 2.25 && hostCalls == 3);
+    // gameprofile.6: with no mode in the file the host's own ratio, as before, not the feed's default.
+    DlssMode askedFor = DlssMode::eBalanced;
+    CHECK(OptiDlssRatio(Settings{}, [&](DlssMode selected) { askedFor = selected; return 1.5; }) == 1.5 && askedFor == DlssMode::eGame);
 
     // The first ratio is taken at once; one that moves is taken once it held still for kRatioSettleMs.
     RatioSettle settle;
@@ -1404,6 +1827,40 @@ void TestScaleRecovery()
     CHECK(PlanResolution(in).width == 853 && PlanResolution(in).height == 480);
 }
 
+// urpdirect.1: the camera scale a URP game is asked for, and when only its motion vectors are.
+void TestUrpPlan()
+{
+    ResolutionInputs in;
+    in.mode = DlssMode::eQuality;
+    in.windowWidth = in.gameWidth = 3840;
+    in.windowHeight = in.gameHeight = 2160;
+    in.atWindow = in.engine = in.dlss = in.bridged = in.ready = in.urp = true;
+    const auto plan = [&] { return PlanUrp(in, PlanResolution(in)); };
+    CHECK(plan().ask && Close(plan().scale, DlssModeScale(DlssMode::eQuality)));
+    in.scale = 0.625;   // OptiScaler's own ratio
+    CHECK(Close(plan().scale, 0.625));
+    // The window's size until the vectors are proven, whatever the ratio.
+    in.ready = false;
+    CHECK(plan().ask && plan().scale == 1.0);
+    in.ready = true;
+    in.scale = 0.0;
+    in.mode = DlssMode::eDlaa;
+    CHECK(plan().ask && plan().scale == 1.0);
+    // Frame generation without DLSS, the game's own resolution, or a chain not at the window's size: its vectors alone.
+    in.mode = DlssMode::eQuality;
+    in.dlss = false;
+    CHECK(plan().ask && plan().scale == 0.0);
+    in.dlss = true;
+    in.atWindow = false;
+    CHECK(plan().ask && plan().scale == 0.0);
+    in.atWindow = true;
+    in.mode = DlssMode::eGame;
+    in.engine = false;
+    CHECK(plan().ask && plan().scale == 0.0);
+    in.windowWidth = 0;
+    CHECK(!plan().ask);
+}
+
 void TestResolutionReady()
 {
     CHECK(ResolutionReady(true, AuditState::eLearning, false, 0));
@@ -1476,6 +1933,165 @@ void TestOrientation()
     CHECK(orientation.Verdict() == Orient::eUnknown && orientation.Votes(false) == 0u && orientation.Neither() == 0u);
     CHECK(Same(OrientName(Orient::eUnknown), "unknown") && Same(OrientName(Orient::eUpright), "upright")
         && Same(OrientName(Orient::eFlipped), "flipped"));
+}
+
+// flat2d.1: a depth target nothing is ever written to is not the scene's.
+void TestDepthContents()
+{
+    constexpr uint32_t points = 57600, enough = points / kVariedDepthShare;
+    DepthContents contents;
+    // Nothing is known of a target that was not started on, or of a frame that measured nothing.
+    CHECK(!contents.Add(7, points, 0) && !contents.Empty(7) && !contents.Settled(7) && !contents.Empty(0));
+    contents.Start(7);
+    for (uint32_t frame = 0; frame < 2 * kFlatDepthFrames; ++frame) CHECK(!contents.Add(7, 0, 0));
+    CHECK(!contents.Empty(7) && Same(contents.Name(), "unknown"));
+    // One value everywhere, frame after frame: empty, said once. Other targets' measurements don't count.
+    for (uint32_t frame = 1; frame < kFlatDepthFrames; ++frame) {
+        CHECK(!contents.Add(7, points, 0) && !contents.Empty(7));
+        CHECK(!contents.Add(8, points, points));
+    }
+    CHECK(contents.Add(7, points, enough - 1) && contents.Empty(7) && !contents.Empty(8) && Same(contents.Name(), "empty"));
+    CHECK(!contents.Add(7, points, 0) && contents.Empty(7));
+    // A scene, once seen, settles it: an empty sky later on is still that scene's depth.
+    CHECK(contents.Add(7, points, enough) && !contents.Empty(7) && contents.Settled(7) && Same(contents.Name(), "scene"));
+    for (uint32_t frame = 0; frame < 2 * kFlatDepthFrames; ++frame) CHECK(!contents.Add(7, points, 0));
+    CHECK(!contents.Empty(7) && contents.Settled(7));
+    // A new target starts again, and one that holds a scene from the start was never empty.
+    contents.Start(9);
+    CHECK(!contents.Settled(7) && !contents.Settled(9) && !contents.Empty(9));
+    CHECK(!contents.Add(9, points, points / 2) && contents.Settled(9));
+    // flat2d.7: full takes a good part of the picture, frame after frame, and a frame with less starts the count again.
+    constexpr uint32_t much = points / kFullDepthShare;
+    contents.Start(11);
+    for (uint32_t frame = 0; frame < 4 * kFlatDepthFrames; ++frame) contents.Add(11, points, frame % 8 ? much : much - 1);
+    CHECK(contents.Settled(11) && !contents.Full(11));
+    for (uint32_t frame = 1; frame < kFlatDepthFrames; ++frame) contents.Add(11, points, much);
+    contents.Add(11, 0, 0);
+    contents.Add(12, points, 0);
+    CHECK(contents.Full(11) && !contents.Full(12) && !contents.Full(0));
+    CHECK(contents.Most() > 0.09f && contents.Most() < 0.11f);
+    // Once full, always full: a camera may look into an empty sky.
+    contents.Add(11, points, 0);
+    CHECK(contents.Full(11));
+    contents.Start(12);
+    CHECK(!contents.Full(11) && !contents.Full(12) && contents.Most() < 0.01f);
+}
+
+// flat2d.6: a 2D game told by its depth target's contents, or by its camera where the contents are not known. The first
+// answer, with nothing kept from the frames before.
+void TestFlatPicture()
+{
+    struct Row { bool depth, measurable, empty, full, orthographic, perspective, flat; };
+    static constexpr Row kRows[] = {
+        // No depth captured: the camera decides (Hell Maiden on DirectX 11). One that was not read says nothing.
+        {false, false, false, false, true, false, true},
+        {false, false, false, false, false, false, false},
+        // An empty target: a 2D game's (Vampire Survivors), whether its camera was read or not.
+        {true, true, true, false, true, false, true},
+        {true, true, true, false, false, false, true},
+        // One that fills the picture is a 3D game's, through a flat camera too.
+        {true, true, false, true, true, false, false},
+        {true, true, false, true, false, false, false},
+        // Not measured yet, or little in it: a flat camera's game waits for it, any other goes on as before.
+        {true, true, false, false, true, false, true},
+        {true, true, false, false, false, false, false},
+        // A depth that is never measured leaves a game with such a camera as it was.
+        {true, false, false, false, true, false, false},
+        // A perspective makes it a 3D game, with an empty target or with none (Subnautica between its scenes).
+        {true, true, true, false, false, true, false},
+        {false, false, false, false, false, true, false},
+    };
+    for (const Row& row : kRows) {
+        FlatPicture picture;
+        CHECK(picture.Update(row.depth, row.measurable, row.empty, row.full, row.orthographic, row.perspective) == row.flat);
+    }
+}
+
+// flat2d.7: the same answer from frame to frame, over the depth targets the observer picks in turn. Each is measured as the
+// feed does it, and `frames` frames of `varied` points give one answer throughout, or the frame it changed on.
+struct FlatCameraGame
+{
+    static constexpr uint32_t kPoints = 57600;
+    DepthContents contents;
+    FlatPicture picture;
+    uint64_t key = 0;
+    bool orthographic = true;
+    bool flat = false;
+    uint32_t changes = 0;
+
+    // Target 0: no depth was captured.
+    void Run(uint64_t target, uint32_t varied, uint32_t frames)
+    {
+        for (uint32_t frame = 0; frame < frames; ++frame) {
+            if (target && target != key) contents.Start(key = target);
+            const bool now = picture.Update(target != 0, true, contents.Empty(target), contents.Full(target), orthographic,
+                !orthographic);
+            if (now != flat) ++changes;
+            flat = now;
+            if (target) contents.Add(target, kPoints, varied);
+        }
+    }
+};
+
+void TestFlatPictureKept()
+{
+    constexpr uint32_t most = FlatCameraGame::kPoints / 2;
+    // Hell Maiden on DirectX 11: no depth at first, then a target with nothing in it but a prop now and then, and a pick
+    // that moves to a second one and back. A 2D game from its first frame to its last.
+    FlatCameraGame game;
+    game.Run(0, 0, 10);
+    CHECK(game.flat && game.changes == 1);
+    for (const uint32_t prop : {400u, 294u, 337u, 761u, 304u}) {
+        game.Run(6, 0, 40);
+        game.Run(6, prop, 200);
+        CHECK(game.contents.Settled(6) && !game.contents.Full(6));
+        game.Run(5, 0, 25);
+        game.Run(6, prop, 3);
+    }
+    CHECK(game.flat && game.changes == 1);
+    // Nor do a few frames of an effect that fills the picture.
+    game.Run(6, most, kFlatDepthFrames - 1);
+    game.Run(6, 337, 100);
+    CHECK(game.flat && game.changes == 1);
+
+    // A 3D game through a flat camera: DLSS as soon as its depth has filled the picture for a while, and from then on
+    // while the pick moves, the depth is missed or a menu covers the scene.
+    FlatCameraGame scene;
+    scene.Run(6, most, kFlatDepthFrames);
+    CHECK(scene.flat && scene.changes == 1);
+    scene.Run(6, most, 1);
+    CHECK(!scene.flat && scene.changes == 2);
+    for (uint32_t turn = 0; turn < 8; ++turn) {
+        scene.Run(5, 0, 60);
+        scene.Run(0, 0, 5);
+        scene.Run(6, most, 60);
+        scene.Run(6, 0, 60);
+    }
+    CHECK(!scene.flat && scene.changes == 2);
+    // Without a scene for long it is a 2D game's, and a scene brings DLSS back: no answer is for good.
+    scene.Run(5, 0, kNoSceneFrames + 2 * kFlatDepthFrames);
+    CHECK(scene.flat && scene.changes == 3);
+    scene.Run(6, most, kFlatDepthFrames + 1);
+    CHECK(!scene.flat && scene.changes == 4);
+
+    // A perspective is a 3D game's whatever its depth holds. A flat camera after it goes on as one while the depth has not
+    // been measured, and is a 2D game's from the first frame its target is known to be empty.
+    FlatCameraGame title;
+    title.orthographic = false;
+    title.Run(6, 0, 100);
+    title.Run(0, 0, 10);
+    title.Run(6, most, 100);
+    CHECK(!title.flat && title.changes == 0);
+    title.orthographic = true;
+    title.Run(6, most, 100);
+    CHECK(!title.flat && title.changes == 0);
+    title.orthographic = false;
+    title.Run(6, most, 1);
+    title.orthographic = true;
+    title.Run(5, 0, kFlatDepthFrames);
+    CHECK(!title.flat && title.changes == 0);
+    title.Run(5, 0, 1);
+    CHECK(title.flat && title.changes == 1);
 }
 
 void TestDecideFlip()
@@ -1666,7 +2282,13 @@ void TestDlssMode()
     CHECK(ParseDlssMode(L"ultraperformance") == DlssMode::eUltraPerformance);
     for (uint32_t index = 0; index < kDlssModes; ++index)
         CHECK(ParseDlssMode(DlssModeKey(DlssMode(index))) == DlssMode(index));
-    CHECK(Settings{}.dlssMode == DlssMode::eGame);
+    // gameprofile.6: the feed's own mode is Performance until one is named, and DLAA where an older version wrote "game".
+    CHECK(Settings{}.dlssMode == DlssMode::ePerformance && Settings{}.namedDlssMode == DlssMode::eGame);
+    CHECK(ParseFeedDlssMode(nullptr) == DlssMode::ePerformance && ParseFeedDlssMode(L"") == DlssMode::ePerformance);
+    CHECK(ParseFeedDlssMode(L"nonsense") == DlssMode::ePerformance);
+    CHECK(ParseFeedDlssMode(L"game") == DlssMode::eDlaa && ParseFeedDlssMode(DlssModeKey(DlssMode::eGame)) == DlssMode::eDlaa);
+    for (uint32_t index = 1; index < kDlssModes; ++index)
+        CHECK(ParseFeedDlssMode(DlssModeKey(DlssMode(index))) == DlssMode(index));
     // [SceneFeed] CameraMotion: auto unless asked (unityview.1); each name reads back as its mode. Auto is judged on a
     // frame with the game's own camera, the game's vectors with a fitted one; the others stand as they are.
     CHECK(Settings{}.cameraMotion == CameraMotion::eAuto);
@@ -1877,6 +2499,52 @@ void TestFromSoftScreen()
     CHECK(!fs::FindScreenBlock(single.data(), single.size(), 1920, 1080).found);
     CHECK(fs::PlausibleSize(320, 200) && !fs::PlausibleSize(319, 200) && !fs::PlausibleSize(3840, 0));
     CHECK(Same(fs::ScreenModeName(2), "borderless") && Same(fs::ScreenModeName(1), "full_screen") && Same(fs::ScreenModeName(7), "unknown"));
+
+    // fromsoftres.5: the ask applied (both structs 1280x720) and the player's 3840x2160 put back into both.
+    PutInts(object, 0x6C, {2560, 1440, 1280, 720, 3840, 2160, 1});
+    PutInts(object, 0xD0, {2560, 1440, 1280, 720, 3840, 2160, 1});
+    found = fs::FindScreenBlock(object.data(), object.size(), 1280, 720);
+    fs::ScreenBlock current, wanted;
+    CHECK(found.found && fs::ReadBlock(object.data(), object.size(), 0x6C, current) && fs::ReadBlock(object.data(), object.size(), 0xD0, wanted));
+    fs::PutBack back = fs::PlanPutBack(found, current, wanted, 1, 1280, 720, 3840, 2160);
+    CHECK(back.write && back.currentAt == 0x6C + 8 && back.wantedAt == 0xD0 + 8);
+    CHECK(!fs::PlanPutBack(found, current, wanted, 1, 2560, 1440, 3840, 2160).write);   // another ask than the one held
+    CHECK(!fs::PlanPutBack(found, current, wanted, 1, 1280, 720, 1280, 720).write);     // the player's own size was asked
+    CHECK(!fs::PlanPutBack(found, current, wanted, 2, 1280, 720, 3840, 2160).write);    // another screen mode
+    CHECK(!fs::PlanPutBack(found, current, wanted, 1, 1280, 720, 0, 0).write);          // the player's size not known
+    fs::ScreenBlock changed = wanted;
+    changed.width[1] = 1920;
+    changed.height[1] = 1080;
+    CHECK(!fs::PlanPutBack(found, current, changed, 1, 1280, 720, 3840, 2160).write);   // the player's change still waits
+    fs::Found lone = found;
+    lone.wanted = SIZE_MAX;
+    CHECK(!fs::PlanPutBack(lone, current, wanted, 1, 1280, 720, 3840, 2160).write);     // no twin told apart
+    // An ask for the pair the structs hold needs a difference only while the game renders at another size.
+    CHECK(fs::NeedsDifference(found, 1280, 720, 3840, 2160) && !fs::NeedsDifference(found, 1280, 720, 1280, 720));
+    CHECK(!fs::NeedsDifference(found, 1920, 1080, 3840, 2160) && !fs::NeedsDifference(lone, 1280, 720, 3840, 2160));
+}
+
+// fromsoftres.5: the WM_SIZE a fullscreen game is owed after a ResizeTarget the display did not follow.
+void TestSizeNotice()
+{
+    SizeNotice notice;
+    CHECK(!notice.Due(3840, 2160, 3840, 2160, false, 1000));    // the buffers have it
+    CHECK(!notice.Due(1280, 720, 3840, 2160, true, 1000));      // the window changed: its own message comes
+    CHECK(!notice.Due(0, 0, 3840, 2160, false, 1000));
+    CHECK(notice.Due(1280, 720, 3840, 2160, false, 1000));
+    CHECK(!notice.Due(1280, 720, 3840, 2160, false, 1200));     // the engine's second ResizeTarget for the same size
+    CHECK(!notice.Due(1280, 720, 1280, 720, false, 1400));      // taken: told anew the next time
+    CHECK(notice.Due(3840, 2160, 1280, 720, false, 1500));      // and back
+    CHECK(notice.Due(2560, 1440, 3840, 2160, false, 1600));     // another size at once
+    // A game that never follows and asks again from its handler: three times, a second apart, then no more.
+    CHECK(!notice.Due(2560, 1440, 3840, 2160, false, 2599) && notice.Due(2560, 1440, 3840, 2160, false, 2600));
+    CHECK(notice.Due(2560, 1440, 3840, 2160, false, 3600) && !notice.Due(2560, 1440, 3840, 2160, false, 9600));
+    CHECK(notice.Due(1920, 1080, 3840, 2160, false, 9700));
+    // Buffers of another size leave it as it is; of the size told, it is told again at once when it is lost and asked for.
+    notice.Followed(2560, 1440);
+    CHECK(!notice.Due(1920, 1080, 3840, 2160, false, 9800));
+    notice.Followed(1920, 1080);
+    CHECK(notice.Due(1920, 1080, 3840, 2160, false, 9900));
 }
 
 // fromsoftres.2: the engine's window class found by its RTTI where MSVC puts it: the type descriptor (with the name) in
@@ -2884,6 +3552,35 @@ void TestSceneRegion()
     CHECK(!RegionOf(0.0f, 0.0f, 32.0f, 18.0f, 3840, 2160).part);
     CHECK(!RegionOf(0.0f, 0.0f, 0.0f, 0.0f, 3840, 2160).part);
     CHECK(!RegionOf(0.0f, 0.0f, std::nanf(""), 1440.0f, 3840, 2160).part);
+    // V1.8.1, Unreal Engine 5 at 67 % of 2560x1440: a view of 1716x965 in targets rounded up to 1716x968. DirectX 12 only
+    // (`uniqueWindow`); a whole target, and one eight rows larger, are none.
+    region = RegionOf(0,0,1716,965,1716,968,true);
+    CHECK(region.part && !region.x && !region.y && region.width == 1716 && region.height == 965);
+    CHECK(!RegionOf(0,0,1716,965,1716,968).part && !RegionOf(0,0,1716,968,1716,968,true).part && !RegionOf(0,0,1716,960,1716,968,true).part);
+    SceneRegion window{};
+    CHECK(WindowVotes::Decode(WindowVotes::Pack(0,0,1716,965),1716,968,window) && window.part && window.height == 965);
+    CHECK(WindowVotes::Decode(WindowVotes::Pack(0,0,1716,968),1716,968,window) && !window.part);
+    CHECK(!WindowVotes::Decode(0,1716,968,window) && !WindowVotes::Decode(WindowVotes::Pack(0,0,1716,900),1716,968,window));
+    // The view's size from Unreal Engine's view buffer.
+    {
+        float buffer[64]{};
+        const auto row = [&](int at, float x, float y, float z, float w) {
+            buffer[at * 4] = x; buffer[at * 4 + 1] = y; buffer[at * 4 + 2] = z; buffer[at * 4 + 3] = w;
+        };
+        row(3, 1716, 965, 1.0f / 1716, 1.0f / 965);   // another buffer's size, with no targets after it
+        CHECK(!UnrealViewRegion(buffer, 64, 1716, 968, region));
+        row(8, 0, 0, 0, 0);
+        row(9, 1716, 965, 1.0f / 1716, 1.0f / 965);
+        row(11, 1716, 968, 1.0f / 1716, 1.0f / 968);
+        CHECK(UnrealViewRegion(buffer, 64, 1716, 968, region) && region.part && region.width == 1716 && region.height == 965 && !region.x && !region.y);
+        CHECK(!UnrealViewRegion(buffer, 64, 2560, 1440, region) && !UnrealViewRegion(buffer, 44, 1716, 968, region)
+            && !UnrealViewRegion(nullptr, 64, 1716, 968, region));
+        row(8, 4, 8, 0, 0);
+        CHECK(!UnrealViewRegion(buffer, 64, 1716, 968, region));   // it would leave the targets
+        row(8, 0, 0, 0, 0);
+        row(9, 1716, 968, 1.0f / 1716, 1.0f / 968);
+        CHECK(UnrealViewRegion(buffer, 64, 1716, 968, region) && !region.part && region.width == 1716 && region.height == 968);
+    }
     // An upsampling pass of 8x8 groups covers 3840x2160 (480x270 groups); one over the scene's part does not, nor
     // one of 16x16 groups or one whose groups are not known.
     CHECK(CoversImage(480, 270, 3840, 2160));
@@ -2955,6 +3652,18 @@ void TestConsoleVariables()
     std::memcpy(object + 48, &value, 4);
     std::memcpy(object + 52, &value, 4);
     CHECK(ValuePairOffset(object, sizeof(object), 24, 1.0f, 400.0f) == 48);
+    {
+        const auto setting = [](float wanted) {
+            uint32_t bits = 0;
+            float read = 0.0f;
+            std::memcpy(&bits, &wanted, sizeof(bits));
+            return SettingNumber(bits, read) && read == wanted;
+        };
+        CHECK(setting(67.0f) && setting(100.0f) && setting(1.0f) && setting(66.666667f) && setting(58.823f) && setting(0.5f) && setting(400.0f));
+        CHECK(!setting(0.0f) && !setting(-1.0f) && !setting(1e6f) && !setting(48.564705f) && !setting(std::nanf("")));
+        float read = 0.0f;
+        CHECK(!SettingNumber(0x00620061u, read) && !SettingNumber(0x000001F3u, read));   // text, and half an address
+    }
     std::memcpy(object + 72, &value, 4);
     std::memcpy(object + 76, &value, 4);
     CHECK(ValuePairOffset(object, sizeof(object), 24, 1.0f, 400.0f) == -1); // ambiguous
@@ -3014,6 +3723,27 @@ void TestConsoleVariables()
     entry.capacity = 19;
     entry.object = 0x2A0000004561ull;
     CHECK(!ConsoleEntryOf(entry, 0x2A0000001230ull, 19));
+    // indiefix.2: the game's static record of a variable names the object and, inside it, the value.
+    CHECK(ConsoleRecordOffset(0x2A0000004560ull, 0x2A0000004560ull + 72, 24, 512) == 72);
+    CHECK(ConsoleRecordOffset(0x2A0000004560ull, 0x2A0000004560ull + 236, 24, 512) == 236);
+    CHECK(ConsoleRecordOffset(0x2A0000004560ull, 0x2A0000004560ull + 504, 24, 512) == 504);
+    CHECK(ConsoleRecordOffset(0x2A0000004560ull, 0x2A0000004560ull + 508, 24, 512) == -1);
+    CHECK(ConsoleRecordOffset(0x2A0000004560ull, 0x2A0000004560ull + 8, 24, 512) == -1);    // its help text
+    CHECK(ConsoleRecordOffset(0x2A0000004560ull, 0x2A0000004560ull + 73, 24, 512) == -1);
+    CHECK(ConsoleRecordOffset(0x2A0000004560ull, 0x7FF612345678ull, 24, 512) == -1);        // the next static's vtable
+    CHECK(ConsoleRecordOffset(0x2A0000004560ull, 0, 24, 512) == -1 && ConsoleRecordOffset(0, 72, 24, 512) == -1);
+    uint32_t bits = 1;
+    CHECK(SamePairAt(object, sizeof(object), 80, bits) && !bits);                            // 0 is a value there
+    CHECK(!SamePairAt(object, sizeof(object), 48, bits) && !SamePairAt(object, sizeof(object), 92, bits));
+    CHECK(!SamePairAt(object, sizeof(object), 81, bits) && !SamePairAt(nullptr, 96, 48, bits));
+    const auto percentage = [](float wanted) {
+        uint32_t raw = 0;
+        float read = 1.0f;
+        std::memcpy(&raw, &wanted, sizeof(raw));
+        return PercentageValue(raw, read);
+    };
+    CHECK(percentage(0.0f) && percentage(-1.0f) && percentage(66.667f) && percentage(400.0f));
+    CHECK(!percentage(1e6f) && !percentage(-1e6f) && !percentage(std::nanf("")));
 }
 
 void TestComputeEffects()
@@ -3101,6 +3831,21 @@ void TestComputeEffects()
         CHECK(JudgeComputeEffect(reads, 3, huge, 1, sw, sh).effect == GameEffect::eNone);
         CHECK(ShapedLike(3840, 2160, 1920, 1080) && ShapedLike(1920, 1080, 1920, 1080) && ShapedLike(3840, 2160, 2560, 1440));
         CHECK(!ShapedLike(1280, 720, 1920, 1080) && !ShapedLike(3840, 1600, 1920, 1080) && !ShapedLike(3840, 2160, 0, 0));
+        // V1.8.1: the scene's size rounded up to whole blocks (67 % of 2560x1440, 1716x965 in 1716x968), and Abiotic Factor's
+        // pass at it: an R11G11B10 picture and an R16G16B16A16 history and output at the window's size.
+        CHECK(ShapedLike(2560, 1440, 1716, 968) && !ShapedLike(2560, 1600, 1716, 968) && !ShapedLike(2560, 1400, 1716, 968));
+        EffectRead blockVectors = Read(3, 1716, 968, DXGI_FORMAT_R16G16B16A16_UNORM, true);
+        blockVectors.vectors = true;
+        EffectRead blockPicture = Read(1, 1716, 968, DXGI_FORMAT_R11G11B10_FLOAT, true);
+        blockPicture.order = 7;
+        const EffectRead blocks[] = {blockPicture, Read(2, 1716, 968, DXGI_FORMAT_R32G8X24_TYPELESS, true),
+            blockVectors, Read(4, 2560, 1440, DXGI_FORMAT_R16G16B16A16_FLOAT, false, true)};
+        const EffectWrite shown[] = {Write(5, 2560, 1440, DXGI_FORMAT_R16G16B16A16_FLOAT)};
+        const EffectVerdict judged = JudgeComputeEffect(blocks, 4, shown, 1, 1716, 968);
+        CHECK(judged.effect == GameEffect::eTemporalAa && judged.picture == 0 && judged.pictures == 1 && judged.histories == 1);
+        const bool wholeOutput[] = {true};
+        const TaaOutputs placed = PlaceTaaOutputs(blocks[0], shown, wholeOutput, 1, 320, 180);
+        CHECK(placed.dlss == 0 && !placed.takes && !placed.others);
     }
     // No picture of this frame: a pass that only reads last frame's (a history copy).
     {
@@ -3543,6 +4288,79 @@ void TestGeneratorLens()
     }
 }
 
+// taatone.1: what an anti-aliasing pass writes into a float image of the 8-bit picture it reads.
+void TestPassTone()
+{
+    const DXGI_FORMAT floats = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    CHECK(TypedColour(DXGI_FORMAT_R8G8B8A8_TYPELESS) == DXGI_FORMAT_R8G8B8A8_UNORM);
+    CHECK(TypedColour(DXGI_FORMAT_B8G8R8A8_TYPELESS) == DXGI_FORMAT_B8G8R8A8_UNORM);
+    CHECK(TypedColour(DXGI_FORMAT_R10G10B10A2_TYPELESS) == DXGI_FORMAT_R10G10B10A2_UNORM);
+    CHECK(TypedColour(floats) == floats && TypedColour(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB) == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+    CHECK(ToneOutput(DXGI_FORMAT_R8G8B8A8_TYPELESS, floats) && ToneOutput(DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, floats)
+        && ToneOutput(DXGI_FORMAT_B8G8R8A8_UNORM, floats));
+    CHECK(!ToneOutput(DXGI_FORMAT_R11G11B10_FLOAT, floats) && !ToneOutput(floats, floats)
+        && !ToneOutput(DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM)
+        && !ToneOutput(DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R11G11B10_FLOAT) && !ToneOutput(DXGI_FORMAT_R16G16_FLOAT, floats));
+    CHECK(SrgbDecode(0.0f) == 0.0f && SrgbDecode(-1.0f) == 0.0f && std::fabs(SrgbDecode(1.0f) - 1.0f) < 1e-6f);
+    CHECK(std::fabs(SrgbDecode(0.5f) - 0.21404f) < 1e-4f && std::fabs(SrgbDecode(0.04f) - 0.04f / 12.92f) < 1e-6f);
+
+    // A frame from dark to bright, what is written there made by `write` from a square's two values.
+    const auto read = [](float from, float to, auto&& write) {
+        ToneTile tiles[kToneTiles];
+        for (uint32_t index = 0; index < kToneTiles; ++index) {
+            ToneTile& tile = tiles[index];
+            tile.plain = from + (to - from) * float(index) / float(kToneTiles - 1);
+            tile.decoded = SrgbDecode(tile.plain);
+            tile.written = write(tile.plain, tile.decoded, index);
+        }
+        return ReadPassTone(tiles, kToneTiles);
+    };
+    const auto noise = [](uint32_t index) { return (float(index * 37 % 11) - 5.0f) / 5.0f * 0.01f; };
+    const ToneRead plain = read(0.05f, 0.95f, [&](float p, float, uint32_t i) { return p + noise(i); });
+    CHECK(plain.tone == PassTone::ePlain && plain.plain < 0.15f && plain.decoded > 0.8f && plain.tiles > 40);
+    const ToneRead decoded = read(0.05f, 0.95f, [&](float, float d, uint32_t i) { return d + noise(i); });
+    CHECK(decoded.tone == PassTone::eDecoded && decoded.decoded < 0.15f && decoded.plain > 0.8f);
+    // A third of the frame was moved through.
+    CHECK(read(0.1f, 0.9f, [](float p, float d, uint32_t i) { return i % 3 ? d : p * 0.5f; }).tone == PassTone::eDecoded);
+    // Neither: darkened (over the middle tones too, where that is nearest to sRGB), brightened, exposed past white, halfway.
+    CHECK(read(0.1f, 0.9f, [](float p, float, uint32_t) { return p * 0.5f; }).tone == PassTone::eOther);
+    CHECK(read(0.35f, 0.65f, [](float p, float, uint32_t) { return p * 0.5f; }).tone == PassTone::eOther);
+    CHECK(read(0.1f, 0.9f, [](float p, float, uint32_t) { return std::sqrt(p); }).tone == PassTone::eOther);
+    CHECK(read(0.1f, 0.9f, [](float p, float, uint32_t) { return p * 3.0f + 1.0f; }).tone == PassTone::eOther);
+    CHECK(read(0.1f, 0.9f, [](float p, float d, uint32_t) { return (p + d) * 0.5f; }).tone == PassTone::eOther);
+    // Nothing to tell from: black, white, one brightness, no numbers, no squares.
+    CHECK(read(0.0f, 0.02f, [](float p, float, uint32_t) { return p; }).tone == PassTone::eUnknown);
+    CHECK(read(0.99f, 1.0f, [](float p, float, uint32_t) { return p; }).tone == PassTone::eUnknown);
+    CHECK(read(0.5f, 0.55f, [](float, float d, uint32_t) { return d; }).tone == PassTone::eUnknown);
+    CHECK(read(0.1f, 0.9f, [](float, float, uint32_t) { return std::nanf(""); }).tone == PassTone::eUnknown);
+    CHECK(ReadPassTone(nullptr, kToneTiles).tone == PassTone::eUnknown);
+
+    // Settled by three that agree in a row; those that tell nothing do not count either way.
+    PassToneProof proof;
+    ToneRead none;
+    CHECK(proof.Tone() == PassTone::eUnknown && !proof.Known() && proof.FramesToNext() == 1);
+    proof.Add(decoded);
+    proof.Add(none);
+    proof.Add(decoded);
+    CHECK(!proof.Known());
+    proof.Add(plain);
+    proof.Add(decoded);
+    proof.Add(decoded);
+    CHECK(!proof.Known());
+    proof.Add(decoded);
+    CHECK(proof.Known() && proof.Tone() == PassTone::eDecoded && proof.Last().tone == PassTone::eDecoded);
+    PassToneProof dark;
+    for (uint32_t i = 0; i < PassToneProof::kToneQuick; ++i) dark.Add(none);
+    CHECK(dark.Tone() == PassTone::eUnknown && dark.FramesToNext() == PassToneProof::kToneLater);
+    // Neither keeps the game's pass, is looked at more rarely after a while, and can still turn out otherwise.
+    PassToneProof other;
+    const ToneRead neither = read(0.1f, 0.9f, [](float p, float, uint32_t) { return p * 0.5f; });
+    for (uint32_t i = 0; i < PassToneProof::kToneQuick; ++i) other.Add(neither);
+    CHECK(other.Tone() == PassTone::eOther && !other.Known() && other.FramesToNext() == PassToneProof::kToneSlow);
+    for (uint32_t i = 0; i < PassToneProof::kToneAgree; ++i) other.Add(plain);
+    CHECK(other.Known() && other.Tone() == PassTone::ePlain);
+}
+
 // d3d12taa.1: what a DirectX 12 anti-aliasing pass's outputs take, and how much of a constant buffer can be read.
 void TestTaaOutputs()
 {
@@ -3568,12 +4386,18 @@ void TestTaaOutputs()
         const TaaOutputs placed = PlaceTaaOutputs(picture, outputs, whole, 2, 240, 135);
         CHECK(placed.takes == 2u && placed.dlss == 1 && placed.others == 1);
     }
-    // An output of another family, or a mip of a texture, takes nothing.
+    // An output of another family does not take the picture, but DLSS's image where DLSS writes its format (V1.8.1). One in a
+    // format it does not write, or a mip of a texture, takes nothing.
     {
         const EffectWrite outputs[] = {Write(2, 1920, 1080, packed)};
         const bool whole[] = {true};
         const TaaOutputs placed = PlaceTaaOutputs(picture, outputs, whole, 1, 240, 135);
-        CHECK(placed.takes == 0 && placed.dlss < 0 && placed.others == 1);
+        CHECK(placed.takes == 0 && placed.dlss == 0 && placed.others == 0);
+        CHECK(PlaceTaaOutputs(picture, outputs, whole, 1, 120, 135).dlss < 0);
+        const EffectWrite other[] = {Write(2, 1920, 1080, DXGI_FORMAT_R9G9B9E5_SHAREDEXP)};
+        const TaaOutputs none = PlaceTaaOutputs(picture, other, whole, 1, 240, 135);
+        CHECK(none.takes == 0 && none.dlss < 0 && none.others == 1);
+        CHECK(DlssWrites(half4) && DlssWrites(packed) && !DlssWrites(DXGI_FORMAT_B8G8R8A8_UNORM) && !DlssWrites(DXGI_FORMAT_R16G16B16A16_TYPELESS));
         const bool part[] = {false};
         const EffectWrite same[] = {Write(2, 1920, 1080, half4)};
         const TaaOutputs mip = PlaceTaaOutputs(picture, same, part, 1, 240, 135);
@@ -3650,6 +4474,256 @@ std::vector<float> UnrealViewRows(float pixelsX, float pixelsY, float shift = 0.
     values[122 * 4 + 2] = 1.0f / w;
     values[122 * 4 + 3] = 1.0f / h;
     return values;
+}
+
+// V1.8.1: a depth that keeps going away is left out until it stays; short gaps are none of its business.
+void TestKeptTaa()
+{
+    KeptTaa kept;
+    for (uint32_t i = 1; i < KeptTaa::kFrames; ++i) CHECK(!kept.Update(true, 1716, 965) && !kept.over);
+    CHECK(kept.Update(true, 1716, 965) && kept.over);
+    CHECK(!kept.Update(false, 1716, 965) && !kept.Update(true, 0, 0) && kept.over);   // a frame without the depth says nothing
+    CHECK(kept.Update(true, 2560, 1440) && !kept.over);                               // the scene's size changed: it waits again
+    for (uint32_t i = 2; i < KeptTaa::kFrames; ++i) kept.Update(true, 2560, 1440);
+    CHECK(!kept.over);
+    kept.Taken();
+    CHECK(!kept.Update(true, 2560, 1440) && !kept.over && kept.frames == 1);
+    // The pass is gone (the game's setting, or URP's switched off for it): the way out goes with it, but not for a gap.
+    for (uint32_t i = 0; i < KeptTaa::kFrames; ++i) kept.Update(true, 2560, 1440);
+    CHECK(kept.over);
+    for (uint32_t i = 1; i < KeptTaa::kGone; ++i) kept.Unseen();
+    CHECK(kept.over && !kept.Update(false, 2560, 1440) && kept.over);
+    for (uint32_t i = 1; i < KeptTaa::kGone; ++i) kept.Unseen();
+    CHECK(kept.over);
+    kept.Unseen();
+    CHECK(!kept.over && !kept.frames);
+}
+
+// indiefix.2: scene targets drawn in turns.
+void TestDepthTurns()
+{
+    constexpr uint64_t a = 6, b = 9, c = 14, other = 3;
+    constexpr uint32_t learned = DepthTurns::kHistory + DepthTurns::kProof;
+    DepthTurns turns;
+    const auto frame = [&](uint64_t key, uint32_t draws = 760) {
+        const DepthUse uses[] = {{key, draws}, {other, 5}};
+        return turns.Update(uses, 2);
+    };
+    for (uint32_t i = 0; i < 100; ++i) CHECK(frame(a) == 0);   // one target: the picker's business
+    turns = {};
+    uint64_t next = 0;
+    for (uint32_t i = 0; i < learned + 40; ++i) {
+        const uint64_t now = i & 1 ? b : a;
+        CHECK(!next || next == now);
+        next = frame(now);
+        CHECK(i + 1 < learned ? next == 0 || i + 1 >= DepthTurns::kHistory : next != 0);
+    }
+    CHECK(frame(a, 3) == 0);                                    // a menu, a loading screen: not sure any more
+    CHECK(frame(b) == 0);
+    turns = {};
+    next = 0;
+    const uint64_t three[] = {a, b, c};
+    for (uint32_t i = 0; i < learned + 30; ++i) {
+        CHECK(!next || next == three[i % 3]);
+        next = frame(three[i % 3]);
+    }
+    CHECK(next == three[(learned + 30) % 3]);
+    // The depth pass and the colours of one scene: both drawn into in every frame, now the one busier, now the other.
+    turns = {};
+    for (uint32_t i = 0; i < 100; ++i) {
+        const DepthUse uses[] = {{a, i & 1 ? 700u : 800u}, {b, i & 1 ? 800u : 700u}};
+        CHECK(turns.Update(uses, 2) == 0);
+    }
+    CHECK(DepthTurns{}.Update(nullptr, 0) == 0);
+
+    // depthturns.1 (GitHub 254): four in turns, one draw a frame into the target of two frames before, and a preferred
+    // target. `resting`: the draws that one gets. The frames foreseen right, or none foreseen: 0.
+    const auto follow = [&](uint32_t most, uint32_t resting, uint64_t preferred, uint32_t preferredDraws) {
+        const uint64_t keys[] = {431, 437, 436, 435, 440, 441, 442, 443};
+        DepthTurns taken;
+        uint64_t foreseen = 0;
+        uint32_t right = 0;
+        for (uint32_t i = 0; i + 1 < learned + 60; ++i) {     // the first one foreseen is number learned - 1
+            const uint64_t now = keys[i % most];
+            CHECK(!foreseen || foreseen == now);
+            right += foreseen == now;
+            const DepthUse uses[] = {{other, 5}, {keys[(i + most - 2) % most], resting}, {now, 104}, {preferred, preferredDraws}};
+            foreseen = taken.Update(uses, preferredDraws ? 4 : 3, preferred);
+            CHECK(taken.Turns() == (foreseen ? most : 0u));
+        }
+        return right;
+    };
+    static_assert(DepthTurns::kMost == 6);
+    for (uint32_t most = 3; most <= DepthTurns::kMost; ++most) CHECK(follow(most, 1, 0, 0) == 60);
+    CHECK(follow(DepthTurns::kMost + 1, 1, 0, 0) == 0);          // more than are followed
+    CHECK(follow(4, kDepthDesertedDraws - 1, 0, 0) == 60);
+    CHECK(follow(4, kDepthDesertedDraws, 0, 0) == 0);            // that many are a scene's
+    // The scene graph's own answer: outside the turns and drawn into, it is the scene's; one of the turns changes nothing.
+    CHECK(follow(4, 1, 900, 60) == 0);
+    CHECK(follow(4, 1, 900, 0) == 60);
+    CHECK(follow(4, 1, 436, 0) == 60);
+    // A small scene: a target with half its draws or more is no resting one, however few those are.
+    turns = {};
+    for (uint32_t i = 0; i < 100; ++i) {
+        const DepthUse uses[] = {{i & 1 ? b : a, 20}, {i & 1 ? a : b, 10}};
+        CHECK(turns.Update(uses, 2) == 0);
+    }
+    // The picker alone, on the same four: the right one at most every third frame. DLSS starts on a run of good frames.
+    DepthPicker alone;
+    uint32_t met = 0, run = 0, longest = 0;
+    for (uint32_t i = 0; i < 300; ++i) {
+        const DepthUse uses[] = {{431 + i % 4, 104}};
+        const bool good = alone.Update(uses, 1) == uses[0].key;
+        met += good;
+        run = good ? run + 1 : 0;
+        longest = (std::max)(longest, run);
+    }
+    CHECK(met == 100 && longest == 1);
+}
+
+// indiefix.2: a URP game's scene at a size of the game's own (Grunn: 1535x863 in a 2560x1440 window).
+void TestOwnScene()
+{
+    OwnScene own;
+    const auto run = [&](bool verified, uint32_t wantW, uint32_t wantH, uint32_t w, uint32_t h, uint32_t frames) {
+        for (uint32_t i = 0; i < frames; ++i) own.Update(true, verified, wantW, wantH, w, h, 2560, 1440);
+    };
+    run(true, 1706, 960, 1706, 960, 1000);                       // a game that follows the pipeline's scale
+    CHECK(!own.on);
+    run(false, 0, 0, 1023, 575, 1000);                           // nothing read back yet: says nothing
+    CHECK(!own.on);
+    run(true, 1706, 960, 1023, 575, OwnScene::kMismatches - 1);
+    CHECK(!own.on);
+    run(true, 1706, 960, 1706, 960, 1);                          // it only took a while
+    run(true, 1706, 960, 1023, 575, OwnScene::kMismatches);
+    CHECK(own.on && !own.Ready());
+    run(false, 0, 0, 1023, 575, 5);                              // our scale is on its way out
+    run(false, 0, 0, 1535, 863, OwnScene::kSteady - 1);
+    CHECK(!own.Ready());
+    run(false, 0, 0, 0, 0, 10);                                  // frames without the depth say nothing
+    run(false, 0, 0, 1535, 863, 1);
+    CHECK(own.Ready() && own.width == 1535 && own.height == 863);
+    run(false, 0, 0, 1280, 960, OwnScene::kSteady);
+    CHECK(own.on && !own.Ready());                               // not the window's shape
+    run(false, 0, 0, 640, 360, OwnScene::kSteady);
+    CHECK(own.on && !own.Ready());                               // less than a third
+    run(false, 0, 0, 2560, 1440, OwnScene::kSteady + 1);
+    CHECK(!own.on);                                              // its own setting reached the window's size
+    run(true, 2560, 1440, 1535, 863, OwnScene::kMismatches);     // DLAA: the scale is 1 and the scene still smaller
+    CHECK(own.on);
+    own.Update(true, true, 1280, 720, 1535, 863, 1920, 1080);
+    CHECK(!own.on);                                              // another window
+    own.on = true;
+    own.Update(false, false, 0, 0, 1535, 863, 1920, 1080);
+    CHECK(!own.on);                                              // DLSS off
+}
+
+void TestDepthSteady()
+{
+    DepthSteady depth;
+    const auto run = [&](bool fresh, uint32_t frames) {
+        bool used = false;
+        for (uint32_t i = 0; i < frames; ++i) used = depth.Update(fresh);
+        return used;
+    };
+    CHECK(!run(false, 1000) && !depth.held);               // a game that has none: nothing to hold
+    for (int i = 0; i < 100; ++i) {
+        CHECK(!run(false, kDlssHoldFrames));               // DLSS rides through these
+        CHECK(run(true, 3) && !depth.held);
+    }
+    for (uint32_t gap = 1; gap < DepthSteady::kGaps; ++gap) {
+        CHECK(!run(false, kDlssHoldFrames + 1));
+        CHECK(run(true, 10) && !depth.held);
+    }
+    CHECK(!run(false, kDlssHoldFrames + 1) && depth.held);
+    CHECK(!run(true, DepthSteady::kCalm - 1) && depth.held);
+    CHECK(!run(false, 1) && !run(true, DepthSteady::kCalm - 1) && depth.held);   // a break starts the wait over
+    CHECK(run(true, 1) && !depth.held);
+    // Gaps far apart (loading screens) never add up.
+    for (int i = 0; i < 8; ++i) CHECK(!run(false, 60) && run(true, DepthSteady::kWindow) && !depth.held);
+}
+
+// V1.8.1: when a DirectX 12 Unreal game's screen percentage is set, and when it is given back.
+void TestUnrealScale()
+{
+    CHECK(ScreenPercentageFits(100.0f, 2560, 2560) && ScreenPercentageFits(66.7f, 1707, 2560) && ScreenPercentageFits(50.0f, 1280, 2560));
+    CHECK(!ScreenPercentageFits(1.0f, 2560, 2560) && !ScreenPercentageFits(100.0f, 1707, 2560) && !ScreenPercentageFits(0.0f, 2560, 2560));
+    CHECK(!ScreenPercentageFits(100.0f, 0, 2560) && !ScreenPercentageFits(100.0f, 2560, 0));
+
+    UnrealScale scale;
+    constexpr uint32_t taken = UnrealScale::kTaken, hold = UnrealScale::kHold;
+    CHECK(!scale.Update(true, true, 100, 100, taken - 1));        // DLSS not on the pass for long enough
+    CHECK(!scale.Update(true, false, 100, 100, taken));           // the value is not what the scene renders at
+    CHECK(!scale.Update(true, true, 100, 97, taken));             // nor lately
+    CHECK(scale.Update(true, true, 100, 100, taken) && scale.attempts == 1);
+    CHECK(scale.Update(true, false, 100 + hold, 100, 0));         // held while the pass is found again at the new size
+    CHECK(scale.Update(true, false, 101 + hold, 90 + hold, 1));   // DLSS is back
+    CHECK(!scale.Update(true, false, 91 + 2 * hold, 90 + hold, 1));   // gone for good: the game's own size
+    for (uint32_t attempt = 2; attempt <= UnrealScale::kAttempts; ++attempt) {
+        const uint64_t frame = 1000 * attempt;
+        CHECK(scale.Update(true, true, frame, frame, taken) && scale.attempts == attempt);
+        CHECK(!scale.Update(true, true, frame + hold + 1, frame, 0));
+    }
+    CHECK(!scale.Update(true, true, 9000, 9000, taken));          // enough tries
+    CHECK(!scale.Update(false, true, 9001, 9001, taken));         // another choice in the menu starts over
+    CHECK(scale.Update(true, true, 9002, 9002, taken) && scale.attempts == 1);
+}
+
+// unrealup.1: a DirectX 12 Unreal game below 100 % without temporal upsampling (Grounded, 77 %).
+void TestUnrealUpsample()
+{
+    // The pass works at the scene's size: 1480x832 textures for a 1478x831 view, or the view's size itself.
+    CHECK(TaaAtSceneSize(1480, 832, 1480, 832, 1920, 1080) && TaaAtSceneSize(1478, 831, 1480, 832, 1920, 1080));
+    // It writes the window's size, the game renders at 100 %, or its output is something else's.
+    CHECK(!TaaAtSceneSize(1480, 832, 1920, 1080, 1920, 1080) && !TaaAtSceneSize(1920, 1080, 1920, 1080, 1920, 1080));
+    CHECK(!TaaAtSceneSize(1480, 832, 1504, 846, 1920, 1080) && !TaaAtSceneSize(1480, 832, 740, 416, 1920, 1080));
+    CHECK(!TaaAtSceneSize(0, 0, 0, 0, 1920, 1080) && !TaaAtSceneSize(1480, 832, 1480, 832, 0, 0));
+    CHECK(ScreenPercentageFits(77.0f, 1480, 1920) && ScreenPercentageFits(77.0f, 1478, 1920) && !ScreenPercentageFits(100.0f, 1480, 1920));
+
+    constexpr uint32_t seen = UnrealUpsample::kSeen, missed = UnrealUpsample::kMissed;
+    static_assert(missed > UnrealScale::kHold);
+    const auto frames = [](UnrealUpsample& state, uint32_t count, bool scene, bool atSceneSize) {
+        for (uint32_t i = 0; i < count; ++i) state.Frame(scene, atSceneSize);
+    };
+    UnrealUpsample up;
+    frames(up, seen - 1, true, true);
+    CHECK(!up.Update(true, true));                       // not seen for long enough
+    frames(up, 100, false, false);                       // a loading screen changes nothing
+    CHECK(!up.Update(true, true));
+    frames(up, 1, true, true);
+    CHECK(!up.Update(true, false));                      // the value found is not what the scene renders at
+    CHECK(up.Update(true, true) && up.attempts == 1);
+    // The new pass has to be found: held, whatever the menus and loading screens in between.
+    frames(up, missed - 1, true, false);
+    frames(up, 5000, false, false);
+    CHECK(up.Update(true, true));
+    up.Taken();
+    frames(up, missed - 1, true, false);                 // DLSS had it: the count started over
+    CHECK(up.Update(true, false));
+    frames(up, 1, true, false);
+    CHECK(!up.Update(true, true));                       // lost for good: the game's own setting
+    // A few tries, each after the pass was seen at the scene's size again.
+    for (uint32_t attempt = 2; attempt <= UnrealUpsample::kAttempts; ++attempt) {
+        CHECK(!up.Update(true, true));
+        frames(up, seen, true, true);
+        CHECK(up.Update(true, true) && up.attempts == attempt);
+        frames(up, missed, true, true);
+        CHECK(!up.Update(true, true));
+    }
+    frames(up, 1000, true, true);
+    CHECK(!up.Update(true, true));                       // enough tries
+    CHECK(!up.Update(false, true) && up.attempts == 0);  // DLSS switched off and on starts over
+    frames(up, seen, true, true);
+    CHECK(up.Update(true, true) && up.attempts == 1);
+    // Kept for a while, the tries start over: a scene hours later is not judged by the first.
+    for (uint32_t i = 0; i < UnrealUpsample::kSteady; ++i) up.Taken();
+    CHECK(up.Update(true, true) && up.on && up.attempts == 0);
+    // A scene at the window's size in between: seen in a row only.
+    UnrealUpsample broken;
+    frames(broken, seen - 1, true, true);
+    frames(broken, 1, true, false);
+    frames(broken, seen - 1, true, true);
+    CHECK(!broken.Update(true, true));
 }
 
 void TestUnrealView()
@@ -4204,6 +5278,95 @@ void TestCameraTrust()
     }
 }
 
+// picturetrust.1: in a game that writes no vectors the world's picture alone votes on the game's camera.
+void TestPictureTrust()
+{
+    constexpr uint64_t texels = 100000;
+    // Shift At Midnight (22 Dec): a camera whose motion fits the picture several times worse than none. Out at the 60th
+    // vote, checked again after 600 frames.
+    {
+        CameraTrust trust;
+        const CameraPicture world{9000, 18000, 90000};
+        uint64_t frame = 1;
+        for (; frame < 60; ++frame)
+            CHECK(!trust.Add(frame, 1, true, texels, 0, 0, 0, false, world));
+        CHECK(trust.Add(frame, 1, true, texels, 0, 0, 0, false, world));
+        CHECK(!trust.Trusted(frame + 599) && trust.Trusted(frame + 600) && trust.distrusts == 1 && trust.lastAlone);
+        CHECK(Close(trust.lastWorld, 5.0, 1e-9) && trust.lastOff == 0.0);
+    }
+    // A right camera over a moving world is backed, and a few bad frames among many good ones do not put it out.
+    {
+        CameraTrust trust;
+        const CameraPicture good{9000, 36000, 18000}, bad{9000, 18000, 36000};
+        for (uint64_t frame = 1; frame <= 600; ++frame)
+            CHECK(!trust.Add(frame, 1, true, texels, 0, 0, 0, true, frame % 5 ? good : bad));
+        CHECK(trust.Trusted(601) && trust.allFor == 480 && trust.allAgainst == 120 && trust.distrusts == 0);
+    }
+    // Level with standing still (grain, a flickering lamp), a still picture, too few places, or no picture to judge by:
+    // no vote.
+    {
+        CameraTrust trust;
+        for (uint64_t frame = 1; frame <= 200; ++frame) {
+            CHECK(!trust.Add(frame, 1, true, texels, 0, 0, 0, true, CameraPicture{9000, 45000, 54000}));
+            CHECK(!trust.Add(frame, 1, true, texels, 0, 0, 0, true, CameraPicture{9000, 0, 0}));
+            CHECK(!trust.Add(frame, 1, true, texels, 0, 0, 0, true, CameraPicture{40, 80, 400}));
+            CHECK(!trust.Add(frame, 1, false, texels, 0, 0, 0, true, CameraPicture{9000, 18000, 90000}));
+        }
+        CHECK(trust.allFor == 0 && trust.allAgainst == 0 && trust.Trusted(201));
+    }
+}
+
+// screenrole.1: which texture is the game's own screen while DLSS upscales at the scene event.
+void TestScreenTexture()
+{
+    // Known after two windows whose stretch read the same texture; an effect's scratch texture bound first is not it.
+    {
+        ScreenTexture screen;
+        CHECK(!screen.Is(7, 2));
+        screen.Shown(7, 2);
+        CHECK(!screen.Is(7, 2));
+        screen.Shown(7, 2);
+        CHECK(screen.Is(7, 2) && !screen.Is(5, 0) && !screen.Is(0, 2));
+        // The texture is what counts, wherever it is bound that frame.
+        CHECK(screen.Is(7, 4));
+        // A window without a stretch: nothing is known any more.
+        screen.Shown(0, 0);
+        CHECK(!screen.Is(7, 2));
+    }
+    // Two textures taking turns: known by their place once the windows agree on that, and by the texture again later.
+    {
+        ScreenTexture screen;
+        for (uint32_t window = 0; window < 8; ++window) {
+            const uint64_t texture = 20 + window % 2;
+            CHECK(screen.Is(texture, 2) == (window >= 2));
+            CHECK(!screen.Is(texture, 0) && !screen.Is(9, 0));
+            screen.Shown(texture, 2);
+        }
+        screen.Shown(21, 2);
+        CHECK(screen.Is(21, 2) && !screen.Is(20, 2));
+    }
+    // Neither the texture nor the place holds: never.
+    {
+        ScreenTexture screen;
+        for (uint32_t window = 0; window < 8; ++window) {
+            CHECK(!screen.Is(40 + window, window));
+            screen.Shown(40 + window, window);
+        }
+    }
+    // A window that lost what the game drew there: left alone for kRestWindows, learning meanwhile.
+    {
+        ScreenTexture screen;
+        screen.Shown(7, 2);
+        screen.Shown(7, 2);
+        screen.Lost();
+        for (uint32_t window = 0; window < ScreenTexture::kRestWindows; ++window) {
+            CHECK(!screen.Is(7, 2));
+            screen.Shown(7, 2);
+        }
+        CHECK(screen.Is(7, 2));
+    }
+}
+
 // layerview.1: [SceneFeed] LayerView, its opacity, and the encoding its colours are written in.
 void TestLayerView()
 {
@@ -4249,10 +5412,25 @@ void TestPrivateRuntime()
     CHECK(!DirectlyIn(nullptr, selected));
     CHECK(PrivateRuntimeFile(L"c:\\game\\mods\\private", selected, exe, L"SL.Interposer.dll"));
     CHECK(PrivateRuntimeFile(selected, selected, exe, L"nvngx_dlssg.dll"));
+    CHECK(PrivateRuntimeFile(selected, selected, exe, L"sl.dlss_g.dll"));
     CHECK(!PrivateRuntimeFile(selected, selected, exe, L"libxess.dll"));
     CHECK(!PrivateRuntimeFile(L"C:\\Game\\Mods\\Private2", selected, exe, L"sl.interposer.dll"));
     CHECK(!PrivateRuntimeFile(L"C:\\Game", L"C:\\Game", exe, L"nvngx_dlssg.dll"));
     CHECK(!PrivateRuntimeFile(L"C:\\Game\\Binaries\\Win64", L"C:\\Game\\Binaries\\Win64", exe, L"sl.interposer.dll"));
+}
+
+// startnote.1: which failed starts the menu reports as such, instead of asking for the Streamline files.
+void TestStartNote()
+{
+    CHECK(StartNoteFor("", "driver_needs_model_0x20") == StartNote::eDriver);   // AC Valhalla, RTX 4070, 617.14
+    CHECK(StartNoteFor("", "driver_needs_model_0x6") == StartNote::eDriver);
+    CHECK(StartNoteFor("", "dlssg_unsupported_0x20") == StartNote::eFailed);
+    CHECK(StartNoteFor(nullptr, "set_device_0x5") == StartNote::eFailed);
+    CHECK(StartNoteFor("game_streamline", "dlssg_unsupported_0x4") == StartNote::eFailed);
+    CHECK(StartNoteFor("", "") == StartNote::eNone);   // not tried
+    CHECK(StartNoteFor("", nullptr) == StartNote::eNone);
+    CHECK(StartNoteFor("missing_sl.common.dll", "") == StartNote::eNone);
+    CHECK(StartNoteFor("missing_nvngx_dlssg.dll", "missing_nvngx_dlssg.dll") == StartNote::eNone);
 }
 
 // optiinput.1: OptiScaler's FG input. The gate's refusals in order, the seat's name, and generation after
@@ -4366,6 +5544,88 @@ void TestGeneratorDepth()
     std::printf("FG depth: 600 alternating frames per convention, no inversion changes, switches and resets checked\n");
 }
 
+// depthmiss.1: SWORN's menu, whose depth is missed on every fifth frame, with DLSS's gate and a camera whose fits come back
+// two frames after they were made, as in its log (of five frames two not running, two without a fit, one with it).
+void TestCameraThroughMiss()
+{
+    constexpr GeneratorDepth::Layout grid{1920, 1080, 0, 0, DXGI_FORMAT_R8G8B8A8_UNORM, false};
+    constexpr DepthDirection stored{true, true};
+    constexpr uint32_t picture = 0x40u | (uint32_t(MotionSource::ePicture) << 1), vectors = 0x40u | (uint32_t(MotionSource::eVelocity) << 1);
+    struct Counts { uint32_t evaluated = 0, resets = 0, asked = 0; };
+    const auto play = [&](bool rule, uint32_t every, uint32_t gap) {
+        Counts counts;
+        GeneratorDepth stream;
+        DlssGate gate;
+        uint32_t last = 0;
+        uint64_t firstFit = 0;       // the oldest fit since the camera last started over
+        bool history = false, before = false;
+        for (uint64_t frame = 1; frame <= 520; ++frame) {
+            const bool depth = frame <= 20 || !every || (frame - 21) % every >= gap;
+            const auto step = stream.Update(frame, grid, false, depth, stored);
+            const uint32_t now = picture | (depth ? 1u : 0u);
+            const bool through = CameraThroughMiss(step, last, now, false, false);
+            if (through && frame > 20) ++counts.asked;
+            const bool missed = rule && through && !depth;
+            if (before && !depth) firstFit = 0;
+            before = missed;
+            if (!(rule && through) && last && last != now) { history = false; firstFit = 0; }
+            last = now;
+            const bool solved = history && !missed;
+            history = true;
+            if (solved && !firstFit) firstFit = frame;
+            DlssInputs in = GoodDlss();
+            in.depth = depth;
+            in.motion = solved && firstFit && frame >= firstFit + 2;
+            const DlssStep answer = gate.Update(in);
+            if (frame > 20) {
+                counts.evaluated += answer.evaluate;
+                counts.resets += answer.reset;
+            }
+        }
+        return counts;
+    };
+    const Counts was = play(false, 5, 1), is = play(true, 5, 1);
+    CHECK(was.evaluated == 100u);
+    CHECK(is.evaluated == 400u && !is.resets);
+    // Two misses in a row, and depth on every frame: DLSS's frames are the same with the rule and without it.
+    CHECK(play(true, 10, 2).evaluated == play(false, 10, 2).evaluated && play(true, 10, 2).resets == play(false, 10, 2).resets);
+    const Counts steady = play(true, 0, 0);
+    CHECK(steady.evaluated == 500u && !steady.resets && !steady.asked);
+
+    // What it takes, one by one: on the missed frame and on the one after it.
+    const auto after = [&](uint32_t gap, bool cut, bool target, uint32_t from, uint32_t to, const GeneratorDepth::Layout& layout) {
+        GeneratorDepth stream;
+        uint64_t frame = 0;
+        for (uint32_t i = 0; i < 4; ++i) stream.Update(++frame, grid, false, true, stored);
+        for (uint32_t i = 1; i <= gap; ++i) {
+            const auto step = stream.Update(++frame, grid, false, false, {});
+            CHECK(step.missed == i);
+            CHECK(CameraThroughMiss(step, i == 1 ? picture | 1u : picture, picture, false, false) == (i == 1));
+        }
+        const auto step = stream.Update(++frame, layout, cut, true, stored);
+        return CameraThroughMiss(step, from, to, cut, target);
+    };
+    auto resized = grid;
+    resized.width /= 2;
+    CHECK(after(1, false, false, picture, picture | 1u, grid));
+    CHECK(!after(2, false, false, picture, picture | 1u, grid));
+    CHECK(!after(1, true, false, picture, picture | 1u, grid));       // a cut
+    CHECK(!after(1, false, true, picture, picture | 1u, grid));       // another depth target
+    CHECK(!after(1, false, false, picture, picture | 1u, resized));   // another size
+    CHECK(!after(1, false, false, vectors, vectors | 1u, grid));      // the game's own vectors
+    CHECK(!after(1, false, false, vectors, picture | 1u, grid));
+    CHECK(!after(1, false, false, picture | 0x80u, picture | 1u, grid));
+    CHECK(!after(1, false, false, 0u, picture | 1u, grid));
+    GeneratorDepth unread;
+    CHECK(!CameraThroughMiss(unread.Update(1, grid, false, false, {}), picture | 1u, picture, false, false));
+
+    // A depth that goes away for one frame at a time is none of DepthSteady's (it counts gaps DLSS cannot ride through).
+    DepthSteady calm;
+    for (uint32_t frame = 0; frame < 600; ++frame) CHECK(calm.Update(frame % 5 != 0) == (frame % 5 != 0));
+    CHECK(!calm.held);
+    std::printf("one missed depth frame in five: DLSS on %u of 500 frames, %u before\n", is.evaluated, was.evaluated);
+}
+
 // Row-major 4 x 4 product, for row vectors.
 void Multiply(const float a[16], const float b[16], double out[16])
 {
@@ -4443,13 +5703,103 @@ void TestCameraMatrix()
     }
 }
 
+// motionkeep.1: the audit of a velocity texture goes on when only the render layout around it changes.
+void TestLayoutMemory()
+{
+    const uint64_t one = ReadingSignature(2, 0xb0ea66676b4ab0baull, DXGI_FORMAT_R32G8X24_TYPELESS, true, false);
+    const uint64_t two = ReadingSignature(2, 0xda4f3b7db0f26921ull, DXGI_FORMAT_R32G8X24_TYPELESS, true, false);
+    const uint64_t route = ReadingSignature(1, 0xb0ea66676b4ab0baull, DXGI_FORMAT_R32G8X24_TYPELESS, true, false);
+    CHECK(one != two && LayoutMemory::Follows(true, one, two) && LayoutMemory::Follows(true, two, one));
+    CHECK(!LayoutMemory::Follows(false, one, two));      // another texture
+    CHECK(!LayoutMemory::Follows(true, one, route));     // another route
+    CHECK(!LayoutMemory::Follows(true, 0, one) && !LayoutMemory::Follows(true, one, 0));
+
+    LayoutMemory memory;
+    memory.Restart(one);
+    CHECK(memory.Has(one) && !memory.Has(two) && !memory.Has(0) && !memory.Recheck(0));
+    // The other layout is new once: compared closely for a while, then the two may take turns.
+    CHECK(memory.Follow(two, 1000) && memory.Recheck(1000) && memory.Recheck(1119) && !memory.Recheck(1120));
+    for (uint64_t frame = 1200; frame < 1260; ++frame)
+        CHECK(!memory.Follow(frame & 1 ? one : two, frame) && !memory.Recheck(frame));
+    CHECK(!memory.Follow(0, 1300));
+    memory.Restart(two);
+    CHECK(!memory.Has(one) && memory.Has(two));
+
+    // Near places are the world once the game's camera was used for long enough; one that is distrusted within a round
+    // of votes never gets there, one distrusted once in a long run does.
+    CHECK(!WorldNear(0, 0) && !WorldNear(59, 0) && WorldNear(60, 0));
+    CHECK(!WorldNear(60, 1) && !WorldNear(240, 4) && WorldNear(700, 1));
+}
+
+// slowspells.1: the buffers the camera is in are learnt, copied alone, and learnt again when it leaves them.
+void TestCameraOwners()
+{
+    CameraOwners owners;
+    // Two buffers in turn, frames without a camera between them: they count for nothing while it learns.
+    uint32_t frames = 0;
+    for (uint32_t frame = 0; !owners.Alone() && frame < 1000; ++frame) {
+        if (frame % 5 == 4) CHECK(!owners.Frame(0));
+        else CHECK(owners.Frame(frame % 2 ? 0x1000 : 0x2000) == (++frames == CameraOwners::kLearnFrames));
+    }
+    CHECK(frames == CameraOwners::kLearnFrames && owners.Alone() && owners.Count() == 2);
+    CHECK(owners.Has(0x1000) && owners.Has(0x2000) && !owners.Has(0x3000) && !owners.Has(0));
+    CHECK(owners.Owner(0) && owners.Owner(1) && !owners.Owner(2));
+    for (uint32_t frame = 0; frame < 5000; ++frame) CHECK(!owners.Frame(0x1000));
+    // One frame that drew the scene without it: every buffer again, and learnt afresh.
+    CHECK(owners.Frame(0) && !owners.Alone() && !owners.Count() && !owners.Has(0x1000));
+    for (uint32_t frame = 1; frame < CameraOwners::kLearnFrames; ++frame) CHECK(!owners.Frame(0x3000));
+    CHECK(owners.Frame(0x3000) && owners.Alone() && owners.Count() == 1 && owners.Has(0x3000));
+
+    // A camera that leaves its buffer soon every time is given up on; one that stays in between is not.
+    const auto learn = [](CameraOwners& of, uintptr_t buffer, uint32_t held) {
+        for (uint32_t frame = 0; frame < CameraOwners::kLearnFrames; ++frame) of.Frame(buffer);
+        const bool alone = of.Alone();
+        for (uint32_t frame = 0; alone && frame < held; ++frame) of.Frame(buffer);
+        if (alone) of.Frame(0);
+        return alone;
+    };
+    CameraOwners restless, settled;
+    for (uint32_t round = 0; round < CameraOwners::kTries; ++round) CHECK(learn(restless, 0x1000 * (round + 1), 10));
+    CHECK(!learn(restless, 0x9000, 10) && !restless.Alone());
+    for (uint32_t round = 0; round < 40; ++round) CHECK(learn(settled, 0x1000 * (round + 1), CameraOwners::kSteady));
+
+    // A new buffer every frame never leaves a few.
+    CameraOwners pool;
+    for (uint32_t frame = 0; frame < 5000; ++frame) CHECK(!pool.Frame(0x1000 + 0x100 * frame) && !pool.Alone());
+
+    // Every buffer has its turn once in eight frames, and no frame has nearly all of a thousand of them.
+    uint32_t most = 0;
+    for (uint64_t frame = 100; frame < 100 + kCameraTurns; ++frame) {
+        uint32_t share = 0;
+        for (uintptr_t buffer = 0; buffer < 1000; ++buffer) share += CameraTurn(0x1F4A2C3D000 + buffer * 0x90, frame) ? 1u : 0u;
+        most = (std::max)(most, share);
+    }
+    CHECK(most < 250);
+    for (uintptr_t buffer = 0; buffer < 1000; ++buffer) {
+        uint32_t turns = 0;
+        for (uint64_t frame = 7; frame < 7 + kCameraTurns; ++frame) turns += CameraTurn(0x1F4A2C3D000 + buffer * 0x90, frame) ? 1u : 0u;
+        CHECK(turns == 1);
+    }
+
+    FrameSpans spans;
+    for (int frame = 0; frame < 9; ++frame) spans.Add(20.0, 2.0);
+    spans.Add(80.0, 30.0);
+    spans.Add(60.0, 50.0);
+    spans.Add(5000.0, 4000.0);   // a loading screen
+    spans.Add(-1.0, 0.0);
+    CHECK(spans.frames == 11 && spans.slow == 2 && spans.slowest == 80.0 && spans.slowestOwn == 30.0);
+    CHECK(std::fabs(spans.total - 320.0) < 1e-9 && std::fabs(spans.own - 98.0) < 1e-9);
+}
+
 int main()
 {
+    TestPresentsD3D11();
     TestSettings();
     TestSeats();
     TestSeatsBehindStreamline();
     TestFullscreenEmulation();
     TestPlanOutput();
+    TestSizeNotice();
     TestFromSoftScreen();
     TestFromSoftRtti();
     TestFromSoftLists();
@@ -4471,6 +5821,9 @@ int main()
     TestAuditWayUp();
     TestMirrorReadings();
     TestOrientation();
+    TestDepthContents();
+    TestFlatPicture();
+    TestFlatPictureKept();
     TestDecideFlip();
     TestDecide();
     TestDlssQuality();
@@ -4480,6 +5833,7 @@ int main()
     TestSceneGiveUp();
     TestResolutionReady();
     TestScaleRecovery();
+    TestUrpPlan();
     TestDlssMotion();
     TestJitter();
     TestDlssGate();
@@ -4493,16 +5847,35 @@ int main()
     TestGameJitter();
     TestRefindGameJitter();
     TestUnrealView();
+    TestUnrealScale();
+    TestUnrealUpsample();
+    TestDepthSteady();
+    TestKeptTaa();
+    TestDepthTurns();
+    TestOwnScene();
     TestSceneCamera();
+    TestCameraOwners();
     TestCameraTrust();
+    TestPictureTrust();
+    TestScreenTexture();
     TestGeneratorLens();
+    TestPassTone();
     TestTaaOutputs();
     TestLayerView();
     TestPrivateRuntime();
+    TestStartNote();
     TestOptiScaler();
     TestGeneratorDepth();
+    TestCameraThroughMiss();
     TestCameraMatrix();
     TestPresentPace();
+    TestAuditHint();
+    TestEngineMotion();
+    TestDirectEffect();
+    TestCreationPolicy();
+    TestGameClock();
+    TestLayoutMemory();
+    TestAuditHeld();
     if (gFailures)
     {
         std::printf("live policy: %d failed\n", gFailures);

@@ -91,22 +91,24 @@ def reproducible(image):
 
 core = refs / 'UnityEngine.CoreModule.dll'
 ui = refs / 'UnityEngine.UIModule.dll'
+pipelines = refs / 'Unity.RenderPipelines.Core.Runtime.dll'
 urp = refs / 'Unity.RenderPipelines.Universal.Runtime.dll'
 compile_cs(src / 'CoreContract.cs', core, [])
 compile_cs(src / 'CanvasContract.cs', ui, [core])
-compile_cs(src / 'UniversalContract.cs', urp, [core])
+compile_cs(src / 'RenderCoreContract.cs', pipelines, [core])
+compile_cs(src / 'UniversalContract.cs', urp, [core, pipelines])
 payload = output / 'SceneFeed.Urp.dll'
 fixture = len(sys.argv) > 3
 if fixture and len(sys.argv) > 4 and sys.argv[4]:
     shutil.copyfile(sys.argv[4], payload)
 else:
-    compile_cs(src / 'UrpEvents.cs', payload, [core, ui, urp])
+    compile_cs(src / 'UrpEvents.cs', payload, [core, ui, pipelines, urp])
     payload.write_bytes(reproducible(payload.read_bytes()))
 data = payload.read_bytes()
 print('SceneFeed.Urp.dll', len(data), hashlib.sha256(data).hexdigest())
 if fixture:
     shutil.copyfile(payload, refs / payload.name)
-    compile_cs(Path(sys.argv[3]), refs / 'UrpTests.exe', [core, ui, urp, payload])
+    compile_cs(Path(sys.argv[3]), refs / 'UrpTests.exe', [core, ui, pipelines, urp, payload])
 else:
     header = output / 'urp_payload.h'
     with header.open('w', encoding='ascii', newline='\n') as stream:

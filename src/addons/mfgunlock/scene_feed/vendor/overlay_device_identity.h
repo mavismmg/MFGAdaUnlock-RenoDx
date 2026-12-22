@@ -19,4 +19,12 @@ inline bool DeviceIdentity(ID3D12Device* device,
     return native::Unwrap(device, unwrapped)
         && SUCCEEDED(unwrapped.As(&identity)) && identity;
 }
+
+// The same identity as a comparison key, for two parties that meet the device
+// through different wrappers. Never dereferenced; 0 when it isn't established.
+inline uintptr_t DeviceKey(ID3D12Device* device) noexcept
+{
+    Microsoft::WRL::ComPtr<IUnknown> identity;
+    return DeviceIdentity(device, identity) ? reinterpret_cast<uintptr_t>(identity.Get()) : 0;
+}
 }

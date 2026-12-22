@@ -12,7 +12,8 @@
 namespace mfgunlock::ui::feed {
 // `dlssg`: NVIDIA's generator or XeMFG DLSS-G; the XeMFG CUDA backend generates frames only.
 // False: the feed does not serve this game and has nothing to say, so the caller shows its own status.
-inline bool Draw(bool dlssg) {
+// `hosted`: MFG Unlock's Streamline already serves this game's DLSS, so files of the game's say nothing.
+inline bool Draw(bool dlssg, bool hosted = false) {
   static ULONGLONG read_ms = 0;
   static scenefeed::Status status;
   if (const ULONGLONG now = GetTickCount64(); read_ms == 0 || now - read_ms >= 250) {
@@ -22,8 +23,13 @@ inline bool Draw(bool dlssg) {
   const auto& s = status;
   char line[768];
   if (!s.wanted) {
-    if (std::strcmp(s.refusal, "anti_cheat") != 0) return false;
-    StatusChip(T(Str::kFeedAntiCheat_e4), Warning);
+    if (std::strcmp(s.refusal, "anti_cheat") == 0) {
+      StatusChip(T(Str::kFeedAntiCheat_e4), Warning);
+      return true;
+    }
+    if (hosted || s.refusal_file[0] == '\0' || std::strcmp(s.refusal, "game_inputs_on_disk") == 0) return false;
+    std::snprintf(line, sizeof(line), T(Str::kFeedOwnFiles_e34), s.refusal_file);
+    StatusChip(line, Warning);
     return true;
   }
   const bool seated = s.dlssg_seat || s.xemfg_seat;
@@ -32,11 +38,12 @@ inline bool Draw(bool dlssg) {
   } else if (seated) {
     StatusChip(T(Str::kFeedLooking_e2), Warning);
   } else if (s.seat_why != nullptr && s.seat_why[0] != '\0') {
-    std::snprintf(line, sizeof(line), T(Str::kFeedNoGenerator_e3), s.seat_why);
+    std::snprintf(line, sizeof(line), T(Str::kFeedNoGenerator_e3), s.start_why[0] != '\0' ? s.start_why : s.seat_why);
     StatusChip(line, Danger);
   } else {
     StatusChip(T(Str::kHostWaitingSwapchain_h1h), Warning);
   }
+  if (seated && s.depth_empty) StatusChip(T(Str::kFeedFlat_e33), Muted);
   if (scenefeed::Fp16Refused()) StatusChip(T(Str::kHostFp16Hdr_s7), Danger);
   Readout("##add_fg_route", T(Str::kRoute_p9), T(Str::kFeedRoute_e28), T(Str::kFeedRouteDesc_e29));
   if (seated) {
@@ -47,9 +54,19 @@ inline bool Draw(bool dlssg) {
     Readout("##feed_vectors", T(Str::kFeedVectors_e8), T(kVectors[s.motion >= 0 && s.motion <= 4 ? s.motion : 0]),
             T(Str::kFeedVectorsDesc_e9));
   }
-  if (!dlssg) return true;
-  // Both apply while playing: the feed reads them again.
+  // These apply while playing: the feed reads them again.
   const bool changed = advanced::Changed();
+  if (s.speed_fps != 0 && s.speed_mod[0] == '\0') {  // a game whose physics follow its frame rate (Fallout 4)
+    std::snprintf(line, sizeof(line), T(Str::kFeedGameSpeed_e19), s.speed_fps);
+    ImGui::PushID("feed_speed");
+    Setting("##toggle_row", line, T(Str::kFeedGameSpeedDesc_e32), [&] {
+      bool value = advanced::Current(advanced::kFeedGameSpeed) != L"0";
+      if (Toggle("##toggle", value)) advanced::Store(advanced::kFeedGameSpeed, value ? L"1" : L"0");
+    });
+    ImGui::PopID();
+    advanced::Changed() = changed;
+  }
+  if (!dlssg) return true;
   const bool on = advanced::Current(advanced::kFeedDlss) != L"0";
   ImGui::PushID("feed_dlss");
   Setting("##toggle_row", T(Str::kFeedDlss_e15), T(Str::kFeedDlssDesc_e16), [&] {
@@ -58,7 +75,7 @@ inline bool Draw(bool dlssg) {
   });
   ImGui::PopID();
   if (on) {
-    if (!s.game_sets_resolution) advanced::DrawOption(advanced::kFeedDlssMode);
+    if (!s.game_sets_resolution && !s.depth_empty) advanced::DrawOption(advanced::kFeedDlssMode);
     if (s.dlss_running) {
       if (s.render_width == s.output_width && s.render_height == s.output_height)
         std::snprintf(line, sizeof(line), T(Str::kFeedDlaaRunning_e25), s.output_width, s.output_height);

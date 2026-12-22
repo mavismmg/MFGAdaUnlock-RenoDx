@@ -8,8 +8,14 @@
 #include "scene_feed/live.h"
 #include "d3d12_fence.h"
 #include "scene_feed/camera_matrix.h"
+#include "scene_feed/creation_policy.h"
+#include "scene_feed/creation_screen.h"
 #include "scene_feed/census_common.h"
+#include "scene_feed/cost.h"
 #include "scene_feed/discovery.h"
+#include "scene_feed/engine_motion.h"
+#include "scene_feed/game_clock.h"
+#include "scene_feed/game_files.h"
 #include "scene_feed/layer_view.h"
 #include "scene_feed/layer_probe.h"
 #include "scene_feed/live_bridge.h"
@@ -24,6 +30,10 @@
 #include "scene_feed/fromsoft_screen.h"
 #include "scene_feed/ue3_screen.h"
 #include "scene_feed/unreal_cvars.h"
+#include "scene_feed/vulkan_front.h"
+#include "scene_feed/vulkan_game_inputs.h"
+#include "scene_feed/vulkan_observer.h"
+#include "dxvk_module.h"
 #include "latency_probe.h"
 #include "optiscaler_host.h"
 #include "optiscaler_plugin.h"
@@ -74,7 +84,7 @@ constexpr uint64_t kUnityCameraMs = 5000, kUnityCameraRetryMs = 2000;
 // inputs over (no observer effects, no DLSS on the finished frame, no resolution asks), and the identity its captures
 // carry (with the runtime in the low bits) so a change of runtime restarts the audit.
 constexpr uint64_t kGameRecentFrames = 120;
-constexpr uint64_t kGameKey = 0x47414d4500000000ull;
+using live_policy::kGameKey;
 
 void Log(const wchar_t* format, ...) noexcept
 {
@@ -105,6 +115,8 @@ live_policy::Settings ReadSettings() noexcept
         settings.enabled = flag(L"Enabled", settings.enabled) && mfgunlock::scenefeed::callbacks().wanted
             && mfgunlock::scenefeed::callbacks().wanted();   // MFG Unlock: "Add frame generation"
         settings.bridgeD3D11 = flag(L"BridgeD3D11", settings.bridgeD3D11);
+        settings.bridgeVulkan = flag(L"BridgeVulkan", settings.bridgeVulkan);
+        settings.observeVulkan = flag(L"ObserveVulkan", settings.observeVulkan);
         settings.takeD3D12 = flag(L"D3D12", settings.takeD3D12);
         settings.force = flag(L"Force", settings.force);
         settings.optiUpscaleOnly = flag(L"OptiUpscaleOnly", false);
@@ -116,6 +128,7 @@ live_policy::Settings ReadSettings() noexcept
         settings.jitterFlipY = flag(L"JitterFlipY", settings.jitterFlipY);
         settings.gameMotionBlur = flag(L"GameMotionBlur", settings.gameMotionBlur);
         settings.gameTaa = flag(L"GameTaa", settings.gameTaa);
+        settings.gameSpeed = flag(L"GameSpeed", settings.gameSpeed);
         settings.gameJitterFlipX = flag(L"GameJitterFlipX", settings.gameJitterFlipX);
         settings.gameJitterFlipY = flag(L"GameJitterFlipY", settings.gameJitterFlipY);
         settings.cameraFill = flag(L"CameraFill", settings.cameraFill);
@@ -129,6 +142,9 @@ live_policy::Settings ReadSettings() noexcept
         settings.generatorPose = flag(L"GeneratorPose", settings.generatorPose);
         settings.pictureOnly = flag(L"PictureOnly", settings.pictureOnly);
         settings.pictureCamera = flag(L"PictureCamera", settings.pictureCamera);
+        settings.pictureLayers = flag(L"PictureLayers", settings.pictureLayers);
+        settings.depthContents = flag(L"DepthContents", settings.depthContents);
+        settings.interfaceStands = flag(L"InterfaceStands", settings.interfaceStands);
         settings.unityVectors = flag(L"UnityVectors", settings.unityVectors);
         settings.unityNativeCanvas = flag(L"UnityNativeCanvas", settings.unityNativeCanvas);
         settings.ignoreDepth = flag(L"IgnoreDepth", settings.ignoreDepth);
@@ -152,7 +168,8 @@ live_policy::Settings ReadSettings() noexcept
         text(L"Flip", value, DWORD(std::size(value)));
         if (value[0]) settings.flip = live_policy::ParseFlip(value);
         text(L"DlssMode", value, DWORD(std::size(value)));
-        if (value[0]) settings.dlssMode = live_policy::ParseDlssMode(value);
+        if (value[0]) settings.dlssMode = live_policy::ParseFeedDlssMode(value);
+        settings.namedDlssMode = live_policy::ParseDlssMode(value);
         text(L"OptiDlssMode", value, DWORD(std::size(value)));
         if (value[0]) settings.optiDlssMode = live_policy::ParseDlssMode(value);
         text(L"CameraMotion", value, DWORD(std::size(value)));
@@ -175,24 +192,38 @@ live_policy::Settings ReadSettings() noexcept
 // ---------------------------------------------------------------- does the game bring inputs of its own?
 // Upscaler and frame generation runtimes a game loads. A game that has one is served by the existing routes (its
 // upscaler's depth and motion vectors are better than anything recovered), and a private Streamline beside a game's
-// own would take the place of the game's in the mod's hooks.
+// own would take the place of the game's in the mod's hooks. NVIDIA's frame generation model is no such sign by itself
+// (strayfg.1, game_files.h).
 constexpr const wchar_t* kInputModules[] = {
-    L"sl.interposer.dll", L"nvngx_dlss.dll", L"nvngx_dlssg.dll", L"libxess.dll", L"amd_fidelityfx_dx12.dll",
+    L"sl.interposer.dll", L"nvngx_dlss.dll", L"libxess.dll", L"amd_fidelityfx_dx12.dll",
     L"amd_fidelityfx_loader_dx12.dll", L"amd_fidelityfx_upscaler_dx12.dll", L"amd_fidelityfx_vk.dll",
     L"ffx_fsr2_api_x64.dll", L"ffx_fsr2_api_dx12_x64.dll", L"ffx_fsr3upscaler_x64.dll", L"ffx_fsr3_x64.dll",
 };
-// Folders that hold the mod's own or another tool's copies of those files.
-constexpr const wchar_t* kSkippedFolders[] = { L"MFGUnlock-Streamline", L"RTXMFG-Streamline", L"RTXMFG-XeSS", L"OptiScaler", L"reshade-shaders" };
 
-// Whether a runtime of the list keeps the feed out. The game's own DLSS Frame Generation (Streamline, NGX's model)
-// always does: the existing routes serve it, and a private Streamline beside the game's would take its place in the
-// mod's hooks. The upscalers and frame generators do only with [SceneFeed] GameInputs off: V1.8 reads their calls
-// (game_inputs/game_inputs.h), which hand over better depth and vectors than anything recovered.
+// Whether a runtime of the list keeps the feed out. The game's own Streamline always does: the existing routes serve its
+// DLSS Frame Generation, and a private Streamline beside it would take its place in the mod's hooks. The upscalers and
+// frame generators do only with [SceneFeed] GameInputs off: V1.8 reads their calls (game_inputs/game_inputs.h), which
+// hand over better depth and vectors than anything recovered.
 bool Refusing(const wchar_t* name) noexcept
 {
-    if (!_wcsicmp(name, L"sl.interposer.dll") || !_wcsicmp(name, L"nvngx_dlssg.dll")) return true;
-    if (!_wcsicmp(name, L"nvngx_dlss.dll")) return true;   // MFG Unlock: sl_host.hpp serves a game with DLSS
-    return !Config().gameInputs;
+    return !_wcsicmp(name, L"sl.interposer.dll") || !Config().gameInputs;
+}
+
+std::wstring ExecutablePath()
+{
+    wchar_t path[2048]{};
+    const DWORD length = GetModuleFileNameW(nullptr, path, DWORD(std::size(path)));
+    return length && length < std::size(path) ? std::wstring(path, length) : std::wstring{};
+}
+
+// Whether the game asks NGX for frame generation without Streamline. Not read under the loader lock: it may then.
+bool GameAsksForFrames(const std::wstring& root)
+{
+    if (single_overlay::native::InsideLoader()) return true;
+    static std::mutex mutex;
+    static std::vector<HMODULE> checked;
+    std::lock_guard lock(mutex);
+    return game_files::GameAsksForFrames(root, single_module::Self(), checked);
 }
 
 // A runtime of the game's that is loaded right now and keeps the feed out (the private Streamline's own modules do not
@@ -204,75 +235,46 @@ const wchar_t* InputModuleLoaded() noexcept
         const HMODULE module = GetModuleHandleW(name);
         if (module && !seat_dlssg::OwnsRuntime(module, name)) return name;
     }
-    return nullptr;
+    // NGX loads the model it finds beside the game, or the driver's own, for a game that only upscales with DLSS too.
+    const HMODULE model = GetModuleHandleW(game_files::kModel);
+    if (!model || seat_dlssg::OwnsRuntime(model, game_files::kModel)) return nullptr;
+    try {
+        if (!GameAsksForFrames(game_files::Root(ExecutablePath()))) return nullptr;
+    } catch (...) {}
+    return game_files::kModel;
 }
 
-struct Scan
+// The first file beside the game that keeps the feed out, or "". only: one runtime of the list, whatever GameInputs says
+// of it.
+std::wstring InputFileOnDisk(const wchar_t* only = nullptr)
 {
-    const wchar_t* executable;
-    const wchar_t* selected;
-    uint32_t entries = 0;
-    std::wstring found;
-};
-
-void ScanFolder(const std::wstring& folder, int depth, Scan& scan)
-{
-    if (depth < 0 || scan.entries > 40000 || !scan.found.empty()) return;
-    WIN32_FIND_DATAW data{};
-    const HANDLE find = FindFirstFileExW((folder + L"\\*").c_str(), FindExInfoBasic, &data, FindExSearchNameMatch, nullptr,
-        FIND_FIRST_EX_LARGE_FETCH);
-    if (find == INVALID_HANDLE_VALUE) return;
-    do {
-        ++scan.entries;
-        if (data.cFileName[0] == L'.') continue;
-        if (data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-            if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
-            bool skipped = false;
-            for (const wchar_t* name : kSkippedFolders) skipped = skipped || !_wcsicmp(data.cFileName, name);
-            if (!skipped) ScanFolder(folder + L"\\" + data.cFileName, depth - 1, scan);
-        } else {
-            for (const wchar_t* name : kInputModules)
-                if (Refusing(name) && !_wcsicmp(data.cFileName, name)
-                    && !live_policy::PrivateRuntimeFile(folder.c_str(), scan.selected, scan.executable, name)) {
-                    scan.found = folder + L"\\" + data.cFileName;
-                    break;
-                }
-        }
-    } while (scan.found.empty() && scan.entries <= 40000 && FindNextFileW(find, &data));
-    FindClose(find);
-}
-
-// The game's folder tree: from the executable's folder up to two levels (an Unreal game keeps its plug-ins beside
-// Binaries\Win64), never into a library folder that holds other games.
-std::wstring InputFileOnDisk()
-{
-    wchar_t executable[2048]{};
-    const DWORD length = GetModuleFileNameW(nullptr, executable, DWORD(std::size(executable)));
-    if (!length || length >= std::size(executable)) return {};
-    std::wstring root(executable, length);
-    size_t cut = root.find_last_of(L"\\/");
-    if (cut == std::wstring::npos) return {};
-    root.resize(cut);
-    for (int level = 0; level < 2; ++level) {
-        cut = root.find_last_of(L"\\/");
-        if (cut == std::wstring::npos || cut < 3) break;                       // a drive's root
-        const std::wstring parent = root.substr(0, cut);
-        const size_t name = parent.find_last_of(L"\\/");
-        if (name == std::wstring::npos || name < 2) break;                     // the parent is a drive's root
-        if (!_wcsicmp(parent.c_str() + name + 1, L"common")) break;            // Steam: common\<game>
-        const std::wstring leaf = root.substr(cut + 1);
-        // Only the engine's usual binary folders are climbed out of; anything else is taken as the game's root.
-        if (_wcsicmp(leaf.c_str(), L"Win64") && _wcsicmp(leaf.c_str(), L"Binaries") && _wcsicmp(leaf.c_str(), L"x64")
-            && _wcsicmp(leaf.c_str(), L"bin") && _wcsicmp(leaf.c_str(), L"Game")) break;
-        root = parent;
+    const std::wstring executable = ExecutablePath();
+    const std::wstring root = game_files::Root(executable);
+    if (root.empty()) return {};
+    game_files::Search search{executable.c_str(), seat_dlssg::Folder()};
+    if (only) search.names.push_back(only);
+    else {
+        for (const wchar_t* name : kInputModules)
+            if (Refusing(name)) search.names.push_back(name);
     }
-    Scan scan{executable, seat_dlssg::Folder()};
-    ScanFolder(root, 6, scan);
-    return scan.found;
+    game_files::SearchFolder(root, game_files::kGameDepth, search);
+    if (only || !search.found.empty() || search.model.empty()) return search.found;
+    // The model without Streamline beside it. An Unreal game may keep Streamline with the engine's plug-ins.
+    if (const std::wstring engine = game_files::EngineBeside(root); !engine.empty())
+        game_files::SearchFolder(engine, game_files::kEngineDepth, search);
+    if (!search.found.empty()) return search.found;
+    if (search.plugin || !search.Complete() || GameAsksForFrames(root)) return search.model;
+    Log(L"%ls is not the game's: no Streamline beside the game, and none of its modules asks NGX for frame generation. It does "
+        L"not keep the feed out", search.model.c_str());
+    return {};
 }
 
 // opti: paired FG callbacks. independent: our present observer and the host's public NGX input.
-struct Gate { bool wanted = false; bool opti = false; bool independent = false; const char* refusal = "not_decided"; };
+// file: with game_inputs_on_disk, the file as the player finds it from the game's folder.
+struct Gate
+{
+    bool wanted = false; bool opti = false; bool independent = false; const char* refusal = "not_decided"; std::string file;
+};
 std::atomic<bool> gOptiReady{false};
 
 live_policy::OptiRoute OptiRouteNow() noexcept
@@ -301,8 +303,14 @@ Gate DecideGate() noexcept
         else if (census::Enabled()) gate.refusal = "census";
         else if (*route.refusal) gate.refusal = route.refusal;
         else if (census::AntiCheatRunning(detail)) gate.refusal = "anti_cheat";
-        else if (!opti && !settings.force && InputModuleLoaded()) gate.refusal = "game_inputs_loaded";
-        else if (!opti && !settings.force && !(detail = InputFileOnDisk()).empty()) gate.refusal = "game_inputs_on_disk";
+        else if (const wchar_t* loaded = opti || settings.force ? nullptr : InputModuleLoaded()) {
+            gate.refusal = "game_inputs_loaded";
+            detail = loaded;
+        }
+        else if (!opti && !settings.force && !(detail = InputFileOnDisk()).empty()) {
+            gate.refusal = "game_inputs_on_disk";
+            gate.file = game_files::ShownPath(detail, game_files::Root(ExecutablePath()));
+        }
         else { gate.wanted = true; gate.independent = route.independent; gate.opti = opti && !route.independent; gate.refusal = ""; }
         Log(L"feed %s for this process: reason=%hs%s%s route=%hs (generator=%u motion=%u depth=%u bridge=%d d3d12=%d force=%d)",
             gate.wanted ? L"available" : L"off", gate.wanted ? "-" : gate.refusal, detail.empty() ? L"" : L" ", detail.c_str(),
@@ -412,7 +420,12 @@ bool StartDlssg(ID3D12Device* device, bool early) noexcept
     const char* why = "";
     bool started = false;
     if (!seat_dlssg::Available(why)) {}
-    else if (const wchar_t* module = InputModuleLoaded(); module && !Config().force) why = "game_inputs_loaded";
+    else if (const wchar_t* module = InputModuleLoaded(); module && !Config().force) {
+        // Nothing was tried, and a bridge does not ask this: the driver's NGX loads its own nvngx_dlssg.dll beside a
+        // game's DLSS.
+        why = "game_inputs_loaded";
+        gDlssgStartTried = false;
+    }
     else if (!NvidiaAdapter(device->GetAdapterLuid())) { why = "not_nvidia"; gDlssgStartTried = false; }   // another device may follow
     else {
         started = seat_dlssg::Start(device, true, why);
@@ -431,6 +444,13 @@ bool StartDlssg(ID3D12Device* device, bool early) noexcept
 void OnFirstQueue(ID3D12Device* device) noexcept
 {
     try {
+        // V1.8.1: a Vulkan game's DirectX 12 device is one it keeps on the side (Enshrouded makes one before its swap
+        // chain). Its picture goes through the Vulkan front, whose own device the private Streamline starts on.
+        if (device && vulkan_front::DeviceReady()) {
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true)) Log(L"a DirectX 12 device of this Vulkan game: the DLSS-G seat waits for the Vulkan chain");
+            return;
+        }
         if (device && DlssgAskedFor(device)) StartDlssg(device, true);
     } catch (...) {}
 }
@@ -479,6 +499,9 @@ struct Feed
     ComPtr<ID3D12Device> device;
     Seat seat = Seat::eNone;
     bool bridged = false;
+    // V1.8.1: bridged from a Vulkan game (vulkan_front.h). Its depth and vectors are its own upscaler's inputs or none, so
+    // nothing is asked of its engine and the feed's DLSS does not run.
+    bool vulkan = false;
     // d3d12dlss.1: the game's own frame for the present under way (PresentImage), when a DirectX 12 chain presents at
     // its display's size while the game renders smaller; the chain it was given for.
     SceneColor presentImage{};
@@ -519,13 +542,24 @@ struct Feed
     uint32_t velocityWidth = 0, velocityHeight = 0;
     uint64_t depthKey = 0;
     uint64_t motionLayout = 0;
+    live_policy::LayoutMemory layouts;       // motionkeep.1: the layouts this velocity texture has been seen in
+    DXGI_FORMAT provenFormat = DXGI_FORMAT_UNKNOWN;   // motionkeep.3: the format and reading proven last in this session
+    uint32_t provenReading = UINT32_MAX;
+    uint64_t cameraUsedFrames = 0;           // frames composed with the game's own camera (live_policy::WorldNear)
     live_policy::AuditState auditLogged = live_policy::AuditState::eLearning;
     bool auditFlipLogged = false;
     uint32_t auditTurnsLogged = 0;
     live_policy::FeedState stateLogged = live_policy::FeedState::eOff;
     uint64_t traceMs = 0;
+    // slowspells.1: the frames since the last status line, and the mod's own work by part up to it (cost.h).
+    live_policy::FrameSpans spans;
+    uint64_t spanAt = 0, spanOwn = 0, costTicks[cost::kParts]{}, costCalls[cost::kParts]{};
     // Which way up the scene's targets are stored (live_policy::DecideFlip), and what the image says of the depth.
     live_policy::Orientation orientation;
+    live_policy::DepthContents depthContents;     // whether the scene's depth target holds a scene (flat2d.1)
+    live_policy::FlatPicture flatPicture;         // whether the picture is a 2D game's, kept from frame to frame (flat2d.7)
+    bool flat = false;                            // the last frame's picture was a 2D game's (flatPicture)
+    uint32_t flatLogs = 0;
     live_policy::FlipDecision flip, flipLogged;
 
     // The switches read again while the game runs (Dlss, DlssMotion, Jitter, JitterFlipX/Y, Flip); the rest is Config().
@@ -543,6 +577,7 @@ struct Feed
     uint32_t rangeWidth = 0, rangeHeight = 0;
     bool rangeHdr = false;
     uint32_t lastInputs = 0;
+    bool throughMiss = false;   // depthmiss.1: the frame before lacked the depth and kept the camera
     live_policy::GeneratorDepth optiDepth;
     uint32_t optiDepthNotes = 0;
     uint64_t retainedDepth = 0, retainedMotion = 0;
@@ -555,6 +590,7 @@ struct Feed
     live_policy::ResolutionStep resolution;
     const char* resolutionLogged = "";
     live_policy::ScaleRecovery scaleRecovery;
+    live_policy::OwnScene ownScene;      // indiefix.2: a URP game's scene at a size of the game's own
     // optiupscale.3: the ratio OptiScaler's menu asks for on its route (ModeLocked), settled, and the last one logged.
     live_policy::RatioSettle optiRatio;
     double optiRatioLogged = 0.0;
@@ -572,12 +608,14 @@ struct Feed
     live_policy::DlssMotion dlssMotion = live_policy::DlssMotion::eNone, dlssMotionLogged = live_policy::DlssMotion::eNone;
     // ue3res.2: the last frame DLSS took the picture camera's vectors (0: none), for the mode's size (ResolutionLocked).
     uint64_t pictureDlssFrame = 0;
+    bool engineReady = false;   // fromsoftres.6: a DLSS mode's size was wanted on this chain once (ResolutionLocked)
     uint32_t dlssLogLines = 0;
     // Its image drawn into a back buffer that cannot take a copy of it (B8G8R8A8).
     ComPtr<ID3D12RootSignature> showRoot;
     ComPtr<ID3D12PipelineState> showPipeline;
     ComPtr<ID3D12DescriptorHeap> showViews, showTargets;
     DXGI_FORMAT showFormat = DXGI_FORMAT_UNKNOWN;
+    bool showDecodes = false;   // the pipeline writes out of sRGB (SceneColor::decodeOutput)
     ID3D12Resource* showView = nullptr;        // identity: the texture showViews' descriptor was written for
     bool showFailed = false;
 
@@ -617,6 +655,8 @@ struct Feed
     bool optiLensLastSet = false;
     float optiFovRadians = 0.0f;
 
+    uint32_t speedFps = 0;                     // gameprofile.7: the rate the game is held at (0: none)
+
     // Sub-pixel jitter: the offset for the frame after this one, handed to the observer after the present.
     live_policy::JitterOffset jitterNext;
     uint64_t jitterIndex = 0;
@@ -655,9 +695,26 @@ struct Feed
     // The frame a reading proven on this chain was lost on (live_policy::ResolutionReady).
     uint64_t lostFrame = 0;
     bool learnedOldLogged = false;
+    // gameprofile.4: Creation Engine behind the bridge, its resolution set by the mod (creation_screen.h).
+    bool creation = false;
+    live_policy::ScaleWhileTaken creationScale;
+    uint64_t directPasses = 0;   // bridge::DirectPasses() at the last present
+    uint64_t engineHintLogged = 0;        // the velocity target HintFromEngine last named a reading for
     // A DirectX 12 game's anti-aliasing pass (d3d12taa.1, TaaEventLocked): passes offered, DLSS run in their place, and
     // the last reason one was refused (said when it changes).
     uint64_t taaOffered = 0, taaTaken = 0;
+    // V1.8.1, a DirectX 12 Unreal game: the last frame DLSS took the anti-aliasing pass in, how many in a row, the width
+    // the scene had there, and whether the picked mode's screen percentage is set (live_policy::UnrealScale).
+    uint64_t taa12Frame = 0;
+    uint32_t taa12Run = 0, taa12Width = 0;
+    live_policy::UnrealScale unrealScale;
+    bool unrealScaleRefused = false;   // said once
+    // unrealup.1: temporal upsampling set for a game whose anti-aliasing works at the scene's size, and that size.
+    live_policy::UnrealUpsample unrealUpsample;
+    uint32_t taa12SceneWidth = 0;
+    live_policy::DepthSteady depthSteady;
+    live_policy::KeptTaa keptTaa;   // a game's anti-aliasing pass that is found and never taken
+    uint32_t depthHolds = 0;
     const char* taaRefused = "";
     // Asking the game for it (live_policy::PlanSceneEvent): asked on, when, the events counted and when they last moved.
     bool eventAsked = false;
@@ -689,6 +746,8 @@ struct Feed
     uint32_t gameRuntime = 0;
     uint64_t gameCalls = 0, gameReplaced = 0, gameFgFrames = 0;
     const char* gameRefused = "";
+    uint64_t gameDlss11Frame = 0;   // dlss11input.1: the frame whose inputs the game's DirectX 11 DLSS call brought
+    uint32_t gameDlss11Refusals = 0;   // and how often a refusal was logged
     // Calls this frame and the frame before (a game that upscales two views a frame), the taken one's identity, and how
     // many second calls were described.
     uint32_t gameCallsFrame = 0, gameCallsLastFrame = 0, gameExtraLogged = 0;
@@ -842,10 +901,20 @@ void DetachLocked(Feed& feed, const char* why) noexcept
         static_cast<unsigned long long>(feed.frame), static_cast<unsigned long long>(feed.fed),
         static_cast<unsigned long long>(feed.dlssFrames));
     gSeat = Seat::eNone;
-    if (feed.optiD3D11) unity_screen::ReleaseUrp(feed.window);
+    if (Observes11(feed)) unity_screen::ReleaseUrp(feed.window);
     feed.optiFeatures = 0;
     feed.optiGameUpscaleFrame = 0;
-    if (feed.unreal && Observes11(feed)) unreal_cvars::Want(false, 100.0f);
+    if (feed.unreal) unreal_cvars::Want(false, 100.0f);
+    creation_screen::Want(0.0f);
+    feed.creation = false;
+    feed.creationScale = {};
+    feed.unrealScale = {};
+    feed.depthSteady = {};
+    feed.keptTaa = {};
+    feed.taa12Frame = 0;
+    feed.taa12Run = feed.taa12Width = 0;
+    feed.unrealUpsample = {};
+    feed.taa12SceneWidth = 0;
     // The game's viewport is its own again before the observer lets go.
     if (feed.jitterOn || feed.jitterDue) SetObserverJitter(feed, 0.0f, 0.0f);
     feed.jitterOn = feed.jitterDue = feed.jitterNextOn = feed.gameJitterInUse = false;
@@ -910,7 +979,7 @@ void DetachLocked(Feed& feed, const char* why) noexcept
     feed.uiFormat = DXGI_FORMAT_UNKNOWN;
     feed.uiFailed = false;
     feed.uiLogged = "";
-    feed.gameFrame = 0;
+    feed.gameFrame = feed.gameDlss11Frame = 0;
     feed.gameRefused = "";
     feed.gameFgSeen = feed.gameFgOn = false;
     compose::Destroy();
@@ -926,7 +995,7 @@ void DetachLocked(Feed& feed, const char* why) noexcept
     feed.device.Reset();
     feed.chain = nullptr;
     feed.seat = Seat::eNone;
-    feed.bridged = false;
+    feed.bridged = feed.vulkan = false;
     feed.opti = feed.optiD3D11 = feed.optiMenuOpen = false;
     feed.optiGenerate = live_policy::OptiGenerate{};
     feed.hypothesisCount = 0;
@@ -1088,6 +1157,7 @@ bool AttachLocked(Feed& feed, IDXGISwapChain* chain, IUnknown* queue, Seat seat,
     feed.device = device;
     feed.seat = seat;
     feed.bridged = bridged;
+    feed.vulkan = bridged && vulkan_front::Active();
     feed.opti = opti != nullptr || independent;
     feed.optiD3D11 = optiD3D11;
     feed.optiDevice = std::move(optiDevice);
@@ -1127,7 +1197,7 @@ bool AttachLocked(Feed& feed, IDXGISwapChain* chain, IUnknown* queue, Seat seat,
     feed.auditTurnsLogged = 0;
     feed.orientation.Reset();
     feed.cameraTrust = live_policy::CameraTrust{};
-    feed.cameraTurnedFrame = feed.cameraLeftOut = 0;
+    feed.cameraTurnedFrame = feed.cameraLeftOut = feed.cameraUsedFrames = 0;
     feed.fillReport = compose::FillReport{};
     feed.gameCallsFrame = feed.gameCallsLastFrame = 0;
     feed.flip = feed.flipLogged = live_policy::FlipDecision{};
@@ -1164,6 +1234,7 @@ bool AttachLocked(Feed& feed, IDXGISwapChain* chain, IUnknown* queue, Seat seat,
     feed.resolution = live_policy::ResolutionStep{};
     feed.resolutionLogged = "";
     feed.scaleRecovery = {};
+    feed.ownScene = {};
     feed.optiRatio.Reset();
     feed.optiRatioLogged = 0.0;
     feed.dlssAskedFormat = feed.dlssAnswerFormat = DXGI_FORMAT_UNKNOWN;
@@ -1192,6 +1263,7 @@ bool AttachLocked(Feed& feed, IDXGISwapChain* chain, IUnknown* queue, Seat seat,
     feed.dlssWhyLogged = "";
     feed.dlssMotion = feed.dlssMotionLogged = live_policy::DlssMotion::eNone;
     feed.pictureDlssFrame = 0;
+    feed.engineReady = false;
     feed.dlssLogLines = 0;
     feed.jitterNext = {};
     feed.jitterIndex = 0;
@@ -1290,6 +1362,25 @@ void KeepLearnedReading(const Feed& feed) noexcept
     } catch (...) {}
 }
 
+// gameprofile.1: with nothing kept from an earlier run, the reading the game's engine is known to use is the one expected
+// (Audit::Hint). It is proven sooner where the picture bears it out, and not at all where it does not.
+void HintFromEngine(Feed& feed) noexcept
+{
+    live_policy::Hypothesis usual;
+    if (!feed.hypothesisCount || feed.hypotheses[0].declared
+        || !engine_motion::UsualReading(discovery::MotionFamily(), feed.velocityFormat, usual)) return;
+    const uint32_t index = engine_motion::IndexOf(feed.hypotheses, feed.hypothesisCount, usual);
+    if (index >= feed.hypothesisCount) return;
+    // Named against the presented frame; against an image stored upside down, its counterpart.
+    feed.audit.Hint(feed.imageUpsideDown ? TurnedReading(feed, index) : index);
+    if (feed.engineHintLogged == feed.velocityKey) return;
+    feed.engineHintLogged = feed.velocityKey;
+    char reading[32]{};
+    live_policy::DescribeHypothesis(usual, reading, std::size(reading));
+    Log(L"velocity candidate #%llu: %hs is expected, the reading %hs is known to use; the picture decides",
+        static_cast<unsigned long long>(feed.velocityKey), reading, engine_motion::FamilyName(discovery::MotionFamily()));
+}
+
 void RestartAudit(Feed& feed, const SceneCapture& capture, uint64_t frame) noexcept
 {
     // V1.8 game inputs: the vectors a game handed its upscaler or frame generator come with the scale it declared. That
@@ -1338,6 +1429,7 @@ void RestartAudit(Feed& feed, const SceneCapture& capture, uint64_t frame) noexc
     // every frame is then compared, as while learning, so a reading that does not fit this run's texture is dropped
     // within a few pairs of movement (Watch), and DLSS does not wait for the picture to prove it again.
     feed.motionLayout = layout;
+    feed.layouts.Restart(layout);
     const int learned = carry ? -1 : LearnedReading(feed, capture.velocityFormat);
     const bool takeover = feed.resources.Take(capture.velocityKey,capture.velocityWidth,capture.velocityHeight,
         capture.velocityFormat,layout,frame,feed.audit);
@@ -1347,11 +1439,15 @@ void RestartAudit(Feed& feed, const SceneCapture& capture, uint64_t frame) noexc
     else {
         feed.audit.Start(feed.hypothesisCount, feed.hypotheses);
         if (learned >= 0) feed.audit.Hint(uint32_t(learned));
+        if (feed.provenFormat == capture.velocityFormat)
+            feed.audit.Hold(feed.imageUpsideDown ? TurnedReading(feed, feed.provenReading) : feed.provenReading);
     }
     feed.auditLogged = feed.audit.State();
     feed.auditFlipLogged = feed.audit.FlipKnown();
     feed.auditTurnsLogged = 0;
-    compose::ResetHistory();
+    // motionkeep.3: another texture of the same size over the same picture: only the audit starts again, the camera and
+    // the picture's history go on.
+    compose::ResetHistory(oldWidth != capture.velocityWidth || oldHeight != capture.velocityHeight);
     if (carry)
         Log(L"velocity candidate #%llu format=%u %ux%u draws=%u: the proof of %hs at %ux%u carried over (the game's resolution "
             L"changed); the watch keeps checking it", static_cast<unsigned long long>(capture.velocityKey),
@@ -1391,10 +1487,30 @@ void LogReadings(const Feed& feed) noexcept
 void Trace(Feed& feed, const live_policy::FeedDecision& decision, const SceneCapture& capture, const Status& status) noexcept
 {
     char observer[640]{};   // room for the observer's last fields, the jitter it saw and its anti-aliasing pass (d3d12taa.1)
-    if (feed.bridged) bridge::Describe(observer, std::size(observer));
+    if (feed.vulkan) vulkan_front::Describe(observer, std::size(observer));
+    else if (feed.bridged) bridge::Describe(observer, std::size(observer));
     else if (feed.optiD3D11) live_opti::Describe11(observer, std::size(observer));
     else live12::Describe(observer, std::size(observer));
     const seat_dlssg::Status dlssg = feed.seat == Seat::eDlssg ? seat_dlssg::Snapshot() : seat_dlssg::Status{};
+    // slowspells.1: the frames since the last status line, the longest of them, and what the mod's own work took of it
+    // and of a frame, part by part (cost.h; the calls a frame after each).
+    {
+        double each[cost::kParts]{}, calls[cost::kParts]{};
+        const double frames = feed.spans.frames ? double(feed.spans.frames) : 1.0;
+        for (uint32_t part = 0; part < cost::kParts; ++part) {
+            const uint64_t ticks = cost::gTicks[part].load(std::memory_order_relaxed), made = cost::gCalls[part].load(std::memory_order_relaxed);
+            each[part] = cost::Milliseconds(ticks - feed.costTicks[part]) / frames;
+            calls[part] = double(made - feed.costCalls[part]) / frames;
+            feed.costTicks[part] = ticks;
+            feed.costCalls[part] = made;
+        }
+        Log(L"status frame_time frames=%u mean=%.1f ms slowest=%.1f ms (the mod's own work in it %.1f ms) over_50ms=%u | the mod's own "
+            L"work a frame %.2f ms: buffers %.2f ms in %.0f, targets %.2f ms in %.0f, passes %.2f ms in %.0f, present %.2f ms in %.0f",
+            feed.spans.frames, feed.spans.total / frames, feed.spans.slowest, feed.spans.slowestOwn, feed.spans.slow,
+            feed.spans.own / frames, each[cost::kBuffers], calls[cost::kBuffers], each[cost::kTargets], calls[cost::kTargets],
+            each[cost::kPasses], calls[cost::kPasses], each[cost::kPresent], calls[cost::kPresent]);
+        feed.spans = live_policy::FrameSpans{};
+    }
     // The module's log keeps 768 characters of a line: which way up the scene's targets are goes on one of its own.
     Log(L"status targets: depth read %hs (on the word of: %hs, setting=%hs) | edges say %hs, votes as_stored=%u mirrored=%u "
         L"neither=%u | velocity way_up=%hs turns=%u rejections=%u losses=%u watch=%.3f windows=%u",
@@ -1427,7 +1543,7 @@ void Trace(Feed& feed, const live_policy::FeedDecision& decision, const SceneCap
     // standing still because the fit had no inverse.
     Log(L"status camera_fill switch=%d frames=%u fitted=%u held=%u game_camera=%u judged=%u used=%u faded=%u | game vectors %.0f, kept %.0f, "
         L"miss %.2f px, camera motion %.1f px | picture moved/still=%.3f | without vectors %.1f%%, filled %.1f%%, "
-        L"carried light %.1f%% (switch=%d) | camera_motion=%hs/%hs off the camera %.1f%%, replaced %.1f%%, backed %.1f%% | nearest kept %.4f "
+        L"carried light %.1f%% (switch=%d, stays put %.1f%%) | camera_motion=%hs/%hs off the camera %.1f%%, replaced %.1f%%, backed %.1f%% | nearest kept %.4f "
         L"| generator camera switch=%d fitted=%llu age=%.1f still=%llu "
         L"refused=%llu | lens fov %.1f deg (%hs), estimate %.1f deg from %llu turns | pose switch=%d steps=%llu at "
         L"(%.2f %.2f %.2f) facing (%.2f %.2f %.2f)", feed.switches.cameraFill, fill.frames, fill.fitted, fill.held,
@@ -1435,7 +1551,7 @@ void Trace(Feed& feed, const live_policy::FeedDecision& decision, const SceneCap
         double(fill.kept) / fitted,
         fill.miss / fitted, fill.motion / fitted, fill.still ? double(fill.moved) / double(fill.still) : 0.0,
         100.0 * double(fill.empty) / texels, 100.0 * double(fill.filled) / texels, 100.0 * double(fill.carried) / texels,
-        feed.switches.carriedLight, live_policy::CameraMotionName(feed.switches.cameraMotion),
+        feed.switches.carriedLight, 100.0 * double(fill.stayed) / texels, live_policy::CameraMotionName(feed.switches.cameraMotion),
         live_policy::CameraMotionName(feed.cameraMotionUsed), 100.0 * double(fill.off) / texels,
         100.0 * double(fill.replaced) / texels, 100.0 * double(fill.backed) / texels, double(fill.nearest), feed.switches.generatorCamera,
         static_cast<unsigned long long>(dlssg.cameraFitted),
@@ -1456,6 +1572,14 @@ void Trace(Feed& feed, const live_policy::FeedDecision& decision, const SceneCap
         feed.unityVectorsAsked, camera.vectors, camera.vectorsWhy && *camera.vectorsWhy ? camera.vectorsWhy : "-",
         camera.depthTextureMode, camera.lensKnown ? "read" : "-", double(camera.fovDegrees), double(camera.nearPlane),
         double(camera.farPlane), camera.orthographic);
+    // flat2d.1, since the last status line: the frames the picture's layers were looked for on, how many were found, and
+    // how much of the picture they moved; then what the scene's depth target was found to hold, and the interface's rule.
+    Log(L"status layers: switch=%d frames=%u found=%.1f a frame, %.1f%% of the picture | "
+        L"depth target #%llu holds=%hs full=%d most=%.1f%% switch=%d | interface stands switch=%d", feed.switches.pictureLayers, fill.layered,
+        fill.layered ? double(fill.layers) / double(fill.layered) : 0.0, 100.0 * double(fill.layerTexels) / texels,
+        static_cast<unsigned long long>(feed.depthKey), feed.depthContents.Name(), feed.depthContents.Full(feed.depthKey),
+        100.0 * double(feed.depthContents.Most()), feed.switches.depthContents,
+        feed.switches.interfaceStands);
     // gamecam.1: the game's camera against its own vectors (live_policy::CameraTrust): trusted now, votes for and against it
     // so far, rounds decided and of them against, frames left out, the frame it rests until, and the last telling frame's
     // share of the vectors off the camera and of those backed by the picture, and (camtrust.1) its world's moved/still.
@@ -1494,7 +1618,7 @@ void Trace(Feed& feed, const live_policy::FeedDecision& decision, const SceneCap
     }
     if (feed.seat != Seat::eDlssg) return;
     if (feed.bridged) {
-        char scene[160]{}, redirect[320]{};
+        char scene[160]{}, redirect[512]{};
         bridge::DescribeScene(scene, std::size(scene));
         live11::DescribeRedirect(redirect, std::size(redirect));
         const unity_screen::Outcome unity = unity_screen::Last();
@@ -1525,6 +1649,7 @@ void Trace(Feed& feed, const live_policy::FeedDecision& decision, const SceneCap
         char cvars[160]{};
         unreal_cvars::Describe(cvars, sizeof(cvars));
         Log(L"status %hs", cvars);
+        unreal_cvars::Watch();
     }
     Log(L"status dlss=%hs quality=%hs why=%hs %ux%u -> %ux%u frames=%llu evaluated=%llu refused=%u out_of_vram=%llu switch=%d motion=%hs vectors=%hs (camera_motion_for_dlss=%d) | "
         L"jitter switch=%d on=%d frame=(%.3f,%.3f) mixed=%d stops=%u flip=%d/%d | game_jitter period=%u taa_left_out=%d "
@@ -1579,6 +1704,7 @@ void DiscoveryLocked(Feed& feed, const live_policy::FeedDecision& decision, cons
     f.frames = feed.frame;
     f.fed = feed.fed;
     f.depth = status.depth;
+    f.depthEmpty = status.depthEmpty;
     f.depthWidth = capture.depthWidth;
     f.depthHeight = capture.depthHeight;
     f.depthFormat = uint32_t(capture.depthRead);
@@ -1643,7 +1769,8 @@ void DiscoveryLocked(Feed& feed, const live_policy::FeedDecision& decision, cons
     f.dlssgStatus = dlssg.statusBits;
     f.dlssgPresented = dlssg.presented;
     f.dlssgMax = dlssg.maxGenerated;
-    if (feed.bridged) bridge::Describe(f.observer, std::size(f.observer));
+    if (feed.vulkan) vulkan_front::Describe(f.observer, std::size(f.observer));
+    else if (feed.bridged) bridge::Describe(f.observer, std::size(f.observer));
     else live12::Describe(f.observer, std::size(f.observer));
     discovery::UpdateFacts(f);
 }
@@ -1668,14 +1795,16 @@ void RefreshSwitchesLocked(Feed& feed) noexcept
         if (read.dlss == held.dlss && read.dlssAnyMotion == held.dlssAnyMotion && read.dlssCameraMotion == held.dlssCameraMotion
             && read.jitter == held.jitter
             && read.jitterFlipX == held.jitterFlipX && read.jitterFlipY == held.jitterFlipY && read.flip == held.flip
-            && read.dlssMode == held.dlssMode && read.optiDlssMode == held.optiDlssMode
-            && read.gameMotionBlur == held.gameMotionBlur && read.gameTaa == held.gameTaa
+            && read.dlssMode == held.dlssMode && read.namedDlssMode == held.namedDlssMode && read.optiDlssMode == held.optiDlssMode
+            && read.gameMotionBlur == held.gameMotionBlur && read.gameTaa == held.gameTaa && read.gameSpeed == held.gameSpeed
             && read.gameJitterFlipX == held.gameJitterFlipX && read.gameJitterFlipY == held.gameJitterFlipY
             && read.cameraFill == held.cameraFill && read.carriedLight == held.carriedLight
             && read.generatorCamera == held.generatorCamera && read.cameraMotion == held.cameraMotion
             && read.generatorFov == held.generatorFov && read.generatorPose == held.generatorPose
             && read.unrealView == held.unrealView && read.cameraRead == held.cameraRead && read.pictureOnly == held.pictureOnly
             && read.pictureCamera == held.pictureCamera && read.unityVectors == held.unityVectors
+            && read.pictureLayers == held.pictureLayers && read.depthContents == held.depthContents
+            && read.interfaceStands == held.interfaceStands
             && read.ignoreDepth == held.ignoreDepth && read.ignoreVelocity == held.ignoreVelocity
             && read.gameDlss == held.gameDlss && read.gameCamera == held.gameCamera && read.gameUpsideDown == held.gameUpsideDown
             && read.layerView == held.layerView && read.layerViewOpacity == held.layerViewOpacity
@@ -1708,9 +1837,11 @@ void RefreshSwitchesLocked(Feed& feed) noexcept
         held.jitterFlipY = read.jitterFlipY;
         held.flip = read.flip;
         held.dlssMode = read.dlssMode;
+        held.namedDlssMode = read.namedDlssMode;
         held.optiDlssMode = read.optiDlssMode;
         held.gameMotionBlur = read.gameMotionBlur;
         held.gameTaa = read.gameTaa;
+        held.gameSpeed = read.gameSpeed;
         held.gameJitterFlipX = read.gameJitterFlipX;
         held.gameJitterFlipY = read.gameJitterFlipY;
         held.cameraFill = read.cameraFill;
@@ -1723,13 +1854,17 @@ void RefreshSwitchesLocked(Feed& feed) noexcept
         held.cameraRead = read.cameraRead;
         held.pictureOnly = read.pictureOnly;
         held.pictureCamera = read.pictureCamera;
+        held.pictureLayers = read.pictureLayers;
+        held.depthContents = read.depthContents;
+        held.interfaceStands = read.interfaceStands;
         held.unityVectors = read.unityVectors;
         held.ignoreDepth = read.ignoreDepth;
         held.ignoreVelocity = read.ignoreVelocity;
         Log(L"switches read again: dlss=%d motion=%hs camera_motion_for_dlss=%d jitter=%d flip=%d/%d scene_flip=%hs dlss_mode=%ls game_motion_blur=%hs "
             L"game_taa=%hs game_jitter_flip=%d/%d camera_fill=%d carried_light=%d generator_camera=%d camera_motion=%hs "
             L"generator_fov=%.1f (below 0 auto, 0 stand-in) generator_pose=%d unreal_view=%d camera_read=%d picture_only=%d "
-            L"picture_camera=%d unity_vectors=%d ignore_depth=%d ignore_velocity=%d", held.dlss,
+            L"picture_camera=%d unity_vectors=%d ignore_depth=%d ignore_velocity=%d picture_layers=%d depth_contents=%d "
+            L"interface_stands=%d", held.dlss,
             held.dlssAnyMotion ? "any" : "proven", held.dlssCameraMotion, held.jitter, held.jitterFlipX, held.jitterFlipY,
             live_policy::FlipName(held.flip),
             live_policy::DlssModeKey(held.dlssMode), held.gameMotionBlur ? "kept" : "left_out",
@@ -1737,7 +1872,7 @@ void RefreshSwitchesLocked(Feed& feed) noexcept
             held.carriedLight, held.generatorCamera, live_policy::CameraMotionName(held.cameraMotion),
             held.generatorFov > 0.0f ? double(held.generatorFov) * 180.0 / 3.14159265358979323846 : double(held.generatorFov),
             held.generatorPose, held.unrealView, held.cameraRead, held.pictureOnly, held.pictureCamera, held.unityVectors, held.ignoreDepth,
-            held.ignoreVelocity);
+            held.ignoreVelocity, held.pictureLayers, held.depthContents, held.interfaceStands);
     } catch (...) {}
 }
 
@@ -1837,10 +1972,10 @@ bool EnsureDlssOutputLocked(Feed& feed, DXGI_FORMAT format, uint32_t width, uint
     return true;
 }
 
-bool EnsureShowLocked(Feed& feed, DXGI_FORMAT targetFormat) noexcept
+bool EnsureShowLocked(Feed& feed, DXGI_FORMAT targetFormat, bool decode = false) noexcept
 {
     if (feed.showFailed) return false;
-    if (feed.showPipeline && feed.showFormat == targetFormat) return true;
+    if (feed.showPipeline && feed.showFormat == targetFormat && feed.showDecodes == decode) return true;
     const auto fail = [&](const char* step, HRESULT hr) {
         feed.showFailed = true;
         Log(L"DLSS output cannot be drawn into a format %u back buffer: %hs 0x%08X", unsigned(targetFormat), step, unsigned(hr));
@@ -1886,7 +2021,7 @@ bool EnsureShowLocked(Feed& feed, DXGI_FORMAT targetFormat) noexcept
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
     desc.pRootSignature = feed.showRoot.Get();
     desc.VS = dxbc::ShowVS;
-    desc.PS = dxbc::ShowPS;
+    desc.PS = decode ? dxbc::ShowDecodedPS : dxbc::ShowPS;
     desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
     desc.SampleMask = ~0u;
     desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
@@ -1901,6 +2036,7 @@ bool EnsureShowLocked(Feed& feed, DXGI_FORMAT targetFormat) noexcept
     const HRESULT hr = device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(feed.showPipeline.ReleaseAndGetAddressOf()));
     if (FAILED(hr) || !feed.showPipeline) return fail("pipeline", hr);
     feed.showFormat = targetFormat;
+    feed.showDecodes = decode;
     return true;
 }
 
@@ -2022,6 +2158,7 @@ DlssOutcome RunDlssLocked(Feed& feed, const SceneCapture& capture, bool composed
     out.renderWidth = image ? image->width : out.outputWidth;
     out.renderHeight = image ? image->height : out.outputHeight;
     const DXGI_FORMAT inputFormat = image ? image->format : target.Format;
+    const bool sceneReferred = SceneReferred(inputFormat) && !(image && image->display);   // gameprofile.4: SceneColor::display
 
     live_policy::DlssInputs in;
     const char* unavailable = "";
@@ -2038,7 +2175,7 @@ DlssOutcome RunDlssLocked(Feed& feed, const SceneCapture& capture, bool composed
     if (out.motion == live_policy::DlssMotion::ePicture) feed.pictureDlssFrame = feed.frame ? feed.frame : 1;
     in.mixedJitter = capture.jitterMixed;
     // Never on top of the game's own anti-aliasing (alpha.32), unless the switch keeps that on.
-    in.taaKept = capture.taaKept && !switches.gameTaa;
+    in.taaKept = capture.taaKept && !switches.gameTaa && !feed.keptTaa.over;
     in.feedWidth = frame.width;
     in.feedHeight = frame.height;
     in.inputWidth = out.renderWidth;
@@ -2049,7 +2186,7 @@ DlssOutcome RunDlssLocked(Feed& feed, const SceneCapture& capture, bool composed
         ? DlssOutputFormatLocked(feed, targetView != DXGI_FORMAT_UNKNOWN ? targetView : target.Format) : DXGI_FORMAT_UNKNOWN;
     in.formatOk = outputFormat != DXGI_FORMAT_UNKNOWN && DlssReads(inputFormat);
     if (in.ready && in.formatOk && !opti) {
-        const bool hdr = SceneReferred(inputFormat);
+        const bool hdr = sceneReferred;
         const auto nominal = live_policy::DlssQualityFor(in.inputWidth, in.inputHeight, in.outputWidth, in.outputHeight);
         const bool useRange = feed.renderRange.Contains(in.inputWidth, in.inputHeight)
             && nominal != live_policy::DlssQuality::eDlaa && feed.rangeQuality != live_policy::DlssQuality::eDlaa;
@@ -2065,6 +2202,22 @@ DlssOutcome RunDlssLocked(Feed& feed, const SceneCapture& capture, bool composed
         in.rangeQuality = feed.rangeQuality;
     }
     out.step = feed.dlss.Update(in);
+    // unrealup.1: at the present, on a frame whose anti-aliasing pass DLSS did not get (TaaEventLocked says when it did).
+    if (feed.unreal && !Observes11(feed) && !list) {
+        const bool atSceneSize = live_policy::TaaAtSceneSize(capture.taaWidth, capture.taaHeight, capture.taaOutputWidth,
+            capture.taaOutputHeight, feed.width, feed.height);
+        feed.unrealUpsample.Frame(capture.depthFresh, atSceneSize);
+        if (atSceneSize) feed.taa12SceneWidth = capture.taaWidth;
+    }
+    // indiefix.2: on DirectX 11 as well (How To Fish: a pass that never proved to lead to the screen held DLSS for good).
+    if (capture.taaLeftOut) {
+        if (Observes11(feed)) feed.keptTaa.Taken();
+    } else if (Observes11(feed) && !capture.taaKept) {
+        feed.keptTaa.Unseen();
+    } else if (feed.keptTaa.Update(in.taaKept && !strcmp(out.step.why, "game_taa_kept"), capture.depthWidth, capture.depthHeight))
+        Log(L"the game's anti-aliasing pass: %hs", feed.keptTaa.over
+            ? "found in every frame and never taken: DLSS runs on the finished picture instead, until the pass is taken or the scene's size changes"
+            : "the scene's size changed: DLSS waits for the pass again");
     if (out.step.state == live_policy::DlssState::eOff && switches.dlss && !seat)
         out.step.why = optiMissing && *optiMissing ? optiMissing : "seat";
     else if (out.step.state == live_policy::DlssState::eUnavailable)
@@ -2095,12 +2248,14 @@ DlssOutcome RunDlssLocked(Feed& feed, const SceneCapture& capture, bool composed
               "what moves of itself gets the camera's motion; DlssCameraMotion=0 turns it off)" : "");
     }
 
-    // A copy takes DLSS's image over where both formats are of one family (a typeless output of the game's included).
-    const bool draw = !live_policy::CopiesTo(outputFormat, target.Format);
+    // A copy takes DLSS's image over where both formats are of one family (a typeless output of the game's included). Out
+    // of sRGB it is drawn whatever the formats.
+    const bool decode = image && image->decodeOutput;
+    const bool draw = decode || !live_policy::CopiesTo(outputFormat, target.Format);
     const char* failed = nullptr;
     if (draw && recording != feed.list.Get()) failed = "output_format";   // nothing is drawn on the game's list
     else if (!EnsureDlssOutputLocked(feed, outputFormat, out.outputWidth, out.outputHeight)) failed = "output_texture";
-    else if (draw && !EnsureShowLocked(feed, target.Format)) failed = "output_pipeline";
+    else if (draw && !EnsureShowLocked(feed, target.Format, decode)) failed = "output_pipeline";
     else {
         bool evaluated = false, skipped = false;
         if (opti) {
@@ -2114,7 +2269,7 @@ DlssOutcome RunDlssLocked(Feed& feed, const SceneCapture& capture, bool composed
             upscale.outputWidth = out.outputWidth;
             upscale.outputHeight = out.outputHeight;
             upscale.quality = out.step.quality;
-            upscale.hdr = SceneReferred(inputFormat);
+            upscale.hdr = sceneReferred;
             // optigaps.1: the estimate from the fits where GeneratorFov is auto (FillOptiLocked's).
             upscale.cameraVerticalFov = frame.generatorFov > 0.0f ? frame.generatorFov
                 : frame.generatorFov < 0.0f && feed.optiLens.Known() ? float(feed.optiLens.FovY()) : 0.0f;
@@ -2154,7 +2309,7 @@ DlssOutcome RunDlssLocked(Feed& feed, const SceneCapture& capture, bool composed
             upscale.outputWidth = out.outputWidth;
             upscale.outputHeight = out.outputHeight;
             upscale.quality = out.step.quality;
-            upscale.hdr = SceneReferred(inputFormat);
+            upscale.hdr = sceneReferred;
             evaluated = seat_dlssg::Evaluate(recording, frame, upscale);
         }
         if (evaluated) {
@@ -2191,7 +2346,7 @@ void ResolutionLocked(Feed& feed, const DlssOutcome& dlss, const Prepared& prepa
 {
     live_policy::ResolutionInputs in;
     in.mode = ModeLocked(feed, &in.scale);
-    in.bridged = feed.bridged;
+    in.bridged = feed.bridged && !feed.vulkan;
     // d3d12dlss.1: the DLSS-G seat's chain presents at its display's size when the game renders smaller.
     // optigaps.1: and OptiScaler's DirectX 12 chain, which the menu's proxy keeps at its display's size the same way.
     in.scaledOutput = (!feed.bridged && feed.seat == Seat::eDlssg && Config().scaleOutput) || (OptiScaledChain(feed) && OptiUpscales(feed));
@@ -2202,6 +2357,8 @@ void ResolutionLocked(Feed& feed, const DlssOutcome& dlss, const Prepared& prepa
         in.windowWidth = uint32_t(client.right);
         in.windowHeight = uint32_t(client.bottom);
     }
+    // gameprofile.5: Creation Engine renders whole steps of its own only: the mode's nearest size that has the screen's shape.
+    if (feed.creation) in.scale = creation_policy::PartScale(live_policy::DlssModeScale(in.mode), in.windowWidth, in.windowHeight);
     in.atWindow = in.windowWidth && dlss.outputWidth == in.windowWidth && dlss.outputHeight == in.windowHeight;
     in.gameWidth = dlss.renderWidth;
     in.gameHeight = dlss.renderHeight;
@@ -2228,6 +2385,12 @@ void ResolutionLocked(Feed& feed, const DlssOutcome& dlss, const Prepared& prepa
                 live_policy::DlssModeKey(in.mode), fromsoftWhy, dlss.renderWidth, dlss.renderHeight);
         }
     }
+    // fromsoftres.5: back at the player's resolution by the engine's own doing (the window left and taken again in full
+    // screen): asked again, not counted among the asks of a game that keeps changing it.
+    if (fromsoft && fromsoft_screen::TakeReturned()) feed.resolutionAsks = 0;
+    // fromsoftres.5: no DLSS mode wants a size any more: the player's own.
+    if (!unity && chainKept && (in.mode == live_policy::DlssMode::eGame || !feed.switches.dlss))
+        fromsoft_screen::GiveBack(dlss.renderWidth, dlss.renderHeight);
     // fromsoftres.3: the engine takes only a size its list for the screen mode holds; the mode's size is the listed one
     // nearest it (live_policy::ListedModeSize).
     uint32_t fromsoftListed[2 * scene_feed::fromsoft_policy::kMaxListSizes]{};
@@ -2251,8 +2414,10 @@ void ResolutionLocked(Feed& feed, const DlssOutcome& dlss, const Prepared& prepa
     // at shows in its camera's image (the scene event's), else in the size of the scene's depth.
     // An Unreal game renders at the size of the part of its targets the scene fills (its screen percentage), which its
     // depth is cut to (alpha.29); the menu says what to set it to.
-    in.unreal = feed.unreal && in.mode != live_policy::DlssMode::eGame;
-    in.unrealControl = in.unreal && unreal_cvars::Snapshot().found;
+    // gameprofile.4: Creation Engine does the same by its own dynamic resolution, and rounds its part as freely.
+    in.unreal = (feed.unreal || feed.creation) && in.mode != live_policy::DlssMode::eGame;
+    // DirectX 12: only once the percentage is set, which waits for DLSS to take the anti-aliasing pass (UnrealScale).
+    in.unrealControl = in.unreal && (feed.creation || (Observes11(feed) ? unreal_cvars::Snapshot().found : feed.unrealScale.on));
     if ((in.engine || in.unreal) && prepared.scene && feed.sceneWidth && feed.sceneHeight) {
         in.gameWidth = feed.sceneWidth;
         in.gameHeight = feed.sceneHeight;
@@ -2278,15 +2443,44 @@ void ResolutionLocked(Feed& feed, const DlssOutcome& dlss, const Prepared& prepa
     // waiting_for_motion / game_sets_resolution in turn), which an engine route would have asked for each time.
     in.ready = in.ready || (feed.pictureDlssFrame && feed.frame >= feed.pictureDlssFrame
         && feed.frame - feed.pictureDlssFrame < live_policy::kRelearnHoldFrames);
+    // fromsoftres.6: FromSoftware's engine takes about half a second for each size. Once a mode's size was wanted, a loading
+    // screen (longer without vectors than the hold above) does not send the game to full size and back.
+    if (fromsoft) in.ready = feed.engineReady = feed.engineReady || in.ready;
+    // flat2d.3: never without a scene's depth, which DLSS cannot run without. The game would be left at the mode's size
+    // with nothing to upscale it.
+    in.ready = in.ready && !feed.flat;
     const bool unityScale = unity && feed.optiD3D11 && !feed.unreal && OptiUpscales(feed);
-    const auto last = unityScale ? unity_screen::Last() : unity_screen::Outcome{};
-    in.urp = unityScale && last.urp.identified;
-    if (feed.optiD3D11) {
+    // urpdirect.1: behind the bridge a URP game is served the same way (live_policy::PlanUrp). A game on the built-in
+    // pipeline there keeps its Screen.SetResolution and its scene event: the feed's target only asks which it is.
+    const bool urpBridge = unity && feed.bridged && !feed.unreal;
+    const auto last = unityScale || urpBridge ? unity_screen::Last() : unity_screen::Outcome{};
+    in.urp = (unityScale || urpBridge) && last.urp.identified;
+    if (urpBridge) {
+        live_policy::OwnScene& own = feed.ownScene;
+        const unity_screen::UrpTarget& asked = last.urp.checked;
+        uint32_t wantedWidth = 0, wantedHeight = 0;
+        const bool verified = in.urp && last.urp.ready && asked.scale > 0.0f && asked.width == in.windowWidth
+            && asked.height == in.windowHeight && live_policy::SceneSize(in, asked.scale, wantedWidth, wantedHeight);
+        const bool found = own.on, ready = own.Ready();
+        own.Update(in.urp && in.dlss && in.engine && in.atWindow, verified, wantedWidth, wantedHeight,
+            prepared.capture.depthFresh ? in.gameWidth : 0, prepared.capture.depthFresh ? in.gameHeight : 0, in.windowWidth, in.windowHeight);
+        if (own.on && !found)
+            Log(L"URP: the game draws its scene at a size of its own (%ux%u where the pipeline's scale %.3f gives %ux%u): its scale is "
+                L"left alone", in.gameWidth, in.gameHeight, double(asked.scale), wantedWidth, wantedHeight);
+        if (own.Ready() && !ready)
+            Log(L"URP: DLSS takes the game's own %ux%u scene where the game stretches it to %ux%u", own.width, own.height,
+                in.windowWidth, in.windowHeight);
+        if (own.on) {
+            in.mode = live_policy::DlssMode::eGame;
+            in.scale = 0.0;
+        }
+    }
+    if (feed.optiD3D11 || urpBridge) {
         auto& recovery = feed.scaleRecovery;
         const bool wasBlocked = recovery.blocked;
         const bool missing = prepared.capture.depthFresh
             && (dlss.renderWidth != in.gameWidth || dlss.renderHeight != in.gameHeight);
-        recovery.Observe(in, unityScale, missing);
+        recovery.Observe(in, unityScale || in.urp, missing);
         if (recovery.blocked) {
             if (!wasBlocked) {
                 Log(L"Unity: no matching scene color for %ux%u depth over %u frames, restoring native size until the mode changes",
@@ -2297,6 +2491,8 @@ void ResolutionLocked(Feed& feed, const DlssOutcome& dlss, const Prepared& prepa
             in.mode = live_policy::DlssMode::eDlaa;
             in.scale = 0;
         }
+        if (urpBridge && feed.ownScene.Ready())
+            recovery = {feed.ownScene.width, feed.ownScene.height, in.windowWidth, in.windowHeight};
     }
     feed.resolution = live_policy::PlanResolution(in);
     if (unityScale && last.windowed && !in.urp && in.engine && feed.resolution.width
@@ -2309,21 +2505,26 @@ void ResolutionLocked(Feed& feed, const DlssOutcome& dlss, const Prepared& prepa
         feed.askedWidth = feed.askedHeight = 0;
     }
     bool reconcile = false;
-    if (feed.optiD3D11) {
+    if (feed.optiD3D11 || urpBridge) {
         unity_screen::UrpTarget target;
-        if (unityScale && in.engine && in.dlss && in.atWindow && feed.resolution.width && feed.resolution.height) {
-            const double scale = feed.resolution.mode == in.mode && in.scale > 0 ? in.scale
-                : live_policy::DlssModeScale(feed.resolution.mode);
-            if (scale > 0 && scale <= 1) target = {in.windowWidth, in.windowHeight, float(scale), Config().unityNativeCanvas};
-        }
+        const live_policy::UrpPlan urp = live_policy::PlanUrp(in, feed.resolution);
+        if (urpBridge && urp.ask) {
+            // The scale only once the pipeline is known to be URP: until then, and for good in any other game, the target
+            // stays the same whatever the mode, so an ask for a resolution on its way is not taken back with it.
+            const bool scales = in.urp && urp.scale > 0.0;
+            target = {in.windowWidth, in.windowHeight, scales ? float(urp.scale) : 0.0f, scales && Config().unityNativeCanvas, true,
+                in.urp && in.dlss && !feed.switches.gameTaa};
+        } else if (unityScale && urp.scale > 0.0)
+            target = {in.windowWidth, in.windowHeight, float(urp.scale), Config().unityNativeCanvas};
         reconcile = unity_screen::WantUrp(target);
         auto& recovery = feed.scaleRecovery;
         // At startup the depth may already be 1080p because the entire Unity screen is 1080p.
         // Only arm a confirmed URP camera scale after reading back the native Screen independently.
-        const bool verified = target.width && last.urp.ready && last.urp.checked == target;
+        const bool verified = target.width && target.scale > 0.0f && last.urp.ready && last.urp.checked == target;
         if (in.urp) recovery.owned = verified && target.scale < 1.0f;
         const bool fallback = recovery.width && !recovery.blocked && !feed.sceneGiveUp.Off()
-            && (last.scriptable || !feed.eventsSeenMs) && (!in.urp || (verified && target.scale < 1.0f));
+            && (last.scriptable || !feed.eventsSeenMs)
+            && (!in.urp || (verified && target.scale < 1.0f) || (urpBridge && feed.ownScene.Ready()));
         live11::SetScaleDraw(fallback ? &OnScaleDraw11 : nullptr, recovery.width, recovery.height, in.urp);
     }
     // optiupscale.1: a Unity game's ask moves the scene event onto its main camera too, which optiinput.6 leaves alone
@@ -2512,7 +2713,14 @@ void SceneEventOptiLocked(Feed& feed) noexcept
 void PlanJitterLocked(Feed& feed, const DlssOutcome* dlss) noexcept
 {
     // Ours only where the game has none of its own in use (its anti-aliasing left out, DLSS given its offset).
-    const bool on = dlss && dlss->evaluated && feed.switches.jitter && feed.dlss.JitterAllowed() && !feed.gameJitterInUse;
+    // V1.8.1: never in a DirectX 12 Unreal game. Where DLSS does not take its anti-aliasing pass, that pass (TAA, or
+    // Unreal Engine 5's TSR) has the frame first with an offset of the engine's own, and ours only shakes the picture.
+    // gameprofile.6: nor in Creation Engine, which has one wherever it wants one. Its pause menu has none: ours there left
+    // the last column and row of the picture wrong on every frame it moved left or up, and the menu's own blur spread them
+    // into bright bands that came and went (Fallout 4, 22 Dec 2026).
+    // Nor on top of an anti-aliasing pass of the game's that stayed (KeptTaa): it has the game's offset already.
+    const bool on = dlss && dlss->evaluated && feed.switches.jitter && feed.dlss.JitterAllowed() && !feed.gameJitterInUse
+        && !feed.keptTaa.over && !(feed.unreal && !Observes11(feed)) && !feed.creation;
     feed.jitterNext = {};
     if (on) feed.jitterNext = live_policy::JitterAt(feed.jitterIndex++, live_policy::JitterPhases(dlss->renderWidth, dlss->outputWidth));
     feed.jitterNextOn = on;
@@ -2542,10 +2750,17 @@ void BreakHistoryLocked(Feed& feed) noexcept
     if (feed.jitterOn || feed.jitterDue) SetObserverJitter(feed, 0.0f, 0.0f);
     feed.jitterOn = feed.jitterDue = feed.jitterNextOn = feed.gameJitterInUse = false;
     feed.jitterNext = {};
+    if (feed.unreal) unreal_cvars::Want(false, 100.0f);
+    creation_screen::Want(0.0f);
+    feed.creation = false;
+    feed.creationScale = {};
+    feed.unrealScale = {};
+    feed.unrealUpsample = {};
     if (Observes11(feed)) {
-        if (feed.unreal) unreal_cvars::Want(false, 100.0f);
         live11::SetGameEffects(false, false);
         live11::SetTaaEvent(false);
+        live11::SetCameraOffset(nullptr);
+        live11::SetWholeParts(0, 0);
         live11::SetScaleDraw(nullptr);
     } else {
         live12::SetGameEffects(false, false);
@@ -2616,6 +2831,13 @@ void TrustGameCameraLocked(Feed& feed, const compose::FillReport& before, uint64
     live_policy::CameraTrust& trust = feed.cameraTrust;
     if (!trust.Add(number, frames, judged == frames, texels, texels > empty ? texels - empty : 0, off, backed, turning, world))
         return;
+    if (trust.lastAlone) {
+        Log(L"scene camera: the game's camera does not explain how the picture moves (the world's picture moved/still %.2f on "
+            L"the last telling frame; the game writes no vectors to ask): left out until frame %llu, the feed solving the "
+            L"camera from the picture meanwhile (time %u)", trust.lastWorld,
+            static_cast<unsigned long long>(trust.restUntil), trust.distrusts);
+        return;
+    }
     Log(L"scene camera: the game's camera disagreed with the game's own vectors (the last telling frame %.0f%% of them off "
         L"it, the picture backing it on %.0f%% of those; the world's picture moved/still %.2f, below 0 not told): left out "
         L"until frame %llu, the fill fitting the camera meanwhile (time %u; camera_motion=%hs)", 100.0 * trust.lastOff,
@@ -2639,7 +2861,7 @@ ID3D12Resource* BeforeInterfaceLocked(Feed& feed, ID3D12Resource* color, const S
     ComPtr<ID3D12Device> owner;
     if (!single_overlay::native::OwnerDevice(capture.beforeUi, owner) || owner.Get() != feed.device.Get()) return nullptr;
     ++feed.layersSeen;
-    pair = {color,capture.beforeUi,capture.beforeUiState,terminal};
+    pair = {color,capture.beforeUi,capture.beforeUiState,terminal,feed.switches.interfaceStands};
     auto* texture = feed.screenProbe.Record(feed.device.Get(),feed.list.Get(),feed.listSlot,
         feed.frame,feed.fence->GetCompletedValue(),pair);
     if (texture) ++feed.layersUsed;
@@ -2664,6 +2886,9 @@ void PrepareLocked(Feed& feed, Prepared& out, uint64_t number, ID3D12Resource* c
     const uint32_t collected = compose::Collect(pairs, uint32_t(std::size(pairs)));
     const compose::FillReport fillBefore = feed.fillReport;
     compose::CollectFill(feed.fillReport);
+    // What the camera did in the frames just collected, by the fit.
+    const uint32_t fits = feed.fillReport.fitted - fillBefore.fitted;
+    const bool cameraMoved = fits && (feed.fillReport.motion - fillBefore.motion) / double(fits) >= live_policy::kCameraMovedPixels;
     TrustGameCameraLocked(feed, fillBefore, number);
     for (uint32_t i = 0; i < collected; ++i) {
         const auto& result = pairs[i];
@@ -2688,11 +2913,18 @@ void PrepareLocked(Feed& feed, Prepared& out, uint64_t number, ID3D12Resource* c
             }
             continue;
         }
+        if (feed.depthContents.Add(result.depthKey, result.depthPoints, result.depthVaried))
+            Log(L"depth target #%llu %hs (it differs from place to place at %u of %u points)",
+                static_cast<unsigned long long>(result.depthKey), feed.depthContents.Empty(result.depthKey)
+                ? "holds one value everywhere: nothing the game draws writes to it, so it is not the scene's depth"
+                : "holds more than one value now", result.depthVaried, result.depthPoints);
         if (result.depthKey && result.depthKey == feed.depthKey) feed.orientation.Add(result.orient);
-        if (feed.hypothesisCount && currentMotion(result)) feed.audit.Add(result);
+        if (feed.hypothesisCount && currentMotion(result)) feed.audit.Add(result, cameraMoved);
     }
     // A rejected texture gets another turn after a while.
     if (feed.hypothesisCount && feed.audit.Rest()) compose::ResetHistory(false);
+    if (feed.hypothesisCount && feed.audit.State() == live_policy::AuditState::eLearning && !feed.audit.Hinted()) HintFromEngine(feed);
+    if (Observes11(feed)) live11::SetMotionFamily(uint32_t(discovery::MotionFamily()));
     const bool flipKnown = feed.audit.FlipKnown();
     if (feed.hypothesisCount && (feed.audit.State() != feed.auditLogged || flipKnown != feed.auditFlipLogged
             || feed.audit.Turns() != feed.auditTurnsLogged)) {
@@ -2707,10 +2939,19 @@ void PrepareLocked(Feed& feed, Prepared& out, uint64_t number, ID3D12Resource* c
             feed.audit.Rejections(), flipKnown ? "known" : feed.audit.FlipOpen() ? "open" : "-", feed.audit.Turns(),
             feed.audit.WatchRatio());
         if (state != feed.auditLogged && state != live_policy::AuditState::eLearning) LogReadings(feed);
-        if (state == live_policy::AuditState::eProven && flipKnown) KeepLearnedReading(feed);
+        if (state == live_policy::AuditState::eProven && flipKnown) {
+            KeepLearnedReading(feed);
+            // motionkeep.3: held for the game's next texture of this format (Audit::Hold), as it is against the
+            // presented frame. A reading a game's call declared is the call's own.
+            if (feed.audit.Best() < feed.hypothesisCount && !feed.hypotheses[feed.audit.Best()].declared) {
+                feed.provenFormat = feed.velocityFormat;
+                feed.provenReading = feed.imageUpsideDown ? TurnedReading(feed, feed.audit.Best()) : feed.audit.Best();
+            }
+        }
         if (feed.velocityKey && (feed.velocityKey >> 32) != (kGameKey >> 32) && state != live_policy::AuditState::eLearning) {
             const bool accepted = state == live_policy::AuditState::eProven;
-            if (Observes11(feed)) live11::MotionAudit(feed.velocityKey, accepted);
+            if (feed.vulkan) vulkan_observer::MotionJudged(feed.velocityKey, accepted);
+            else if (Observes11(feed)) live11::MotionAudit(feed.velocityKey, accepted);
             else live12::MotionAudit(feed.velocityKey, accepted);
         }
         // A proof of this chain lost: the menu's mode keeps its size for a while (live_policy::ResolutionReady).
@@ -2780,6 +3021,14 @@ void PrepareLocked(Feed& feed, Prepared& out, uint64_t number, ID3D12Resource* c
             Log(L"current frame only: retained depth=%d motion=%d ignored, frame=%llu", int(retainedDepth),
                 int(retainedMotion), static_cast<unsigned long long>(number));
     }
+    // V1.8.1: a depth that keeps going away is left out until it stays (live_policy::DepthSteady).
+    if (!given && !capture.gameInput) {
+        const bool before = feed.depthSteady.held;
+        if (!feed.depthSteady.Update(capture.depth && capture.depthFresh)) capture.depthFresh = false;
+        if (before != feed.depthSteady.held && ++feed.depthHolds <= 12)
+            Log(L"scene depth %hs", feed.depthSteady.held
+                ? "keeps going away: left out until it has been there without a break, so DLSS stays off instead of switching" : "is steady again: used");
+    }
     if (!capture.depthFresh) {
         capture.depth = nullptr;
         capture.depthWidth = capture.depthHeight = 0;
@@ -2790,8 +3039,10 @@ void PrepareLocked(Feed& feed, Prepared& out, uint64_t number, ID3D12Resource* c
         capture.velocity = nullptr;
         capture.velocityWidth = capture.velocityHeight = 0;
     }
-    if (capture.depth && capture.depthKey != feed.depthKey) {
+    const bool newDepthTarget = capture.depth && capture.depthKey != feed.depthKey;
+    if (newDepthTarget) {
         feed.orientation.Reset();
+        feed.depthContents.Start(capture.depthKey);
         feed.depthKey = capture.depthKey;
         Log(L"depth target #%llu read=%u %ux%u draws=%u reversed=%d/%d", static_cast<unsigned long long>(capture.depthKey),
             unsigned(capture.depthRead), capture.depthWidth, capture.depthHeight, capture.depthDraws, capture.reversedKnown,
@@ -2817,8 +3068,18 @@ void PrepareLocked(Feed& feed, Prepared& out, uint64_t number, ID3D12Resource* c
     const bool changedLayout = observedLayout && observedLayout != feed.motionLayout
         && ((observedLayout >> 60) != (feed.motionLayout >> 60)
             || (capture.depth && ((observedLayout & (1ull << 59)) || !(feed.motionLayout & (1ull << 59)))));
-    if (capture.velocity && (capture.velocityKey != feed.velocityKey || capture.velocityFormat != feed.velocityFormat
-        || capture.velocityWidth != feed.velocityWidth || capture.velocityHeight != feed.velocityHeight || changedLayout))
+    const bool sameTexture = capture.velocity && capture.velocityKey == feed.velocityKey && capture.velocityFormat == feed.velocityFormat
+        && capture.velocityWidth == feed.velocityWidth && capture.velocityHeight == feed.velocityHeight;
+    if (capture.velocity && changedLayout && feed.hypothesisCount
+        && live_policy::LayoutMemory::Follows(sameTexture, feed.motionLayout, observedLayout)) {
+        // motionkeep.1: the same texture in another render layout keeps its audit.
+        feed.motionLayout = observedLayout;
+        if (feed.layouts.Follow(observedLayout, number))
+            Log(L"velocity candidate #%llu: another render layout (%016llx) around the same texture; the audit goes on and "
+                L"compares every frame for %llu frames", static_cast<unsigned long long>(capture.velocityKey),
+                static_cast<unsigned long long>(observedLayout),
+                static_cast<unsigned long long>(live_policy::LayoutMemory::kRecheckFrames));
+    } else if (capture.velocity && (!sameTexture || changedLayout))
         RestartAudit(feed, capture,number);
     // V1.8: a game's declared readings follow the scale it declares this frame (dynamic resolution changes it).
     if (capture.gameInput && feed.hypothesisCount)
@@ -2826,14 +3087,40 @@ void PrepareLocked(Feed& feed, Prepared& out, uint64_t number, ID3D12Resource* c
 
     live_policy::FeedInputs inputs;
     inputs.attached = true;
-    inputs.depth = capture.depth != nullptr || settings.depth == live_policy::DepthMode::eBlank;
+    // flat2d.1: a depth target nothing was written to is none. It is still measured below, until it holds a scene. What
+    // the game itself handed over (`given`, its upscaler's inputs) is its word on its depth.
+    const bool foundDepth = capture.depth && !capture.gameInput && !given && settings.depth == live_policy::DepthMode::eScene;
+    // flat2d.6: or the game's main camera says the picture is flat, where the depth target has not told.
+    const bool observed = !capture.gameInput && !given && settings.depth == live_policy::DepthMode::eScene;
+    const unity_screen::Projection projection = unity_screen::MainCameraProjection();
+    const bool flatCamera = projection == unity_screen::Projection::eOrthographic;
+    const bool flat = observed && feed.switches.depthContents && feed.flatPicture.Update(foundDepth, capture.reversedKnown,
+        feed.depthContents.Empty(capture.depthKey), feed.depthContents.Full(capture.depthKey), flatCamera,
+        projection == unity_screen::Projection::ePerspective);
+    if (!given && flat != feed.flat) {
+        feed.flat = flat;
+        if (feed.flatLogs < 16) {
+            ++feed.flatLogs;
+            Log(L"the picture is %hs (depth %hs, main camera %hs)", flat ? "a 2D game's: no DLSS, the generator finds its own motion"
+                : "not a 2D game's", foundDepth ? feed.depthContents.Name() : "not captured",
+                flatCamera ? "orthographic"
+                : projection == unity_screen::Projection::ePerspective ? "perspective" : "not read");
+        }
+    }
+    const bool depthEmpty = foundDepth && flat;
+    const bool usedDepth = capture.depth && !depthEmpty;
+    // flat2d.3: nor is a camera read at the draws into it the scene's. In Vampire Survivors it stood still on every frame
+    // of a game that scrolls, and stood in for what the picture itself said of its motion.
+    // flat2d.4: and without the picture's layers no motion is made up for a 2D game: the generator finds its own.
+    if (flat) capture.gameCameraKnown = capture.gameCameraStored = false;
+    inputs.depth = usedDepth || settings.depth == live_policy::DepthMode::eBlank;
     inputs.candidate = capture.velocity != nullptr && feed.hypothesisCount != 0;
     inputs.audit = feed.audit.State();
     inputs.mode = settings.motion;
     // floor.1: a frame without the scene's depth is fed all the same, and one without proven vectors gets the
     // camera's motion from the picture.
     inputs.pictureOnly = feed.switches.pictureOnly;
-    inputs.pictureCamera = feed.switches.pictureCamera;
+    inputs.pictureCamera = feed.switches.pictureCamera && (!flat || feed.switches.pictureLayers);
     const live_policy::FeedDecision decision = live_policy::Decide(inputs);
     out.decision = decision;
     // OptiScaler may run XeFG behind its DLSS-G output too. Only stabilize observed
@@ -2844,16 +3131,27 @@ void PrepareLocked(Feed& feed, Prepared& out, uint64_t number, ID3D12Resource* c
         const auto desc = color && !image ? color->GetDesc() : D3D12_RESOURCE_DESC{};
         // Same choice of grid as compose::Record: actual depth, velocity, then picture.
         const live_policy::GeneratorDepth::Layout layout{
-            capture.depth ? capture.depthWidth : capture.velocity ? capture.velocityWidth : image ? image->width : uint32_t(desc.Width),
-            capture.depth ? capture.depthHeight : capture.velocity ? capture.velocityHeight : image ? image->height : desc.Height,
+            usedDepth ? capture.depthWidth : capture.velocity ? capture.velocityWidth : image ? image->width : uint32_t(desc.Width),
+            usedDepth ? capture.depthHeight : capture.velocity ? capture.velocityHeight : image ? image->height : desc.Height,
             image ? image->left : 0, image ? image->top : 0, image ? image->format : desc.Format, upsideDown};
-        depthStep = nextDepth.Update(number, layout, capture.gameReset, capture.depth != nullptr,
+        depthStep = nextDepth.Update(number, layout, capture.gameReset, usedDepth,
             {capture.reversedKnown, capture.reversed});
         out.holdOptiDepth = depthStep.hold;
     } else nextDepth = {};
-    const uint32_t sources = (capture.depth ? 1u : 0u) | (uint32_t(decision.motion) << 1)
+    const uint32_t sources = (usedDepth ? 1u : 0u) | (uint32_t(decision.motion) << 1)
         | (capture.gameInput << 8) | (upsideDown ? 0x80u : 0u) | 0x40u | (separated ? 0x10000u : 0u);
-    if ((feed.lastInputs && feed.lastInputs != sources) || capture.gameReset || depthStep.reset || depthStep.hold) {
+    // Only where the motion comes from changed, between the game's vectors and the picture camera: the history goes on.
+    const bool handover = feed.lastInputs && ((feed.lastInputs ^ sources) & ~(3u << 1)) == 0 && feed.switches.pictureCamera
+        && feed.switches.cameraFill
+        && live_policy::MotionHandover(live_policy::MotionSource((feed.lastInputs >> 1) & 3u), decision.motion);
+    // depthmiss.1: nor does one frame without the depth end the camera (live_policy::CameraThroughMiss). The generator
+    // keeps its pair over it as below, and what the audit and the orientation measured starts over as it did.
+    const bool throughMiss = live_policy::CameraThroughMiss(depthStep, feed.lastInputs, sources, capture.gameReset, newDepthTarget);
+    // A second one in a row does: its fits go, as they did on the first.
+    if (feed.throughMiss && !usedDepth) compose::ForgetCamera();
+    feed.throughMiss = throughMiss && !usedDepth;
+    if (throughMiss) compose::ResetHistory(false);
+    else if ((feed.lastInputs && feed.lastInputs != sources && !handover) || capture.gameReset || depthStep.reset || depthStep.hold) {
         compose::ResetHistory();
         // The camera fit and audits still lose their depth history. FG can keep its pair
         // only if the missing depth is the sole change, with the same motion source.
@@ -2888,6 +3186,7 @@ void PrepareLocked(Feed& feed, Prepared& out, uint64_t number, ID3D12Resource* c
             capture.gameCameraKnown = false;
             ++feed.cameraLeftOut;
         } else {
+            ++feed.cameraUsedFrames;
             const uint32_t turnWidth = capture.depthWidth ? capture.depthWidth : capture.velocityWidth;
             const uint32_t turnHeight = capture.depthWidth ? capture.depthHeight : capture.velocityHeight;
             if (live_policy::CameraTurnPixels(capture.gameCamera, turnWidth, turnHeight) >= live_policy::CameraTrust::kTurningPixels)
@@ -2907,7 +3206,14 @@ void PrepareLocked(Feed& feed, Prepared& out, uint64_t number, ID3D12Resource* c
     composing.motion = decision.motion;
     // Where the game left no vector, the camera's own motion (the composer judges each frame whether to use it).
     composing.fill = feed.switches.cameraFill;
+    // motionkeep.1: the picture speaks for the places the game left empty, and near ones are the world in a game whose
+    // camera is known.
+    composing.fillPicture = feed.switches.pictureCamera;
+    composing.worldNear = live_policy::WorldNear(feed.cameraUsedFrames, feed.cameraTrust.distrusts);
     composing.light = feed.switches.carriedLight;
+    composing.layers = feed.switches.pictureLayers;
+    composing.depthEmpty = depthEmpty;
+    composing.depthMissed = feed.throughMiss;
     // The game's own camera where the observer read it this frame (ue4view.1), in place of the fit.
     // V1.8: and the camera a frame generator of the game's was handed (its capture carries it only with GameInputCamera on).
     // unityview.1: and Unity's camera at the scene's depth draws.
@@ -2923,7 +3229,8 @@ void PrepareLocked(Feed& feed, Prepared& out, uint64_t number, ID3D12Resource* c
     const uint64_t phase = number % live_policy::kWatchEveryFrames;
     if (inputs.candidate && capture.velocityFresh && settings.motion != live_policy::MotionMode::eZero
         && feed.audit.State() != live_policy::AuditState::eRejected) {
-        const bool learning = feed.audit.State() == live_policy::AuditState::eLearning || feed.audit.FlipOpen();
+        const bool learning = feed.audit.State() == live_policy::AuditState::eLearning || feed.audit.FlipOpen()
+            || feed.layouts.Recheck(number);
         if (!learning && phase == 0) compose::ResetHistory(false);
         composing.audit = learning || phase < 2;
         composing.hypotheses = feed.hypotheses;
@@ -2934,6 +3241,10 @@ void PrepareLocked(Feed& feed, Prepared& out, uint64_t number, ID3D12Resource* c
     composing.orient = capture.depth != nullptr && capture.depthFresh && settings.depth == live_policy::DepthMode::eScene
         && feed.switches.flip == live_policy::Flip::eAuto
         && (capture.otherDepth.texture || feed.orientation.Verdict() == live_policy::Orient::eUnknown || phase == 1);
+    // And its contents until it held a scene once (flat2d.1), or behind a flat camera one that fills the picture (flat2d.7).
+    if (foundDepth && capture.depthFresh && feed.switches.depthContents
+        && !(flatCamera ? feed.depthContents.Full(capture.depthKey) : feed.depthContents.Settled(capture.depthKey)))
+        composing.orient = true;
     // The image the audit compares and DLSS reads: the camera's at the scene event (the scene alone), or a bridged
     // game's own when it is smaller than its window (the back buffer holds it stretched), else the back buffer.
     if (image) {
@@ -2977,9 +3288,15 @@ void PrepareLocked(Feed& feed, Prepared& out, uint64_t number, ID3D12Resource* c
         out.frame.cameraKnown = false;
         out.frame.cameraWhy = "switched_off";
     }
+    // flat2d.4: nothing turns in a 2D game. A scroll fitted as a camera's turn added up to one facing backwards
+    // (Vampire Survivors, 22 Dec).
+    if (flat) {
+        out.frame.cameraKnown = false;
+        out.frame.cameraWhy = "2d";
+    }
     // The rest of the generator's camera (camfov.1): its field of view and whether its pose follows the fits.
     out.frame.generatorFov = feed.switches.generatorFov;
-    out.frame.generatorPose = feed.switches.generatorPose;
+    out.frame.generatorPose = feed.switches.generatorPose && !flat;
     // floor.1: a Unity game's main camera tells its own field of view (unity_screen.h); it stands in for the estimate
     // while the switch asks for one. An orthographic camera has none.
     if (feed.switches.generatorFov < 0.0f && feed.switches.unityVectors) {
@@ -3009,7 +3326,7 @@ bool SceneShownLocked(Feed& feed) noexcept
     const live11::RedirectOutcome redirect = live11::LastRedirect();
     if (why && (!strcmp(why, "in_place") || !strcmp(why, "taa") || !strcmp(why, "unity_scale_draw"))) shown = true;
     else if (why && !strcmp(why, "upscaled"))
-        shown = redirect.opened && !redirect.failed && redirect.substitutions && (redirect.copied || !redirect.binds);
+        shown = redirect.opened && !redirect.failed && redirect.substitutions && (redirect.stretched || !redirect.binds);
     if (shown) {
         feed.sceneGiveUp.Shown(true, ModeLocked(feed), unity_screen::SceneCameras());
         ++feed.sceneShown;
@@ -3018,9 +3335,9 @@ bool SceneShownLocked(Feed& feed) noexcept
     if (!feed.sceneMissLogged) {
         feed.sceneMissLogged = true;
         Log(L"scene event: DLSS ran but its image did not reach the screen (scene=%hs window opened=%d closed_early=%d (%hs) "
-            L"reads_swapped=%u camera_binds=%u screen_binds=%u copied=%d); that frame's jitter is taken back", why ? why : "-",
+            L"reads_swapped=%u camera_binds=%u screen_binds=%u stretched=%d); that frame's jitter is taken back", why ? why : "-",
             redirect.opened, redirect.failed, redirect.why && *redirect.why ? redirect.why : "-", redirect.substitutions,
-            redirect.cameraBinds, redirect.binds, redirect.copied);
+            redirect.cameraBinds, redirect.binds, redirect.stretched);
     }
     const bool retrying = feed.sceneGiveUp.Retrying();
     const live_policy::DlssMode mode = ModeLocked(feed);
@@ -3464,9 +3781,28 @@ void RunFrameLocked(Feed& feed, OptiIo* opti = nullptr) noexcept
     const auto& settings = Config();
     ++feed.frame;
     feed.pace.Present(GetTickCount64());
+    const uint64_t spanNow = cost::Now(), spanOwn = cost::Total();
+    if (feed.spanAt) feed.spans.Add(cost::Milliseconds(spanNow - feed.spanAt), cost::Milliseconds(spanOwn - feed.spanOwn));
+    feed.spanAt = spanNow;
+    feed.spanOwn = spanOwn;
     feed.gameCallsLastFrame = feed.gameCallsFrame;
     feed.gameCallsFrame = 0;
     RefreshSwitchesLocked(feed);
+    // V1.8.1: a Vulkan game's upscaler inputs come with the present's capture (vulkan_front.h), not from a call here. The
+    // game's own upscaler ran on them, so the frame counts as one of a game that hands its inputs over.
+    if (feed.vulkan && settings.gameInputs) {
+        SceneCapture handed{};
+        if (bridge::Capture(handed) && handed.gameInput) {
+            feed.gameFrame = feed.frame;
+            feed.gameRuntime = handed.gameInput;
+            feed.gameCallsLastFrame = 1;
+            if (feed.gameCalls++ == 0)
+                Log(L"game inputs: the game's %hs call on Vulkan feeds the generator (depth %ux%u reversed=%d/%d, vectors %ux%u format %u "
+                    L"scale %.4f/%.4f); its own upscaler keeps running", game_inputs::RuntimeName(game_inputs::Runtime(handed.gameInput)),
+                    handed.depthWidth, handed.depthHeight, handed.reversedKnown, handed.reversed, handed.velocityWidth,
+                    handed.velocityHeight, unsigned(handed.velocityFormat), double(handed.gameScaleX), double(handed.gameScaleY));
+        }
+    }
     // floor.2: DLSS at the scene event (or at Unreal's anti-aliasing pass) given up (SceneShownLocked) is tried again,
     // once a frame: for another mode in the menu, another camera under the scene event, or after a wait. Here and not
     // in the event itself, which an Unreal game stops calling while it is given up.
@@ -3495,13 +3831,45 @@ void RunFrameLocked(Feed& feed, OptiIo* opti = nullptr) noexcept
     // needs a stable link to the image the player sees and the current frame's jitter.
     const bool taaEvent = Observes11(feed) && dlssAsked && !feed.switches.gameTaa
         && ModeLocked(feed) != live_policy::DlssMode::eGame && (feed.unreal ? !feed.sceneGiveUp.Off() : !feed.eventAsked);
-    if (Observes11(feed)) live11::SetTaaEvent(taaEvent, !feed.unreal, feed.optiD3D11 && OptiUpscales(feed));
+    if (Observes11(feed))
+        live11::SetTaaEvent(taaEvent, !feed.unreal, feed.bridged || (feed.optiD3D11 && OptiUpscales(feed)), feed.bridged);
     // A DirectX 12 game (d3d12taa.1): its passes are judged while DLSS is asked for, its anti-aliasing pass is left
     // out as the DirectX 11 one is, and DLSS takes its place on the game's list while a DLSS mode is picked (any
     // engine: the pass is found by how it is wired). Not on OptiScaler's D3D11 route, which has no D3D12 observer.
     if (!Observes11(feed)) {
         live12::SetGameEffects(dlssAsked || !gameRecent, takeTaa);
-        live12::SetTaaEvent(!feed.ngx && dlssAsked && !feed.switches.gameTaa && ModeLocked(feed) != live_policy::DlssMode::eGame);
+        const bool event12 = !feed.ngx && dlssAsked && !feed.switches.gameTaa && ModeLocked(feed) != live_policy::DlssMode::eGame;
+        live12::SetTaaEvent(event12);
+        // V1.8.1: the picked mode's size, as on DirectX 11 below, but set only while DLSS is seen to take the pass and only
+        // over a value that says what the scene renders at.
+        if (feed.unreal && !feed.ngx) {
+            const double scale = live_policy::DlssModeScale(ModeLocked(feed));
+            // indiefix.2: a value of 0 or less, found through the game's own record, is Unreal Engine 5's "the project's
+            // default": it says nothing of the size, and is the right one all the same.
+            const unreal_cvars::Status cvars = unreal_cvars::Snapshot();
+            const float percent = cvars.screenPercentage;
+            const bool fits = live_policy::ScreenPercentageFits(percent, feed.taa12Width, feed.width)
+                || (cvars.found && cvars.exact && percent <= 0.0f && feed.taa12Width);
+            const bool asked = event12 && scale > 0.0 && scale < 1.0;
+            const bool on = feed.unrealScale.Update(asked, fits, feed.frame, feed.taa12Frame, feed.taa12Run);
+            if (asked && !on && !fits && feed.taa12Run >= live_policy::UnrealScale::kTaken && !feed.unrealScaleRefused) {
+                feed.unrealScaleRefused = true;
+                Log(L"unreal (DirectX 12): the screen percentage found (%.3f) is not what the scene renders at (%u of %u wide): it is "
+                    L"left alone, and the game's own resolution setting decides", double(percent), feed.taa12Width, feed.width);
+            }
+            // unrealup.1: a pass that works at the scene's size gives DLSS nothing to upscale into. Temporal upsampling is
+            // set first, at the game's own percentage; the picked mode's follows once DLSS has the pass.
+            const bool was = feed.unrealUpsample.on;
+            const bool upsample = feed.unrealUpsample.Update(event12, unreal_cvars::Snapshot().found
+                && live_policy::ScreenPercentageFits(percent, feed.taa12SceneWidth, feed.width));
+            if (upsample != was && event12)
+                Log(upsample ? L"unreal (DirectX 12): the game's anti-aliasing works at the scene's size (%u of %u wide, r.ScreenPercentage "
+                        L"%.3f): temporal upsampling is set, so that DLSS can take its place (try %u)"
+                    : L"unreal (DirectX 12): DLSS did not get the pass with temporal upsampling set (%u of %u wide, r.ScreenPercentage "
+                        L"%.3f): the game's own setting is back (try %u)", feed.taa12SceneWidth, feed.width, double(percent),
+                    feed.unrealUpsample.attempts);
+            unreal_cvars::Want(on || upsample, on ? float(scale * 100.0) : upsample ? unreal_cvars::kGamesOwn : 100.0f);
+        }
     }
     // Unreal Engine's view buffer read at the anti-aliasing pass (ue4view.1): its exact camera offset and camera.
     // optigaps.1: the DirectX 11 observer behind the bridge and on OptiScaler's DirectX 11 route alike.
@@ -3520,6 +3888,23 @@ void RunFrameLocked(Feed& feed, OptiIo* opti = nullptr) noexcept
         const bool optiRatio = OptiUpscales(feed) && ModeLocked(feed, &optiScale) == feed.resolution.mode && optiScale > 0.0;
         const double scale = optiRatio ? optiScale : live_policy::DlssModeScale(feed.resolution.mode);
         unreal_cvars::Want(taaEvent, scale > 0.0 ? float(scale * 100.0) : 100.0f);
+    }
+    // gameprofile.4: Creation Engine renders at the mode's size through its own dynamic resolution. Nothing of its own
+    // fills the screen from that on PC, so it is asked only while its anti-aliasing pass is seen to be filled in by DLSS
+    // (or stretched, for the frames DLSS does not run on), and gets its own size back with the first frame it is not: in
+    // a menu that switches the pass off, say.
+    if (feed.bridged && !feed.unreal) {
+        feed.creation = creation_screen::Found();
+        live11::SetCameraOffset(feed.creation ? &creation_screen::Offset : nullptr);
+        live11::SetWholeParts(feed.creation ? feed.width : 0, feed.creation ? feed.height : 0);
+        if (feed.creation) {
+            const uint64_t passes = bridge::DirectPasses();
+            const double scale = creation_policy::PartScale(live_policy::DlssModeScale(feed.resolution.mode), feed.width, feed.height);
+            const bool on = feed.creationScale.Update(taaEvent && !feed.sceneGiveUp.Off() && scale > 0.0,
+                passes != feed.directPasses, feed.dlss.Running());
+            feed.directPasses = passes;
+            creation_screen::Want(on ? float(scale) : 0.0f);
+        }
     }
     // The frame about to be presented. Its size is the chain's size now: a chain resized without a call the menu's
     // proxy saw (a generator's own chain beneath it) is followed here.
@@ -3665,6 +4050,11 @@ void RunFrameLocked(Feed& feed, OptiIo* opti = nullptr) noexcept
         SceneEventOptiLocked(feed);
     }
     else if (color && !gameRecent) ResolutionLocked(feed, dlss, prepared);
+    else if (feed.bridged && gameRecent) {
+        // urpdirect.1: the game's own upscaler decides its size and brings its vectors.
+        live11::SetScaleDraw(nullptr);
+        unity_screen::ReleaseUrp(feed.window);
+    }
     UnityCameraLocked(feed);
     // V1.8: a taken-over frame generation's HUD-less image and interface go to DLSS-G with the frame, and its switch
     // decides whether DLSS-G generates.
@@ -3722,7 +4112,9 @@ void RunFrameLocked(Feed& feed, OptiIo* opti = nullptr) noexcept
     status.seat = feed.seat;
     status.seatWhy = live_policy::SeatName(feed.seat);
     status.bridged = feed.bridged;
+    status.vulkan = feed.vulkan;
     status.depth = frame.sceneDepth;
+    status.depthEmpty = feed.flat;
     status.reversedKnown = capture.reversedKnown;
     status.reversed = capture.reversed;
     // What was written: the picture camera's motion only on a frame the composer ran it on (its first frame, and one
@@ -3750,6 +4142,9 @@ void RunFrameLocked(Feed& feed, OptiIo* opti = nullptr) noexcept
     status.dlssFrames = feed.dlssFrames;
     status.dlssSwitch = feed.switches.dlss;
     status.jitterSwitch = feed.switches.jitter;
+    status.gameSpeedFps = feed.bridged && !feed.vulkan ? creation_screen::SpeedFps() : 0;
+    status.gameSpeedSwitch = feed.switches.gameSpeed;
+    status.gameSpeedMod = creation_screen::SpeedMod();
     status.jitter = capture.jittered;
     status.jitterGivenUp = !feed.dlss.JitterAllowed();
     status.dlssMode = feed.switches.dlssMode;
@@ -3964,6 +4359,13 @@ live12::TaaAnswer TaaEventLocked(Feed& feed, const live12::TaaPass& pass) noexce
     prepared.taa12 = true;
     feed.prepared = prepared;
     feed.taaRefused = "";
+    if (prepared.dlss.evaluated) {
+        feed.taa12Run = feed.taa12Frame && feed.taa12Frame + 1 == feed.frame + 1 ? feed.taa12Run + 1 : 1;
+        feed.taa12Frame = feed.frame + 1;
+        feed.taa12Width = pass.width;
+        feed.keptTaa.Taken();
+        feed.unrealUpsample.Taken();
+    }
     if (prepared.dlss.evaluated && feed.taaTaken++ == 0)
         Log(L"DLSS took the place of the game's anti-aliasing pass (DirectX 12): %ux%u -> its %ux%u output, on the game's list, with the "
             L"game's camera offset (%.3f, %.3f) as stored, period %u", pass.width, pass.height, pass.outputWidth, pass.outputHeight,
@@ -3971,21 +4373,29 @@ live12::TaaAnswer TaaEventLocked(Feed& feed, const live12::TaaPass& pass) noexce
     return prepared.dlss.evaluated ? live12::TaaAnswer::eDone : live12::TaaAnswer::eNotRun;
 }
 
-// optigaps.1: Unreal's anti-aliasing pass on OptiScaler's DirectX 11 route (live11's handler there), on the game's render
-// thread: the bridge's TAA event (alpha.29) through live_opti, which crosses the picture over and calls OnSceneColour.
+// The draw with which a scriptable Unity pipeline stretches its scaled camera image over the screen (live11's
+// ScaleHandler), on the game's render thread: DLSS on that image, and its result for the draw to read.
 bool OnScaleDraw11(const live11::ColourPass& pass, ID3D11ShaderResourceView** read) noexcept
 {
     try {
         Feed& feed = gFeed;
-        std::lock_guard lock(feed.mutex);
-        if (!feed.chain || !feed.optiD3D11 || feed.optiSuspended || !feed.switches.dlss
-            || feed.scaleRecovery.blocked || pass.width != feed.scaleRecovery.width
-            || pass.height != feed.scaleRecovery.height || feed.prepared.valid
-            || !OptiUpscales(feed) || OptiGameUpscales(feed)) return false;
-        return live_opti::ScaleEvent11(pass, &OnSceneColour, read);
+        {
+            std::lock_guard lock(feed.mutex);
+            if (!feed.chain || !Observes11(feed) || feed.optiSuspended || !feed.switches.dlss
+                || feed.scaleRecovery.blocked || pass.width != feed.scaleRecovery.width
+                || pass.height != feed.scaleRecovery.height || feed.prepared.valid) return false;
+            if (feed.optiD3D11)
+                return OptiUpscales(feed) && !OptiGameUpscales(feed) && live_opti::ScaleEvent11(pass, &OnSceneColour, read);
+            if (feed.seat != Seat::eDlssg) return false;
+        }
+        // urpdirect.1: the bridge takes its chain's lock and calls the feed inside it, as at a present, so the feed's lock
+        // is not held here (the other order would deadlock against a present on another thread).
+        return bridge::ScaleEvent(pass, read);
     } catch (...) { return false; }
 }
 
+// optigaps.1: Unreal's anti-aliasing pass on OptiScaler's DirectX 11 route (live11's handler there), on the game's render
+// thread: the bridge's TAA event (alpha.29) through live_opti, which crosses the picture over and calls OnSceneColour.
 bool OnTaaPass11(const live11::TaaPass& pass) noexcept
 {
     // globalfix.1: each refusal says why on the observer's miss line (live11::NoteTaaMiss); before, the line pointed at the
@@ -4043,6 +4453,14 @@ game_inputs::Answer GameCallLocked(Feed& feed, const game_inputs::Call& call) no
         }
         return Answer::eNotTaken;
     };
+    // dx12helper.1: a DirectX 11 game that upscales on a DirectX 12 device of its own, presented through the bridge. The
+    // bridge's observer reads its scene in DirectX 11, so the call feeds nothing, but the picture is upscaled already: no
+    // DLSS on the finished frame, and the resolution stays the game's (gameRecent).
+    if (feed.chain && feed.bridged && !feed.optiSuspended) {
+        feed.gameFrame = feed.frame + 1;
+        feed.gameRuntime = uint32_t(call.runtime);
+        return refuse("bridged_d3d11");
+    }
     if (!feed.chain || feed.optiSuspended || feed.bridged || !feed.list) return refuse("no_chain");
     if (!call.list || !call.depth.resource || !call.motion.resource || !call.color.resource) return refuse("incomplete");
     ++feed.gameCallsFrame;
@@ -4186,11 +4604,32 @@ game_inputs::Answer OnGameCall(const game_inputs::Call& call) noexcept
 // XeSS on DirectX 11 (game_inputs::Call11), on the game's render thread: the observer copies the call's depth and
 // vectors as this frame's capture, and the bridge's anti-aliasing event (as Unreal's pass has it, alpha.29) composes
 // the frame and writes DLSS's image into the call's output in XeSS's place.
+// dlss11input.1: the game's own DLSS is only read. The present composes the frame from its depth and vectors, as on Vulkan.
+// It upscales its picture whether they can be taken or not: no DLSS of the feed's on top, and the size stays the game's.
 game_inputs::Answer OnGameCall11(const game_inputs::Call11& call) noexcept
 {
     using game_inputs::Answer;
     try {
         if (!Config().gameInputs || !bridge::Active()) return Answer::eNotTaken;
+        const bool dlss = call.runtime == game_inputs::Runtime::eDlss;
+        const auto refuse = [&](const char* reason) {
+            std::lock_guard lock(gFeed.mutex);
+            if (dlss && strcmp(reason, gFeed.gameRefused)) {
+                gFeed.gameRefused = reason;
+                if (gFeed.gameDlss11Refusals++ < 8)
+                    Log(L"game inputs: the game's dlss call on DirectX 11 was not taken (%hs; depth format %u, vectors format %u, "
+                        L"%ux%u -> %ux%u); its own DLSS keeps running", reason, call.depthFormat, call.motionFormat, call.renderWidth,
+                        call.renderHeight, call.outputWidth, call.outputHeight);
+            }
+            return Answer::eNotTaken;
+        };
+        if (dlss) {
+            std::lock_guard lock(gFeed.mutex);
+            if (gFeed.gameDlss11Frame == gFeed.frame + 1) return Answer::eNotTaken;   // one a frame, the first
+            gFeed.gameFrame = gFeed.frame + 1;
+            gFeed.gameRuntime = uint32_t(call.runtime);
+        }
+        if (!call.inputs) return refuse(call.why);
         live11::GameInput in;
         in.depth = call.depth;
         in.motion = call.motion;
@@ -4198,7 +4637,8 @@ game_inputs::Answer OnGameCall11(const game_inputs::Call11& call) noexcept
         in.depthHeight = call.renderHeight;
         in.motionWidth = call.motionWidth;
         in.motionHeight = call.motionHeight;
-        in.runtime = uint32_t(game_inputs::Runtime::eXess11);
+        in.runtime = uint32_t(call.runtime);
+        in.colourDepth = dlss;
         in.scaleX = call.motionScaleX;
         in.scaleY = call.motionScaleY;
         in.jitterX = call.jitterX;
@@ -4206,16 +4646,23 @@ game_inputs::Answer OnGameCall11(const game_inputs::Call11& call) noexcept
         in.reset = call.reset;
         in.invertedKnown = call.flagsKnown;
         in.inverted = call.inverted;
-        if (!live11::OfferGameInput(in)) return Answer::eNotTaken;
+        const char* why = "";
+        if (!live11::OfferGameInput(in, &why)) return refuse(why);
         {
             std::lock_guard lock(gFeed.mutex);
             gFeed.gameFrame = gFeed.frame + 1;
             gFeed.gameRuntime = in.runtime;
+            if (dlss) {
+                gFeed.gameDlss11Frame = gFeed.frame + 1;
+                gFeed.gameRefused = "";
+            }
             if (gFeed.gameCalls++ == 0)
-                Log(L"game inputs: the game's xess_d3d11 call feeds the generator (depth %ux%u, vectors %ux%u scale %.4f/%.4f, output %ux%u)",
-                    call.renderWidth, call.renderHeight, call.motionWidth, call.motionHeight, double(call.motionScaleX),
-                    double(call.motionScaleY), call.outputWidth, call.outputHeight);
+                Log(L"game inputs: the game's %hs call feeds the generator (depth %ux%u, vectors %ux%u scale %.4f/%.4f, output %ux%u)%hs",
+                    game_inputs::RuntimeName(call.runtime), call.renderWidth, call.renderHeight, call.motionWidth, call.motionHeight,
+                    double(call.motionScaleX), double(call.motionScaleY), call.outputWidth, call.outputHeight,
+                    dlss ? "; its own DLSS keeps running" : "");
         }
+        if (dlss) return Answer::eTaken;
         ComPtr<ID3D11Texture2D> picture, output;
         if (!call.color || !call.output || FAILED(call.color->QueryInterface(IID_PPV_ARGS(&picture)))
             || FAILED(call.output->QueryInterface(IID_PPV_ARGS(&output))))
@@ -4268,8 +4715,6 @@ bool OnTakeoverQuery(ID3D12Device* device, const char*& why) noexcept
     }
 }
 
-bool GameInputsWanted() noexcept { return Config().gameInputs && Wanted(); }
-
 // The tap's subscriptions, once, and a look at the modules loaded since the last one (device and chain creation).
 void EnsureGameInputs() noexcept
 {
@@ -4294,6 +4739,31 @@ const live_policy::Settings& Config() noexcept
 }
 
 bool Wanted() noexcept { return TheGate().wanted; }
+// MFG Unlock: DLSS Super Resolution of the game's own, beside it or loaded. feed_host.cpp says who serves such a game.
+bool GameHasDlss() noexcept
+{
+    static const bool onDisk = [] {
+        try { return !InputFileOnDisk(L"nvngx_dlss.dll").empty(); } catch (...) { return false; }
+    }();
+    if (onDisk) return true;
+    const HMODULE module = GetModuleHandleW(L"nvngx_dlss.dll");
+    return module && !seat_dlssg::OwnsRuntime(module, L"nvngx_dlss.dll");
+}
+bool GameInputsWanted() noexcept { return Config().gameInputs && Wanted(); }
+namespace
+{
+// The DLSS-G seat may run in this process and counts on the model in NVIDIA's cache.
+bool SeatModelFromCache() noexcept
+{
+    if (single_overlay::native::InsideLoader()) return false;
+    try {
+        return Wanted() && Config().generator != live_policy::Generator::eXemfg && !opti::Route() && !OptiUpscaleOnly()
+            && seat_dlssg::ModelFromCache();
+    } catch (...) { return false; }
+}
+}
+void AnswerModelOverride() noexcept { seat_dlssg::AnswerModelOverride(&SeatModelFromCache); }
+void BeforeNgxD3D11Init() noexcept { if (SeatModelFromCache()) seat_dlssg::PrepareModelOverride(); }
 void OptiPluginReady() noexcept { gOptiReady.store(true, std::memory_order_release); }
 bool OptiUpscaleOnly() noexcept
 {
@@ -4379,8 +4849,13 @@ bool CreateD3D11(IDXGIFactory* factory, IUnknown* device, HWND window, const DXG
     if (!device || !chain || !window || !Wanted() || !Config().bridgeD3D11 || bridge::Active() || opti::Route() || OptiUpscaleOnly()) return false;
     if (single_overlay::native::InsideLoader()) return false;
     // A DirectX 11 window of a DirectX 12 or Vulkan game (a launcher, a video player) is not the game.
-    if (!gBridgedOnce.load() && !single_overlay::graphics_api::D3D11Application()) return false;
+    if (!gBridgedOnce.load() && !single_overlay::graphics_api::D3D11Game()) return false;
     if (GetWindowLongPtrW(window, GWL_STYLE) & WS_CHILD) return false;
+    if (single_overlay::graphics_api::D3D12Helper()) {
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true))
+            Log(L"DirectX 11 game with a DirectX 12 device of its own (an upscaler's): its swap chain is the game's (dx12helper.1)");
+    }
     try {
         EnsureGameInputs();   // V1.8: XeSS on DirectX 11 among them
         ComPtr<ID3D11Device> device11;
@@ -4407,7 +4882,10 @@ bool CreateD3D11(IDXGIFactory* factory, IUnknown* device, HWND window, const DXG
             if (!logged.exchange(true))
                 Log(L"DirectX 11 swap chain stays DirectX 11: no generator (%hs; DLSS-G files: %hs)", choice.why,
                     dlssgFiles ? "found" : available);
-            gNoSeatWhy = !dlssgFiles && DlssgAsked() && available && *available ? available : choice.why;
+            // dx12helper.1: a start already refused on the game's own DirectX 12 device (StartDlssg) named its step.
+            const char* const before = gNoSeatWhy.load();
+            if (!dlssgFiles && DlssgAsked() && available && *available) gNoSeatWhy = available;
+            else if (!before || !*before) gNoSeatWhy = choice.why;
             return false;
         }
         // DLSS can run behind this chain: the presentation chain then has the window's size, so a game set to a
@@ -4455,11 +4933,111 @@ bool CreateD3D11(IDXGIFactory* factory, IUnknown* device, HWND window, const DXG
 
 live_policy::Seat PendingSeat() noexcept { return tBridgeSeat; }
 
+// ---- Vulkan games (V1.8.1, vulkan_front.h)
+namespace
+{
+bool DlssgFiles(const char*& why) noexcept
+{
+    return DlssgAsked() && (seat_dlssg::Started() || (!gDlssgStartTried.load() && seat_dlssg::Available(why)));
+}
+// NVIDIA's driver is installed: its NVAPI is in System32 with every one.
+bool NvidiaDriver() noexcept
+{
+    wchar_t path[MAX_PATH + 16]{};
+    const UINT length = GetSystemDirectoryW(path, MAX_PATH);
+    if (!length || length >= MAX_PATH || wcscat_s(path, L"\\nvapi64.dll")) return true;
+    return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+}
+bool DecideVulkan() noexcept
+{
+    try {
+        const char* why = "";
+        const char* files = "";
+        if (!Config().bridgeVulkan) why = "switched_off";
+        else if (!Wanted()) why = Refusal();
+        else if (optiscaler_host::Detected()) why = "optiscaler";
+        // Windows' DirectX 12 loads dxgi.dll by name and would get DXVK's: DirectX 10 and 11 on DXVK stay as they are.
+        // DirectX 8 and 9 on DXVK bring no dxgi.dll.
+        else if (dxvk_module::Is(GetModuleHandleW(L"dxgi.dll"), L"dxgi.dll")) why = "dxvk_dxgi";
+        // XeMFG in a Vulkan game with DLSS upscaling has the game's own depth and vectors (xess/vulkan/vk_host.h). Only where
+        // DLSS can run: on another maker's card a game that ships it uses XeSS or FSR, which are read here.
+        // MFG Unlock: with either backend; its own Vulkan routes read the game's DLSS calls (xemfg/native_vulkan.cpp).
+        else if (NvidiaDriver() && GameHasDlss()) why = "game_inputs_on_disk";
+        else if (Choose(DlssgFiles(files)).seat == Seat::eNone) why = *files ? files : "no_generator";
+        Log(L"Vulkan chains %ls the DirectX 12 presentation chain: %hs", *why ? L"do not get" : L"get", *why ? why : "available");
+        if (*why) gNoSeatWhy = why;
+        return !*why;
+    } catch (...) { return false; }
+}
+}
+
+bool VulkanPrepared() noexcept
+{
+    // Asked at the instance's creation first: what the device is given then has to match what its chains get later.
+    if (single_overlay::native::InsideLoader()) return false;
+    static const bool prepared = DecideVulkan();
+    return prepared;
+}
+
+bool CreateVulkan(const vulkan_front::Request& asked, VkSwapchainKHR* chain) noexcept
+{
+    if (!asked.info || !chain || !asked.window || single_overlay::native::InsideLoader()) return false;
+    try {
+        const VkSwapchainCreateInfoKHR& info = *asked.info;
+        if (Config().discovery && Wanted()) {
+            DXGI_SWAP_CHAIN_DESC1 desc{};
+            desc.Width = info.imageExtent.width;
+            desc.Height = info.imageExtent.height;
+            desc.BufferCount = info.minImageCount;
+            desc.SampleDesc.Count = 1;
+            discovery::OnChain("vulkan", asked.window, desc);
+        }
+        if (!VulkanPrepared() || opti::Route() || OptiUpscaleOnly()) return false;
+        // As in SeatForD3D12: a chain the game's own frame generation makes stays that runtime's.
+        if (Config().gameInputs && game_inputs::InsideFrameGeneration()) {
+            gNoSeatWhy = "game_frame_generation";
+            static std::atomic<bool> told{false};
+            if (!told.exchange(true)) Log(L"Vulkan chain made inside the game's own frame generation: it stays that runtime's");
+            return false;
+        }
+        if (GetWindowLongPtrW(asked.window, GWL_STYLE) & WS_CHILD) return false;
+        // The game asks its XeSS what the device needs before it makes one, so the module is there by now.
+        if (Config().gameInputs) game_inputs::SetFeedHandlerVk(&vulkan_inputs::OnCall);
+        EnsureGameInputs();
+        const char* files = "";
+        live_policy::SeatChoice choice = Choose(DlssgFiles(files));
+        if (choice.seat == Seat::eNone) {
+            gNoSeatWhy = *files ? files : choice.why;
+            static std::atomic<bool> logged{false};
+            if (!logged.exchange(true))
+                Log(L"Vulkan chain left to the game: %hs (%hs) start_tried=%d", choice.why, *files ? files : "-", gDlssgStartTried.load());
+        }
+        vulkan_front::Request request = asked;
+        for (int attempt = 0; attempt < 2 && choice.seat != Seat::eNone; ++attempt) {
+            request.seat = choice.seat;
+            request.hdr10 = Config().hdr10 && choice.seat == Seat::eDlssg;   // as CreateD3D11
+            const char* why = "";
+            if (choice.seat == Seat::eDlssg) gDlssgStartTried = true;
+            tBridgeSeat = choice.seat;
+            const bool made = vulkan_front::Create(request, chain, why);
+            tBridgeSeat = Seat::eNone;
+            gNoSeatWhy = made ? "" : why;
+            if (made) return true;
+            Log(L"Vulkan bridge refused: seat=%hs (%hs) %ux%u format=%d step=%hs", live_policy::SeatName(choice.seat), choice.why,
+                info.imageExtent.width, info.imageExtent.height, int(info.imageFormat), why);
+            // DLSS-G could not start: XeMFG takes the chain when the player switched it on.
+            if (choice.seat != Seat::eDlssg || seat_dlssg::Started()) break;
+            choice = Choose(false);
+        }
+        return false;
+    } catch (...) { tBridgeSeat = Seat::eNone; return false; }
+}
+
 bool WouldBridgeD3D11() noexcept
 {
     if (!Wanted() || !Config().bridgeD3D11 || bridge::Active() || opti::Route() || OptiUpscaleOnly()) return false;
     try {
-        if (!gBridgedOnce.load() && !single_overlay::graphics_api::D3D11Application()) return false;
+        if (!gBridgedOnce.load() && !single_overlay::graphics_api::D3D11Game()) return false;
         const char* available = "";
         const bool dlssgFiles = DlssgAsked()
             && (seat_dlssg::Started() || (!gDlssgStartTried.load() && seat_dlssg::Available(available)));
@@ -4467,10 +5045,21 @@ bool WouldBridgeD3D11() noexcept
     } catch (...) { return false; }
 }
 
+constexpr uint32_t kUpscalerLookPresents = 300, kUpscalerLooks = 60;
 void BeforePresent(IDXGISwapChain* chain, IUnknown* queue, live_policy::Seat seat) noexcept
 {
     if (!chain || !Wanted() || opti::Route()) return;
+    const cost::Timer timer(cost::kPresent);
     try {
+        // V1.8.1: a Vulkan game may load its upscaler's DLL long after its chain, when the player picks it. Looked for
+        // every few seconds while no call was read, and not for ever. (DirectX games are looked at with every chain.)
+        if (vulkan_front::Active() && Config().gameInputs) {
+            static std::atomic<uint32_t> presents{0};
+            const uint32_t now = presents.fetch_add(1, std::memory_order_relaxed);
+            if (now % kUpscalerLookPresents == kUpscalerLookPresents - 1 && now < kUpscalerLooks * kUpscalerLookPresents
+                && !gFeed.gameRuntime)
+                game_inputs::Discover();
+        }
         // V1.8: what the feed evaluates here (its DLSS through the seat's Streamline) is not a call of the game's.
         const game_inputs::OwnWork own;
         Feed& feed = gFeed;
@@ -4540,10 +5129,48 @@ void PartialPresent(IDXGISwapChain* chain) noexcept
     } catch (...) {}
 }
 
+// gameprofile.7: a game whose physics follow its frame rate waits here for its next frame, before Reflex's own sleep and the
+// frame's start, so nothing of the wait counts as latency. On the thread that presents, with no lock of the feed's held.
+static void HoldGameSpeed(IDXGISwapChain* chain)
+{
+    uint32_t fps = 0;
+    {
+        Feed& feed = gFeed;
+        std::lock_guard lock(feed.mutex);
+        if (opti::Route() || feed.chain != chain) return;
+        if (feed.bridged && !feed.vulkan && feed.switches.gameSpeed && !*creation_screen::SpeedMod()) fps = creation_screen::SpeedFps();
+        if (fps != feed.speedFps) {
+            feed.speedFps = fps;
+            if (fps) Log(L"the game's physics follow its frame rate: its own frames are held at %u a second, generated ones come on top "
+                         L"([SceneFeed] GameSpeed=0 lets them go)", fps);
+            else Log(L"the game's own frames are no longer held (switch=%d, another mod sees to its speed: %hs)", feed.switches.gameSpeed,
+                *creation_screen::SpeedMod() ? creation_screen::SpeedMod() : "no");
+        }
+    }
+    static game_clock::Pace pace;
+    static const HANDLE timer = [] {
+        const HANDLE fine = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+        return fine ? fine : CreateWaitableTimerExW(nullptr, nullptr, 0, TIMER_ALL_ACCESS);
+    }();
+    LARGE_INTEGER rate{}, now{};
+    QueryPerformanceFrequency(&rate);
+    QueryPerformanceCounter(&now);
+    const int64_t due = pace.Due(now.QuadPart, fps ? (rate.QuadPart + fps - 1) / fps : 0);
+    for (int64_t left = due - now.QuadPart; left > 0; left = due - now.QuadPart) {
+        // The timer can wake half a millisecond late: the last of the wait is spun.
+        LARGE_INTEGER wait{};
+        wait.QuadPart = -((left - rate.QuadPart / 1400) * 10000000 / rate.QuadPart);
+        if (timer && wait.QuadPart < 0 && SetWaitableTimer(timer, &wait, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer, 100);
+        else for (int spin = 0; spin < 16; ++spin) YieldProcessor();
+        QueryPerformanceCounter(&now);
+    }
+}
+
 void AfterPresent(IDXGISwapChain* chain, HRESULT result) noexcept
 {
     if (!chain) return;
     try {
+        HoldGameSpeed(chain);
         Feed& feed = gFeed;
         std::lock_guard lock(feed.mutex);
         if (feed.presentImageChain == chain) {
@@ -4653,12 +5280,16 @@ Status Snapshot() noexcept
     const Gate& gate = TheGate();
     status.wanted = gate.wanted;
     status.refusal = gate.refusal;
+    // A game with Streamline of its own has loaded it by the time a menu draws; one that has not may hold a leftover.
+    status.refusalFile = GetModuleHandleW(L"sl.interposer.dll") ? "" : gate.file.c_str();
     if (status.seat == Seat::eNone) status.seatWhy = gNoSeatWhy.load();
     if (!status.seatWhy) status.seatWhy = "";
     status.dlssgFilesWhy = "";
+    status.dlssgStartWhy = "";
     if (status.wanted && !gate.independent && !seat_dlssg::Started()) {
         const char* why = "";
         if (!seat_dlssg::Available(why) && why) status.dlssgFilesWhy = why;
+        status.dlssgStartWhy = seat_dlssg::Snapshot().why;
     }
     if (!status.dlssWhy) status.dlssWhy = "";
     return status;
@@ -4715,6 +5346,7 @@ bool Attach(const OptiFgAttach& attach) noexcept
 
 void FrameEnd() noexcept
 {
+    const cost::Timer timer(cost::kPresent);
     try {
         Feed& feed = gFeed;
         std::lock_guard lock(feed.mutex);
@@ -4725,6 +5357,7 @@ void FrameEnd() noexcept
 
 bool Frame(const OptiFgPresent& present, OptiFgFrame& frame) noexcept
 {
+    const cost::Timer timer(cost::kPresent);
     try {
         Feed& feed = gFeed;
         std::lock_guard lock(feed.mutex);

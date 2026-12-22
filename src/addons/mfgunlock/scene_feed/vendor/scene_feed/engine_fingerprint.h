@@ -39,6 +39,7 @@ struct Observation
     std::string stem;              // the executable's name without its extension, lowercased
     std::string unityHeader;       // the first bytes of <stem>_Data\globalgamemanagers, or of data.unity3d
     std::string unrealBranch;      // as found, case kept ("++UE4+Release-4.21")
+    std::string fileVersion;       // the executable's version resource ("4.27.2.0")
 
     std::vector<std::string>& operator[](Place place) { return places[size_t(place)]; }
     const std::vector<std::string>& operator[](Place place) const { return places[size_t(place)]; }
@@ -85,6 +86,9 @@ gamemaker      strong  exedir   data.win
 gamemaker      weak    exedir   audiogroup*.dat
 love           strong  exedir   love.dll
 love           weak    exedir   lua51.dll
+creation       strong  exedir   *.ccc
+creation       weak    exedir   creations\
+creation       weak    exedir   *_default.ini
 rage           strong  exedir   *.rpf
 rage           weak    exedir   common.rpf
 electron       strong  exedir   v8_context_snapshot.bin
@@ -98,7 +102,7 @@ inline constexpr EngineName kEngineNames[] = {
     {"unity", "Unity"}, {"unreal", "Unreal Engine"}, {"fromsoftware", "FromSoftware engine"},
     {"redengine4", "REDengine 4"}, {"redengine3", "REDengine 3"}, {"frostbite", "Frostbite"}, {"source2", "Source 2"},
     {"source", "Source"}, {"re", "RE Engine"}, {"godot", "Godot"}, {"gamemaker", "GameMaker"}, {"love", "LOVE"},
-    {"rage", "RAGE"}, {"electron", "Electron"}, {"python", "Python"},
+    {"creation", "Creation Engine"}, {"rage", "RAGE"}, {"electron", "Electron"}, {"python", "Python"},
 };
 
 inline const char* EngineDisplayName(std::string_view key) noexcept
@@ -309,6 +313,27 @@ inline std::string UnrealVersion(std::string_view branch, std::string* flavour =
     return version;
 }
 
+// gameprofile.1: Unreal Engine writes its own version into the version resource of a game that sets none ("4.27.2.0",
+// "5.4.4.0"). Of the eight Unreal games without a branch in their image in the logs up to 22 Dec 2026, five carry it. Only
+// for a game already known to be Unreal's: a game's own version looks the same. A round "4.0.0.0" or "5.0.0.0" is taken
+// for the game's own. Empty when it is not one of the engine's.
+inline std::string UnrealFileVersion(std::string_view fileVersion, std::string* flavour = nullptr)
+{
+    uint32_t part[4]{};
+    size_t at = 0;
+    for (int index = 0; index < 4; ++index) {
+        const size_t first = at;
+        while (at < fileVersion.size() && fileVersion[at] >= '0' && fileVersion[at] <= '9' && at - first < 5)
+            part[index] = part[index] * 10 + uint32_t(fileVersion[at++] - '0');
+        if (at == first) return {};
+        if (index < 3 ? at >= fileVersion.size() || fileVersion[at++] != '.' : at != fileVersion.size()) return {};
+    }
+    const bool four = part[0] == 4 && part[1] <= 27, five = part[0] == 5 && part[1] <= 9;
+    if ((!four && !five) || part[2] > 9 || part[3] || (!part[1] && !part[2])) return {};
+    if (flavour) *flavour = four ? "ue4" : "ue5";
+    return std::to_string(part[0]) + "." + std::to_string(part[1]);
+}
+
 inline bool Has(const Observation& observation, Place place, std::string_view name)
 {
     for (const std::string& entry : observation[place])
@@ -373,7 +398,11 @@ inline Verdict Identify(const Observation& observation)
                 : Has(observation, Place::eManaged, "unity.renderpipelines.universal.runtime.dll") ? "urp" : "built-in";
     }
     else if (verdict.engine == "unreal")
+    {
         verdict.version = UnrealVersion(observation.unrealBranch, &verdict.flavour);
+        if (verdict.version.empty() && verdict.flavour.empty())
+            verdict.version = UnrealFileVersion(observation.fileVersion, &verdict.flavour);
+    }
     return verdict;
 }
 

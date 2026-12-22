@@ -53,6 +53,7 @@ bool gPending = false;
 ULONGLONG gPostedMs = 0;
 uint32_t gWidth = 0, gHeight = 0;
 bool gEvent = false;
+std::atomic<Projection> gProjection{Projection::eUnknown};   // MainCameraProjection
 bool gCameraOnly = false;   // the ask on its way is AskCamera's: the main camera's pass alone (floor.1)
 // The main thread is inside a pass (the ask was taken, its outcome is not in yet). An ask posted now would be lost
 // when that pass takes its hook away, so none is: with a pass every few seconds (floor.1) the gap is met more often.
@@ -75,11 +76,15 @@ void __stdcall SceneEvent(int)
     if (const SceneDone done = gSceneDone.load(std::memory_order_acquire)) done();
 }
 
+// A garbage-collector handle of the game's runtime. Since Unity 6 it is an address, before that a 32-bit number: a
+// number comes back the same in the wider type, an address cut to 32 bits faults at its first use.
+using GcHandle = uintptr_t;
+
 // Only the main thread's pass (the hook) uses these, and one pass runs at a time (gPending).
-uint32_t gBufferHandle = 0;   // the CommandBuffer (a strong GC handle: it outlives any one camera)
-uint32_t gCameraHandle = 0;   // the camera the command buffer is on (0: none)
+GcHandle gBufferHandle = 0;   // the CommandBuffer (a strong GC handle: it outlives any one camera)
+GcHandle gCameraHandle = 0;   // the camera the command buffer is on (0: none)
 // floor.1: the camera whose motion vectors a pass switched on (0: none; never one that had them on already).
-uint32_t gVectorsHandle = 0;
+GcHandle gVectorsHandle = 0;
 // What the feed wants of the next pass (WantVectors).
 std::atomic<bool> gWantVectors{false};
 // What the last pass said of the main camera, so that a pass every few seconds logs only what changed (the main
@@ -139,9 +144,9 @@ struct Api
     void* (*il2cppObjectNew)(void*) = nullptr;        // il2cpp_object_new(class)
     void (*objectInit)(void*) = nullptr;              // runtime_object_init(object): the parameterless constructor
     // gchandle_new(object, pinned): Mono's flag is a 32-bit mono_bool, IL2CPP's a bool; 0 reads as false in both.
-    uint32_t (*handleNew)(void*, int) = nullptr;
-    void* (*handleTarget)(uint32_t) = nullptr;
-    void (*handleFree)(uint32_t) = nullptr;
+    GcHandle (*handleNew)(void*, int) = nullptr;
+    void* (*handleTarget)(GcHandle) = nullptr;
+    void (*handleFree)(GcHandle) = nullptr;
     bool objects = false;                             // all of the above were found
     // Optional Mono array access for built-in players without a tagged Camera.main.
     void* (*arrayClass)(void*, uint32_t) = nullptr;
@@ -150,6 +155,18 @@ struct Api
     // IL2CPP only (optional): an engine call by name, for a property whose managed accessor the build stripped.
     void* (*il2cppResolveIcall)(const char*) = nullptr;
 };
+
+// Mono's three handle calls, all of one kind. Unity 6's handles are addresses, and its plain gchandle_get_target and
+// gchandle_free still take 32 bits: they cut the handle themselves, and get_target then reads memory that is not there.
+// The _v2 calls take it whole. Unity 2019 and 2020 have only the plain ones, and handles that are numbers. IL2CPP has
+// one set of calls, which takes an address whole in Unity 6.
+bool BindMonoHandles(HMODULE module, Api& api)
+{
+    if (Bind(module, "mono_gchandle_new_v2", api.handleNew) && Bind(module, "mono_gchandle_get_target_v2", api.handleTarget)
+        && Bind(module, "mono_gchandle_free_v2", api.handleFree)) return true;
+    return Bind(module, "mono_gchandle_new", api.handleNew) && Bind(module, "mono_gchandle_get_target", api.handleTarget)
+        && Bind(module, "mono_gchandle_free", api.handleFree);
+}
 
 bool LoadMono(HMODULE module, Api& api)
 {
@@ -165,8 +182,7 @@ bool LoadMono(HMODULE module, Api& api)
         && Bind(module, "mono_assembly_get_image", api.monoAssemblyImage) && Bind(module, "mono_image_get_name", api.imageName);
     if (!bound) return false;
     api.objects = Bind(module, "mono_object_new", api.monoObjectNew) && Bind(module, "mono_runtime_object_init", api.objectInit)
-        && Bind(module, "mono_gchandle_new", api.handleNew) && Bind(module, "mono_gchandle_get_target", api.handleTarget)
-        && Bind(module, "mono_gchandle_free", api.handleFree);
+        && BindMonoHandles(module, api);
     Bind(module, "mono_object_get_class", api.objectClass);
     Bind(module, "mono_signature_get_return_type", api.returnType);
     Bind(module, "mono_method_get_flags", api.methodFlags);
@@ -515,7 +531,7 @@ CameraChoice SelectCamera(const Api& api, const Images& images, bool builtin)
     void* const array = api.invoke(all, nullptr, nullptr, &exception);
     if (exception || !array || !arrayType || api.objectClass(array) != arrayType)
         return {nullptr, "invalid_camera_array"};
-    const uint32_t pin = api.handleNew(array, 1);
+    const GcHandle pin = api.handleNew(array, 1);
     if (!pin) return {nullptr, "camera_array_handle"};
     const auto choose = [&]() -> CameraChoice {
         if (api.handleTarget(pin) != array) return {nullptr, "camera_array_handle"};
@@ -635,6 +651,7 @@ void MainCamera(const Api& api, const Images& images, CameraChoice chosen, bool 
         out.nearPlane = nearPlane;
         out.farPlane = farPlane;
         out.orthographic = orthographic;
+        gProjection.store(orthographic ? Projection::eOrthographic : Projection::ePerspective, std::memory_order_relaxed);
     }
 
     int mode = 0;
@@ -681,7 +698,7 @@ struct UrpLease
 {
     Runtime runtime = Runtime::eNone;
     void* domain = nullptr;
-    uint32_t handle = 0;
+    GcHandle handle = 0;
     float original = 0, written = 0;
 };
 UrpLease gLease;
@@ -759,14 +776,19 @@ const char* ConfigureUrp(const Api& api, const Images& images, void* asset, void
     if (!image && !lease.handle) return "";
     RenderScale property;
     const bool bound = property.BindProperty(api, images);
+    const bool motionOnly = want.scale == 0.0f;
     state.identified = asset && image && (!api.objectClass || !property.type || api.objectClass(asset) == property.type);
     if (lease.handle) {
         if (!bound || lease.runtime != api.runtime || lease.domain != api.domain) return "urp_owner";
-        if (!want.width || !state.identified || api.handleTarget(lease.handle) != asset) {
+        if (!want.width || motionOnly || !state.identified || api.handleTarget(lease.handle) != asset) {
             if (!ReleaseScale(api, property, lease)) return "urp_restore";
         }
     }
     if (!want.width || !state.identified) return "";
+    if (motionOnly) {
+        state.ready = true;
+        return "";
+    }
     if (!bound || !screen) return "urp_property";
     if (!want.height || !(want.scale > 0.0f && want.scale <= 1.0f)) return "urp_request";
     if (!GetInt(api, FindMethod(api, screen, "get_width", 0), out.beforeWidth)
@@ -792,7 +814,7 @@ const char* ConfigureUrp(const Api& api, const Images& images, void* asset, void
         if (previous.checked == want && (!strcmp(previous.why, "urp_game_scale") || !strcmp(previous.why, "urp_rejected")))
             return previous.why;
         if (!lease.handle) {
-            const uint32_t handle = api.handleNew(asset, 0);
+            const GcHandle handle = api.handleNew(asset, 0);
             if (!handle || api.handleTarget(handle) != asset) {
                 if (handle) api.handleFree(handle);
                 return "urp_handle";
@@ -842,7 +864,7 @@ void ApplyDisplay(const Api& api, const Images& images, uint32_t width, uint32_t
     void* asset = nullptr;
     const bool known = Pipeline(api, images, asset);
     out.scriptable = known && asset;
-    out.builtin = target.width && target.height && known && !asset;
+    out.builtin = target.width && target.height && !target.urpOnly && known && !asset;
     out.windowed = false;
     const UrpStatus previous = out.urp;
     if (!known && images.found[kUrpImage] && target.width) {
@@ -856,7 +878,7 @@ void ApplyDisplay(const Api& api, const Images& images, uint32_t width, uint32_t
     const bool managed = target.width && (out.urp.identified || *out.urp.why);
     if (managed || *out.urp.why) out.why = out.urp.why;
     else if (width && height) out.why = screen ? SetResolution(api, screen, width, height, out) : "no_unity_screen";
-    else if (!strcmp(out.why, "windowed")) out.why = "";
+    else if (!target.urpOnly && !strcmp(out.why, "windowed")) out.why = "";
 
     // A scene-event refresh must not erase a windowed refusal. Poll mode on camera
     // passes so a switch to borderless can retry the same quality without a menu toggle.
@@ -880,7 +902,8 @@ struct UrpEvents
     HMODULE module = nullptr;
     void* domain = nullptr;
     void* method = nullptr;
-    bool active = false;
+    void* taaMethod = nullptr;    // UrpEvents.TemporalAa
+    bool active = false, taaActive = false;
 
     void* Load(const Api& api)
     {
@@ -899,7 +922,24 @@ struct UrpEvents
         close(image);
         if (!exact) return nullptr;
         void* type = api.classFromName(api.monoAssemblyImage(assembly), "SceneFeed", "UrpEvents");
+        taaMethod = FindMethod(api, type, "TemporalAa", 1);
         return FindMethod(api, type, "Reconcile", 2);
+    }
+
+    // Off again until a call says that no camera is held.
+    void ApplyTaa(const Api& api, int leaveOut, UrpStatus& state)
+    {
+        if (!taaMethod || (!leaveOut && !taaActive)) { state.taaCameras = 0; return; }
+        taaActive = true;
+        state.taaCameras = -1;
+        void* args[] = {&leaveOut};
+        void* error = nullptr;
+        void* boxed = api.invoke(taaMethod, nullptr, args, &error);
+        if (error || !boxed) return;
+        auto* count = static_cast<const int*>(api.unbox(boxed));
+        if (!count) return;
+        state.taaCameras = *count;
+        taaActive = leaveOut || *count != 0;
     }
 
     void Apply(const Api& api, const UrpTarget& target, UrpStatus& state)
@@ -907,12 +947,17 @@ struct UrpEvents
         if (api.runtime != Runtime::eMono) return;
         const bool verified = target.width && state.checked == target && state.identified && state.ready;
         int motion = verified && gWantVectors.load(std::memory_order_acquire) ? 1 : 0;
-        int canvas = verified && target.nativeCanvas && target.scale < 1.0f ? 1 : 0;
-        if (!active && !motion && !canvas) { state.bridge = 0; state.bridgeActive = false; return; }
+        int canvas = verified && target.nativeCanvas && target.scale > 0.0f && target.scale < 1.0f ? 1 : 0;
+        const int taa = verified && target.dropTaa ? 1 : 0;
+        if (!active && !motion && !canvas && !taa) {
+            state.bridge = state.taaCameras = 0;
+            state.bridgeActive = false;
+            return;
+        }
         const HMODULE mono = MonoModule();
         if (domain != api.domain || module != mono) {
             *this = {};
-            if (!mono || !api.domain || (!motion && !canvas)) return;
+            if (!mono || !api.domain || (!motion && !canvas && !taa)) return;
             module = mono;
             domain = api.domain;
             method = Load(api);
@@ -920,6 +965,7 @@ struct UrpEvents
         if (!method) { state.bridge = 64; return; }
         // If a call fails, keep trying to relinquish any resources it might own.
         state.bridgeActive = active = true;
+        ApplyTaa(api, taa, state);
         state.bridge = 128;
         void* args[] = {&motion, &canvas};
         void* error = nullptr;
@@ -928,7 +974,7 @@ struct UrpEvents
         auto* code = static_cast<const int*>(api.unbox(boxed));
         if (!code) return;
         state.bridge = *code;
-        state.bridgeActive = active = motion || canvas || (*code & (16 | 32));
+        state.bridgeActive = active = motion || canvas || taaActive || (*code & (16 | 32));
     }
 };
 UrpEvents gBridge;
@@ -1071,8 +1117,12 @@ LRESULT CALLBACK GetMessageHook(int code, WPARAM wParam, LPARAM lParam) noexcept
             || strcmp(previous.why, outcome.urp.why))) {
         Log(L"URP scene scale: Screen=%dx%d output=%ux%u renderScale=%.6f ready=%d owned=%d result=%hs",
             outcome.beforeWidth, outcome.beforeHeight, target.width, target.height, double(target.scale),
-            outcome.urp.ready, outcome.urp.owned, *outcome.urp.why ? outcome.urp.why : target.width ? "verified" : "released");
+            outcome.urp.ready, outcome.urp.owned, *outcome.urp.why ? outcome.urp.why : !target.width ? "released"
+                : target.scale > 0.0f ? "verified" : "left_to_the_game");
     }
+    if (outcome.urp.taaCameras != previous.taaCameras)
+        Log(L"URP temporal anti-aliasing: %hs", outcome.urp.taaCameras < 0 ? "could not be changed (a stripped or unknown URP)"
+            : outcome.urp.taaCameras ? "off on the game's cameras while DLSS takes its place" : "the game's own again");
     if (outcome.urp.bridge != previous.bridge || (outcome.urp.bridge && previous.checked != target)) {
         const unsigned flags = static_cast<unsigned>(outcome.urp.bridge);
         Log(L"URP inputs: motion_request=%u queued=%u no_camera=%u unsupported=%u errors=0x%X "
@@ -1105,6 +1155,11 @@ LRESULT CALLBACK GetMessageHook(int code, WPARAM wParam, LPARAM lParam) noexcept
 const char* RuntimeName(Runtime runtime) noexcept
 {
     return runtime == Runtime::eMono ? "mono" : runtime == Runtime::eIl2cpp ? "il2cpp" : "none";
+}
+
+Projection MainCameraProjection() noexcept
+{
+    return gProjection.load(std::memory_order_relaxed);
 }
 
 Runtime Detect() noexcept
@@ -1184,6 +1239,8 @@ bool WantUrp(UrpTarget target) noexcept
     gDesired = target;
     if (gRunning || gPending) return false;
     if (!target.width) return (gOutcome.urp.owned || gOutcome.urp.bridgeActive) && (changed || GetTickCount64() - gCheckedAt >= 250);
+    // Behind the bridge every Unity game has a target, URP or not: one its window never matches is not asked every frame.
+    if (!changed && target.urpOnly && gOutcome.urp.checked != target) return GetTickCount64() - gCheckedAt >= 250;
     if (changed || gOutcome.urp.checked != target) return true;
     return gOutcome.urp.waiting && GetTickCount64() - gCheckedAt >= 250;
 }

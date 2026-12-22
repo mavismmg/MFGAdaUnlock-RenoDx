@@ -23,3 +23,24 @@
 #define FLOW_COLUMNS (FIT_COLUMNS / 2u)
 #define FLOW_ROWS (FIT_ROWS / 2u)
 #define FLOW_WORD (PARTIALS_WORD + FIT_GROUPS * FIT_WORDS)
+
+// The picture's layers (flat2d.1): LAYERS motions of three words each, the round's winning place, how many places the
+// camera and the layers told, then, a tile of the luma at a time, what each choice costs there (two to a word), the
+// tile's choice, and its neighbours' choices.
+#define LAYERS 6u
+#define LAYER_CHOICES (LAYERS + 2u)
+// The votes' rounds beside 0 to LAYERS - 1 (LayerVoteCS), and what a round of the second vote adds to its number.
+#define LAYER_START 16u
+#define LAYER_TELL 17u
+#define LAYER_AGAIN 18u
+#define LAYER_SECOND 32u
+#define LAYER_COLUMNS 480u
+#define LAYER_ROWS 270u
+#define LAYER_TILE 4u
+#define LAYER_WORD (FLOW_WORD + FLOW_COLUMNS * FLOW_ROWS * 3u)
+#define LAYER_WIN_WORD (LAYER_WORD + LAYERS * 3u)
+#define LAYER_TOLD_WORD (LAYER_WIN_WORD + 1u)
+#define LAYER_COST_WORD (LAYER_TOLD_WORD + 2u)
+#define LAYER_PICK_WORD (LAYER_COST_WORD + LAYER_COLUMNS * LAYER_ROWS * (LAYER_CHOICES / 2u))
+#define LAYER_MASK_WORD (LAYER_PICK_WORD + LAYER_COLUMNS * LAYER_ROWS)
+#define LAYER_END_WORD (LAYER_MASK_WORD + LAYER_COLUMNS * LAYER_ROWS)

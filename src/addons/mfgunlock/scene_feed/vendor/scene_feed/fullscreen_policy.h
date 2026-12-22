@@ -9,7 +9,10 @@
 // Windows runs in HDR), and the game is told it is in fullscreen (GetFullscreenState, and Windowed in GetDesc and
 // GetFullscreenDesc). The display keeps its mode: a mode the game asks for (ResizeTarget) is not set.
 //
-// The DLSS-G seat keeps real exclusive fullscreen: Streamline presents there, and DLSS-G generates in it.
+// The DLSS-G seat keeps real exclusive fullscreen: Streamline presents there, and DLSS-G generates in it. fromsoftres.6:
+// but for FromSoftware's CS engine (EmulateSeat). It takes a DLSS mode's resolution only in fullscreen, and handles the
+// real one badly: Elden Ring asked for it again on every frame for ten seconds while Windows refused (0x887A0022, 22 Dec
+// 2026), and leaving the game with Alt+Tab is likely to crash it. No tearing there: the window shows the newest frame.
 //
 // The chain also gets V-Sync Off while the player has not chosen (as SceneFeed's DLSS-G seat, vsyncdefault.1), and
 // tearing (below): a borderless window shows frames past the display's refresh only so.
@@ -32,6 +35,9 @@ constexpr bool Emulate(bool setting, bool xemfgSeat, bool hostChain) noexcept
 {
     return setting && xemfgSeat && hostChain;
 }
+
+// fromsoftres.6: whether a chain on the DLSS-G seat gets it: the same setting, in a game on FromSoftware's CS engine.
+constexpr bool EmulateSeat(bool setting, bool fromsoftEngine) noexcept { return setting && fromsoftEngine; }
 
 // The chain a game asks to create in fullscreen (Windowed FALSE) is created windowed, and starts in emulated fullscreen.
 struct Creation

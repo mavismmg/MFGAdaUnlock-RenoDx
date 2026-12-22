@@ -3,6 +3,7 @@
 // Built /W4 /WX, C++20, with source/native on the include path; no D3D. Exit code 0 when everything passed.
 #include "game_inputs/game_inputs_abi.h"
 #include "game_inputs/game_inputs_policy.h"
+#include "game_inputs/game_inputs_vk.h"
 #include "scene_feed/live_policy.h"
 #include <cmath>
 #include <cstdint>
@@ -219,6 +220,33 @@ void TestDeclaredReadings()
     BuildDeclaredHypotheses(DXGI_FORMAT_R16G16_FLOAT, 1.0f, 1.0f, set);
     audit.Carry(count, set, 0, false);
     CHECK(audit.State() == AuditState::eProven && audit.Best() == 0);
+
+    // V1.8.1: vectors next to zero under a still camera, while a menu opens over the scene: no reading differs from
+    // "nothing moved", and the declaration stands however long that lasts.
+    AuditPair menu;
+    menu.samples = 4000;
+    menu.still = 40000;
+    for (uint32_t i = 0; i < count; ++i) menu.warped[i] = menu.still + (i % 2 ? 300u : 0u) - (i % 3 ? 200u : 0u);
+    for (uint32_t pair = 0; pair < 4 * kRejectAuditPairs; ++pair) audit.Add(menu, false);
+    CHECK(audit.State() == AuditState::eProven && audit.Losses() == 0 && audit.Rejections() == 0);
+    CHECK(audit.Skipped() == 4 * kRejectAuditPairs);
+    // The same pairs while the camera moves: the vectors missed it, and the watch takes the proof back.
+    AuditPair missed = menu;
+    for (uint32_t i = 0; i < count; ++i) missed.warped[i] = missed.still;
+    for (uint32_t pair = 0; pair < kLostWindows * kWatchWindowPairs; ++pair) audit.Add(missed, true);
+    CHECK(audit.State() == AuditState::eLearning && audit.Losses() == 1);
+    for (uint32_t pair = 0; pair < kRejectAuditPairs; ++pair) audit.Add(missed, true);
+    CHECK(audit.State() == AuditState::eRejected);
+    // A declared reading that is wrong costs more than "nothing moved": that is evidence, camera fit or not.
+    audit.Carry(count, set, 0, false);
+    AuditPair wrong = missed;
+    for (uint32_t i = 0; i < count; ++i) wrong.warped[i] = wrong.still * 3 / 2;
+    for (uint32_t pair = 0; pair < kLostWindows * kWatchWindowPairs; ++pair) audit.Add(wrong, false);
+    CHECK(audit.State() == AuditState::eLearning && audit.Losses() == 1);
+    // Readings found by trial keep the old rule: such a texture gives way to the next candidate.
+    audit.Start(count);
+    for (uint32_t pair = 0; pair < kRejectAuditPairs; ++pair) audit.Add(missed, false);
+    CHECK(audit.State() == AuditState::eRejected);
 }
 
 void TestTakeover()
@@ -249,6 +277,160 @@ void TestAbi()
     static_assert((ffx::kDispatchFrameGenerationPrepare & ffx::kEffectMask) == ffx::kEffectFrameGeneration);
     static_assert(sizeof(game_inputs::abi::fsr2::Resource) == 184 && sizeof(game_inputs::abi::fsr3::Resource) == 176);
 }
+
+// V1.8.1: a game's XeSS call on Vulkan.
+void TestXessVk()
+{
+    using namespace game_inputs;
+    abi::xess::VkExecuteParams p{};
+    XessSetup setup;
+    CallVk call;
+    p.velocity.view = 21;
+    p.velocity.image = 22;
+    p.velocity.format = 83;                     // VK_FORMAT_R16G16_SFLOAT
+    p.velocity.width = 2560;
+    p.velocity.height = 1440;
+    p.output.width = 3840;
+    p.output.height = 2160;
+    p.inputWidth = 1920;
+    p.inputHeight = 1080;
+    CHECK(Same(ReadXessVk(p, setup, call), "no_depth"));     // allowed by XeSS with display-size vectors
+    p.depth = p.velocity;
+    p.depth.view = 11;
+    p.depth.image = 12;
+    p.depth.format = 126;                       // VK_FORMAT_D32_SFLOAT
+    p.jitterOffsetX = 0.25f;
+    p.jitterOffsetY = -0.5f;
+    p.resetHistory = 1;
+    CHECK(ReadXessVk(p, setup, call) == nullptr);
+    CHECK(call.runtime == Runtime::eXess && !call.flagsKnown && call.reset && call.jitterX == 0.25f && call.jitterY == -0.5f);
+    CHECK(call.depth.view == 11 && call.depth.image == 12 && call.depth.format == 126 && call.motion.view == 21 && call.motion.image == 22);
+    CHECK(call.renderWidth == 1920 && call.renderHeight == 1080 && call.motionWidth == 1920 && call.motionHeight == 1080);
+    CHECK(call.outputWidth == 3840 && call.outputHeight == 2160 && call.motionScaleX == 1.0f && call.motionScaleY == 1.0f);
+
+    // NDC vectors ([-1, 1], y up) at the render size, reversed depth.
+    setup.known = true;
+    setup.flags = abi::xess::kNdcVelocity | abi::xess::kInvertedDepth;
+    CHECK(ReadXessVk(p, setup, call) == nullptr && call.flagsKnown && call.inverted && !call.displayMotion);
+    CHECK(Close(call.motionScaleX, 960.0) && Close(call.motionScaleY, -540.0));
+
+    // Display-size vectors need a texture of that size; XeSS's own output size stands over the texture's.
+    setup.flags = abi::xess::kHighResMv | abi::xess::kJitteredMv;
+    setup.outputWidth = 2560;
+    setup.outputHeight = 1440;
+    setup.scaleX = -2.0f;
+    CHECK(ReadXessVk(p, setup, call) == nullptr && call.displayMotion && call.jitteredMotion && !call.inverted);
+    CHECK(call.motionWidth == 2560 && call.motionHeight == 1440 && call.renderWidth == 1920 && call.motionScaleX == -2.0f);
+    setup.outputWidth = 3840;
+    CHECK(Same(ReadXessVk(p, setup, call), "size"));
+
+    setup = XessSetup{};
+    p.inputDepthBase.x = 8;
+    CHECK(Same(ReadXessVk(p, setup, call), "offset_part"));
+    p.inputDepthBase.x = 0;
+    setup.scaleY = 0.0f;
+    CHECK(Same(ReadXessVk(p, setup, call), "scale"));
+    setup.scaleY = 1.0f;
+    p.inputWidth = 0;
+    CHECK(Same(ReadXessVk(p, setup, call), "size"));
+    p.inputWidth = 1920;
+    p.velocity.view = 0;
+    CHECK(Same(ReadXessVk(p, setup, call), "no_vectors"));
+}
+
+// V1.8.1: a game's FSR call on Vulkan, through the FidelityFX API and through FSR 2's own DLL.
+void TestFsrVk()
+{
+    using namespace game_inputs;
+    namespace ffx = abi::ffx;
+    int commands = 0, depth = 0, motion = 0;    // stand-ins for handles; only their addresses are read
+    const auto number = [](const void* handle) { return uint64_t(reinterpret_cast<uintptr_t>(handle)); };
+    CallVk call;
+    ffx::DispatchUpscale d{};
+    d.header.type = ffx::kDispatchUpscale;
+    d.renderSize = {1280, 720};
+    d.upscaleSize = {2560, 1440};
+    d.motionVectorScale = {-1280.0f, -720.0f};
+    d.jitterOffset = {0.25f, -0.5f};
+    FsrSetup setup{true, ffx::kDepthInverted, 3840, 2160};
+    CHECK(Same(ReadFfxVk(d, setup, call), "no_command_buffer"));
+    d.commandList = &commands;
+    CHECK(Same(ReadFfxVk(d, setup, call), "no_depth"));
+    d.depth.resource = &depth;
+    CHECK(Same(ReadFfxVk(d, setup, call), "no_vectors"));
+    d.motionVectors.resource = &motion;
+    d.depth.description = {2, 28, 1920, 1080, 1, 1, 0, ffx::kUsageDepth};               // R32_FLOAT, a depth target
+    d.motionVectors.description = {2, 18, 1920, 1080, 1, 1, 0, 0};                      // R16G16_FLOAT
+    d.depth.state = ffx::kStateComputeRead;
+    d.motionVectors.state = ffx::kStateComputeRead | ffx::kStatePixelRead;
+    d.reset = true;
+    CHECK(ReadFfxVk(d, setup, call) == nullptr);
+    CHECK(call.runtime == Runtime::eFsr && call.command == &commands && call.flagsKnown && call.inverted && call.reset && !call.displayMotion);
+    CHECK(call.depth.image == number(&depth) && !call.depth.view && call.depth.format == vk::kD32 && call.depth.layout == vk::kShaderReadOnly);
+    CHECK(call.motion.image == number(&motion) && call.motion.format == vk::kRg16Float && call.motion.layout == vk::kShaderReadOnly);
+    CHECK(call.renderWidth == 1280 && call.renderHeight == 720 && call.motionWidth == 1280 && call.motionHeight == 720);
+    CHECK(call.outputWidth == 2560 && call.outputHeight == 1440);       // the call's own, not the context's most
+    CHECK(call.motionScaleX == -1280.0f && call.motionScaleY == -720.0f && call.jitterX == 0.25f && call.jitterY == -0.5f);
+    d.upscaleSize = {};
+    CHECK(ReadFfxVk(d, setup, call) == nullptr && call.outputWidth == 3840);
+    d.upscaleSize = {2560, 1440};
+
+    // How AMD's back end opens each depth image, and the layouts a shader may read in.
+    d.depth.description.usage = ffx::kUsageDepth | ffx::kUsageStencil;
+    CHECK(ReadFfxVk(d, setup, call) == nullptr && call.depth.format == vk::kD32S8);
+    d.depth.description.format = 8;
+    CHECK(ReadFfxVk(d, setup, call) == nullptr && call.depth.format == vk::kD24S8);
+    d.depth.description.format = 28;
+    d.depth.description.usage = 0;
+    CHECK(ReadFfxVk(d, setup, call) == nullptr && call.depth.format == vk::kR32Float);
+    d.motionVectors.state = ffx::kStateUnorderedAccess;
+    CHECK(ReadFfxVk(d, setup, call) == nullptr && call.motion.layout == vk::kGeneral);
+    d.motionVectors.state = 1u << 8;                                                    // a render target still
+    CHECK(Same(ReadFfxVk(d, setup, call), "state"));
+    d.motionVectors.state = ffx::kStateComputeRead;
+    d.motionVectors.description.format = 20;                                            // R16G16_SINT
+    CHECK(Same(ReadFfxVk(d, setup, call), "format"));
+    d.motionVectors.description.format = 6;
+
+    // Display-size vectors, by the context's flag, or by their size when the context was not seen.
+    setup.flags = ffx::kDisplayResolutionMv | ffx::kJitteredMv;
+    d.motionVectors.description.width = 2560;
+    d.motionVectors.description.height = 1440;
+    CHECK(ReadFfxVk(d, setup, call) == nullptr && call.displayMotion && call.jitteredMotion && !call.inverted && call.motionWidth == 2560);
+    CHECK(ReadFfxVk(d, FsrSetup{}, call) == nullptr && call.displayMotion && !call.flagsKnown && call.motionHeight == 1440);
+    d.motionVectorScale.y = 0.0f;
+    CHECK(Same(ReadFfxVk(d, setup, call), "scale"));
+    d.motionVectorScale.y = 1.0f;
+    d.renderSize.width = 4096;
+    CHECK(Same(ReadFfxVk(d, setup, call), "size"));
+
+    // FSR 2: its own states and formats, and the view the game made.
+    abi::fsr2::DispatchDescription two{};
+    two.commandList = &commands;
+    two.renderSize = {1280, 720};
+    two.motionVectorScale = {1280.0f, 720.0f};
+    two.depth.resource = &depth;
+    two.depth.descriptorData = 77;
+    two.depth.isDepth = true;
+    two.depth.description = {2, 19, 1280, 720, 1, 1, 0};                                 // R32_FLOAT
+    two.depth.state = abi::fsr2::kComputeRead;
+    two.motionVectors.resource = &motion;
+    two.motionVectors.descriptorData = 78;
+    two.motionVectors.description = {2, 10, 1280, 720, 1, 1, 0};                         // R16G16_FLOAT
+    two.motionVectors.state = abi::fsr2::kUnorderedAccess;
+    two.output.description.width = 2560;
+    two.output.description.height = 1440;
+    CHECK(ReadFsr2Vk(two, FsrSetup{}, call) == nullptr);
+    CHECK(call.runtime == Runtime::eFsr2 && call.depth.view == 77 && call.depth.format == vk::kD32 && call.motion.view == 78);
+    CHECK(call.motion.format == vk::kRg16Float && call.motion.layout == vk::kGeneral && call.outputWidth == 2560 && !call.displayMotion);
+    two.depth.description.format = 0;                                                   // the view says how it is read
+    CHECK(ReadFsr2Vk(two, FsrSetup{}, call) == nullptr && call.depth.view == 77);
+    two.depth.descriptorData = 0;
+    CHECK(Same(ReadFsr2Vk(two, FsrSetup{}, call), "format"));
+    two.depth.descriptorData = 77;
+    two.depth.state = abi::fsr2::kCopyDest;
+    CHECK(Same(ReadFsr2Vk(two, FsrSetup{}, call), "state"));
+}
 }
 
 int main()
@@ -262,6 +444,8 @@ int main()
     TestDeclaredReadings();
     TestTakeover();
     TestAbi();
+    TestXessVk();
+    TestFsrVk();
     if (gFailures) {
         std::printf("%d check(s) failed\n", gFailures);
         return 1;

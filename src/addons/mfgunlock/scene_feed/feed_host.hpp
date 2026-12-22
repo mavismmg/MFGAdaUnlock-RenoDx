@@ -10,9 +10,11 @@
 //
 // Who serves which game, with "Add frame generation" on:
 //   - the game has its own DLSS Frame Generation: nobody here;
-//   - the game has DLSS Super Resolution (its DLL is in the game's folder or loaded): sl_host.hpp, which reads the
-//     game's DLSS calls, and now its FSR and XeSS calls too (UpscalerCall);
-//   - any other DirectX 11 or 12 game: the feed (Wanted()).
+//   - the game has DLSS Super Resolution (its DLL is in the game's folder or loaded) in DirectX 12 or Vulkan:
+//     sl_host.hpp or xemfg/sl_vulkan.cpp, which read the game's DLSS calls, and in DirectX 12 its FSR and XeSS calls
+//     too (UpscalerCall);
+//   - any other DirectX 11, DirectX 12 or Vulkan game: the feed (Wanted()). A DirectX 11 game's own DLSS keeps
+//     running and the feed reads its calls (OnNgxEvaluate11).
 //
 // ReShade wraps the D3D12 device, queue and lists. The feed records on native objects only; a wrapped queue is used
 // for one thing, creating the swap chain, so that ReShade (and the panel with it) attaches to it.
@@ -71,6 +73,9 @@ struct Callbacks {
   void (*xemfg_cancel)(uint64_t submission) = nullptr;
   int (*xemfg_reversed)() = nullptr;  // the depth convention the XeMFG output was made with: 1 reversed, 0 not, -1 no output
   void (*upscaler_call)(const UpscalerCall& call) = nullptr;
+  void (*before_vulkan_chain)() = nullptr;  // a Vulkan game is about to get its chain: hooks of the output's go in
+  bool (*prepare_drs)() = nullptr;          // hook NvAPI_DRS_GetSetting (OnDrsRead); false when it could not go in
+  void (*discover_ngx)() = nullptr;         // look for _nvngx.dll's DirectX 11 entry points (ngx11_hooks.hpp)
 };
 void Initialize(const Callbacks& callbacks) noexcept;
 const Callbacks& callbacks() noexcept;
@@ -84,6 +89,17 @@ const char* Refusal() noexcept;
 // From ReShade's init_device. `device` may be wrapped or native; both calls return at once for devices of the feed's.
 void OnDevice12(ID3D12Device* device) noexcept;
 void OnDevice11() noexcept;
+bool DlssgStarted() noexcept;  // MFG Unlock's own Streamline runs for the feed
+
+// feed_vulkan.cpp, from ReShade's create_device before vkCreateInstance. True: the feed serves this Vulkan game (no
+// other Vulkan route may start) and `version` is raised to 1.2 when the game asked for less.
+bool BeginVulkan(uint32_t& version) noexcept;
+bool VulkanServed() noexcept;
+
+// NGX's DirectX 11 evaluation of the game's own DLSS, before it runs. `parameters`: NVSDK_NGX_Parameter.
+void OnNgxEvaluate11(void* context, const void* parameters) noexcept;
+// A NVAPI profile read (`setting`: NVDRS_SETTING_V1) after the driver answered: what the caller gets.
+int OnDrsRead(uint32_t id, int result, void* setting, HMODULE caller) noexcept;
 
 // ---- the XeMFG backend's own swap chain (xemfg/native_bridge.cpp, native_swapchain.cpp)
 // A DirectX 11 game's swap chain through the DirectX 12 bridge. False: create it as before.
@@ -109,6 +125,13 @@ struct Status {
   bool feeding = false;        // depth reaches the generator
   bool depth = false;
   const char* seat_why = "";   // why there is no generator
+  const char* refusal_file = "";  // the file beside the game that keeps the feed off
+  const char* start_why = "";  // the step the private Streamline's start failed at
+  bool vulkan = false;         // `bridged` from a Vulkan game
+  bool depth_empty = false;    // the game never writes to its depth: a 2D game
+  uint32_t speed_fps = 0;      // the game's speed is right up to this frame rate (0: any)
+  bool speed_held = false;     // and the feed holds it there
+  const char* speed_mod = "";  // a mod that sees to it already
   const char* inputs = "";     // "FSR 3.1", "XeSS", ...; "" when found by watching the game draw
   int motion = 0;              // 0 none, 1 the game's, 2 the game's upscaler's, 3 the camera's, solved from the picture, 4 zero vectors
   char decoding[32]{};

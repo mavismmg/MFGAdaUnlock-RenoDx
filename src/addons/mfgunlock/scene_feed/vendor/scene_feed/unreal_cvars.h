@@ -15,8 +15,11 @@
 //     buffer's capacity and the object (live_policy::ConsoleEntryOf);
 //   - the object is an FConsoleVariable<T>: a vtable in a loaded module, its help text as an FString, and further on
 //     its value twice (TConsoleVariableData: the game thread's copy and the render thread's), which the engine reads
-//     each frame. The float variable's value shows where that pair is (live_policy::ValuePairOffset); the int
-//     variables, of the same layout, keep theirs at the same place.
+//     each frame. indiefix.2: the game's own static record of the variable (TAutoConsoleVariable: vtable, object,
+//     pointer to the pair) says where it is, in Unreal Engine 4 and 5 alike (live_policy::ConsoleRecordOffset).
+//     Without such records the float variable's value shows it (live_policy::ValuePairOffset); the int variables, of the
+//     same layout, keep theirs at the same place. Unreal Engine 5's r.ScreenPercentage is 0 by default, which shows
+//     nothing: MISERY and Abiotic Factor had another field of theirs taken for it, and set.
 // Compare both copies together before writing. A changed, ambiguous or unaligned field is left alone.
 // While enabled a new game value is remembered before reapplying the mode, at most once a second.
 // On disable or detach, restore only the values that the mod still owns.
@@ -31,15 +34,22 @@ namespace scene_feed::unreal_cvars
 void Find() noexcept;
 
 // The feed's setting, checked each second and immediately when it changes between on and off: `on`, the anti-aliasing pass upsampling in compute
-// with the scene at `screenPercentage`; off, the game's own values back.
+// with the scene at `screenPercentage`; off, the game's own values back. kGamesOwn (unrealup.1): the pass upsampling, and
+// the screen percentage never touched, so that the game's own resolution setting goes on working.
+inline constexpr float kGamesOwn = 0.0f;
 void Want(bool on, float screenPercentage) noexcept;
+
+// V1.8.1, for the log: which numbers in r.ScreenPercentage's object, and in what it points to, changed since the last
+// call. Reads only. Called with the feed's status lines.
+void Watch() noexcept;
 
 struct Status
 {
     bool searching = false;
     bool found = false;               // required variables identified, last update accepted
     const char* why = "";             // why not, once the search ended
-    float screenPercentage = 0.0f;    // the game thread's copy, as last read
+    float screenPercentage = 0.0f;    // the game thread's copy, as last read (0 or less: the project's default)
+    bool exact = false;               // found through the game's own record of the variable
     bool on = false;                  // ours are set
     uint32_t setBacks = 0;            // times the game had set one of ours back
 };

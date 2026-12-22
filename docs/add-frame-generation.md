@@ -101,33 +101,38 @@ XeMFG DLSS-G when it is selected.
 
 ### Games without DLSS
 
-Since 1.13.1, experimental. Direct3D 11 and 12 games, 64-bit, with no DLSS at all.
+Since 1.13.1, experimental. Direct3D 11, Direct3D 12 and Vulkan games, 64-bit, with no DLSS at all, and Direct3D 11 games
+whose DLSS has no frame generation (the addon reads what the game gives its own DLSS, which keeps running).
 It works with NVIDIA's generator, XeMFG DLSS-G and XeMFG (CUDA). The code that
 finds the data comes from [dashdogy's MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker).
 
 Where the depth and the motion vectors come from:
 
-- **The game has FSR or XeSS** (Direct3D 12; XeSS also in Direct3D 11): turn it on
+- **The game has FSR or XeSS** (Direct3D 12 and Vulkan; XeSS also in Direct3D 11): turn it on
   in the game. The addon reads what the game gives it. This gives the best result.
 - **The game has neither**: the addon watches the game draw. It finds the depth of
   the 3D scene and, when the game makes them, its motion vectors. When there are
   none, it works the camera's movement out from the picture; characters and objects
   that move on their own can then leave trails in the generated frames.
-- A Direct3D 11 game is presented through Direct3D 12, which frame generation needs.
+- A Direct3D 11 or Vulkan game is presented through Direct3D 12, which frame generation needs. Direct3D 8 and 9 games run
+  on DXVK count as Vulkan games. Vulkan needs ReShade as the Vulkan layer, or the standalone named `winmm.dll` or `version.dll`.
 
 DLSS, with NVIDIA's generator and XeMFG DLSS-G only (XeMFG CUDA adds frame generation alone):
 
 - In a game with FSR or XeSS, DLSS runs in its place, at the quality chosen in the game.
 - In other games it is DLAA (better antialiasing, no performance gain) when the game
   renders at the screen's resolution. **DLSS mode** asks for a smaller internal
-  resolution in games made with Unity, Unreal Engine 3 and 4, and by FromSoftware.
+  resolution in games made with Unity and Unreal Engine, by FromSoftware, and in Fallout 4. **Performance** is the default.
   A Direct3D 12 game in full screen at a lower resolution is upscaled to the screen's.
 - **DLSS in this game** turns it off while playing. Without `sl.dlss.dll` and
   `nvngx_dlss.dll` in the folder, frame generation runs and DLSS does not.
 
 Limits:
 
-- Never used in a game with anti-cheat, 32-bit, Direct3D 9 or 10, or Vulkan.
+- Never used in a game with anti-cheat, 32-bit, or in Direct3D 9 or 10 without DXVK.
+- A 2D game has no depth: frame generation works from the picture, and DLSS stays off.
+- Fallout 4's physics follow its frame rate. The addon holds the game itself at 60 FPS and the generated frames come on
+  top; the panel has a switch for it.
 - After entering gameplay, move the camera for a few seconds: the vectors are
   compared with the picture before they are used.
 - The interface may be interpolated with the scene.

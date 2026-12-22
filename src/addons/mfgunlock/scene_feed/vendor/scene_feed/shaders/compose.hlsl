@@ -4,7 +4,8 @@
 // image, t3 this frame's luma, t4 the previous frame's, u0 depth out, u1 motion out, u2 this frame's luma, u3 the
 // audit's sums, u4 and u5 depth and motion out the presented image's way up (Inputs::screenFlipped), u6 the fill's
 // buffer; t5 and t6 this frame's coarse luma and the previous frame's, u7 this frame's coarse luma (the picture
-// camera); b1 the fill's round (one root constant); s0 a clamped linear sampler.
+// camera); t7 the marks of what stays put on the screen as the frame before left them, t8 and u8 this frame's (StayCS);
+// b1 the fill's round (one root constant); s0 a clamped linear sampler.
 
 // The audit's sums (live_policy::AuditPair) over the sample points p of a grid where the velocity texture holds
 // something, under p or in the mirrored row (see noData below), in 8-bit luma steps:
@@ -19,6 +20,10 @@
 // its `still` term to warped[h]: it neither helps nor hurts, and a reading that throws the picture off the screen
 // ends level with "nothing moved" instead of looking cheap. Where the picture stands still the right reading and
 // "nothing moved" cost the same, so only what moved tells them apart.
+// motionkeep.3: a point with nothing to see around it (HasDetail) is left out of all of them. On a plain wall the soft
+// shading stays put on the screen while the camera turns, "nothing moved" fits it better than the right reading, and
+// such walls outvoted the rest of the picture (Mirror's Edge Catalyst, 22 Dec: proven vectors dropped every few
+// seconds, then rejected).
 //   noData counts the grid points left out of all of the above: both the texel under p and the one in the mirrored
 //   row hold nothing, which is stored x and y both exactly 0 (a cleared target, or a camera standing still), or
 //   stored x exactly 0 while a hypothesis of the set has the marker rule. Every reading says "nothing moved" there,
@@ -28,11 +33,14 @@
 //   edges[way] += 1 and steps[way] += the image's luma step across p, where the depth has an edge at p: its two
 //                 neighbours to the sides, or the two above and below, differ in nearness by more than ORIENT_EDGE
 //                 of the larger
+//   varied     += 1 where the depth stored there differs at all across p (flat2d.1, live_policy::DepthContents): a
+//                 target the game's sprites never wrote holds one value everywhere
 cbuffer Frame : register(b0)
 {
     uint4 sizes;                 // output width, height; depth width, height
     uint4 sources;               // velocity width, height; luma width, height
-    uint4 modes;                 // x: copy the scene's depth; y: decode the velocity; z: its marker rule; w: hypotheses
+    uint4 modes;                 // x: copy the scene's depth; y: decode the velocity; z: 1 its marker rule, 2 its
+                                 // values are on a square-root curve (Moved), 3 both; w: hypotheses
     uint4 grid;                  // sample columns, rows; luma texels from one to the next; a hypothesis has a marker rule
     uint4 flips;                 // rows mirrored against the image: x the depth's, y the decoded velocity's;
                                  // z: measure the depth's orientation; w: the depth is reversed (far is 0)
@@ -49,13 +57,17 @@ cbuffer Frame : register(b0)
                                  // y: where the game's vector disagrees with the camera's motion (CameraMotion):
                                  // 0 keep it, 1 the camera's motion, 2 the camera's where the picture bears it out;
                                  // zw: the picture's own jitter step in output pixels (JitterStep)
-    uint4 flow;                  // the picture camera's coarse luma: x, y its size; z luma texels to one of its texels
+    uint4 flow;                  // the picture camera's coarse luma: x, y its size; z luma texels to one of its texels;
+                                 // w, with fill.x 1: bit 0 the fit reads FlowCS's places where the game wrote nothing,
+                                 // bit 1 what the game left empty is filled however near (FilledAt); with fill.x 2:
+                                 // bit 2 marks of what stays put on the screen are kept, bit 3 carried on from t7 (StayCS)
     float4 gameCamera[3];        // the game's own ClipToPrevClip's 11 coefficients (GameCameraCS), FeedFrame::camera's
     uint4 origins;           // depth and motion offsets in allocation texels
     uint4 pictureRect;       // left, top, active width, active height
-    float4 pictureScale;     // inverse allocation size
+    float4 pictureScale;     // xy: inverse allocation size; z: luma texels to a tile of the picture's layers, 0 without
     float4 hypothesis[MAX_HYPOTHESES];       // bias x, y; scale x, y to luma texels
-    uint4 hypothesisFlags[MAX_HYPOTHESES];   // x: a stored x of exactly 0 is "no data"; y: the rows are mirrored
+    uint4 hypothesisFlags[MAX_HYPOTHESES];   // x: a stored x of exactly 0 is "no data"; y: the rows are mirrored;
+                                             // z: the values are on a square-root curve (Moved)
 };
 Texture2D<float> sceneDepth : register(t0);
 Texture2D<float4> sceneVelocity : register(t1);
@@ -72,6 +84,9 @@ RWByteAddressBuffer fillState : register(u6);
 Texture2D<float> coarseNow : register(t5);
 Texture2D<float> coarseBefore : register(t6);
 RWTexture2D<float> coarseOut : register(u7);
+Texture2D<float> stayBefore : register(t7);
+Texture2D<float> stayNow : register(t8);
+RWTexture2D<float> stayOut : register(u8);
 SamplerState linearClamp : register(s0);
 cbuffer FillRound : register(b1)   // not "Pass": a reserved word of HLSL's effect syntax, in any case
 {
@@ -103,6 +118,35 @@ float LumaBeforeAt(int2 texel, float2 jitter)
 {
     return all(jitter == 0.0) ? lumaBefore.Load(int3(texel, 0))
         : lumaBefore.SampleLevel(linearClamp, (float2(texel) + 0.5 + jitter) / float2(sources.zw), 0.0);
+}
+
+// motionkeep.3: whether the picture shows anything around luma texel `centre` that could tell where it was: at least two
+// of eight places on a ring differ from it by four steps of 255 or more. The ring is 8 texels out on a 3840-wide output
+// and never less than 5; a place off the picture is taken on the other side.
+#define DETAIL_STEPS 3.5
+#define DETAIL_PLACES 2u
+static const int2 DETAIL_WAYS[8] = {int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1), int2(1, 1), int2(1, -1), int2(-1, 1), int2(-1, -1)};
+int DetailReach()
+{
+    return max(5, int(8.0 * fillTuning.x + 0.5));
+}
+bool HasDetail(int2 centre)
+{
+    const int2 size = int2(sources.zw);
+    const int reach = DetailReach();
+    const float here = lumaNow.Load(int3(centre, 0));
+    uint differing = 0u;
+    [unroll] for (uint way = 0u; way < 8u; ++way)
+    {
+        int2 texel = centre + DETAIL_WAYS[way] * reach;
+        if (texel.x < 0 || texel.x >= size.x)
+            texel.x = centre.x - DETAIL_WAYS[way].x * reach;
+        if (texel.y < 0 || texel.y >= size.y)
+            texel.y = centre.y - DETAIL_WAYS[way].y * reach;
+        if (abs(lumaNow.Load(int3(clamp(texel, int2(0, 0), size - 1), 0)) - here) * 255.0 >= DETAIL_STEPS)
+            ++differing;
+    }
+    return differing >= DETAIL_PLACES;
 }
 
 // ---- the camera-motion fill
@@ -152,6 +196,17 @@ float LumaBeforeAt(int2 texel, float2 jitter)
 // gamecam.2: of FILL_OFF, the texels where the picture of the frame before bears the camera out (judged frames), counted
 // whatever CameraMotion does with them: FillReport::backed, the check of the game's own camera.
 #define FILL_BACKED ((COUNTS_WORD + 15u) * 4u)
+// motionkeep.1, with flow.w's bit 0: the nearest of the picture's own places the last round kept, and how many vectors of
+// the game's it kept. Fewer than FEW_VECTORS (an eighth of the fit's grid) say little of how near the world comes, and
+// the picture's places set the fill's limit too. What the camera carries stands still on the screen, misses the fit
+// and is not among them.
+#define FILL_SEEN ((COUNTS_WORD + 16u) * 4u)
+#define FILL_VECTORS ((COUNTS_WORD + 17u) * 4u)
+#define FEW_VECTORS (FIT_COLUMNS * FIT_ROWS / 8u)
+// A nearness above any the depth gives (NearnessOf runs from 0 to 1): every surface.
+#define GAME_NEAREST 2.0
+// staymask.1: of FILL_CARRIED, the texels left at zero by the marks of what stays put on the screen (StayCS).
+#define FILL_STAYED ((COUNTS_WORD + 18u) * 4u)
 #define FADE_STEP ((LAST_WORD + 16u) * 4u)
 #define FADE_FRAMES 4u
 // The last fit that held, kept from frame to frame (LAST_WORD on): its 11 coefficients, its mean motion, whether
@@ -193,7 +248,17 @@ float2 StoredAt(uint2 at)
 // The game wrote nothing here: both values exactly 0, or an x of exactly 0 under the marker rule.
 bool StoredEmpty(float2 stored)
 {
-    return stored.x == 0.0 && (modes.z != 0u || stored.y == 0.0);
+    return stored.x == 0.0 && ((modes.z & 1u) != 0u || stored.y == 0.0);
+}
+
+// The move a stored value stands for. Unreal Engine 5 stores the square root of it (live_policy::Bias::eUnreal5): squared
+// again with its sign kept, before the scale.
+float2 Moved(float2 stored, float2 bias, float2 scale, bool curved)
+{
+    float2 value = stored - bias;
+    if (curved)
+        value *= abs(value);
+    return value * scale;
 }
 
 // Output texel `at` in NDC, y up.
@@ -215,6 +280,23 @@ float NearnessOf(float depth)
 bool ModelHolds(uint fit)
 {
     return fillState.Load((fit * MODEL_WORDS + 11u) * 4u) != 0u;
+}
+
+// motionkeep.2: whether the fill writes a surface at `depth`, and the depth its camera is asked at. What lies nearer than
+// the nearest place the fit was seen to hold is left alone, or with flow.w's bit 1 (the world, however near) moves as
+// that place's depth does. A fit's part that grows with nearness is not stretched past what it was measured on: at 25
+// times the nearness a rest error of a few hundredths of a pixel came to three quarters of one. A turn moves every depth
+// alike, and at the limit the two meet, so no edge shows there. The game's own camera holds everywhere (GAME_NEAREST).
+bool FilledAt(float depth, out float asked)
+{
+    asked = depth;
+    const float nearest = asfloat(fillState.Load(FILL_NEAREST));
+    if (NearnessOf(depth) <= nearest)
+        return true;
+    if ((flow.w & 2u) == 0u)
+        return false;
+    asked = flips.w != 0u ? nearest : 1.0 - nearest;
+    return true;
 }
 
 // The motion fit `fit` gives a point of the output, in output pixels from this frame's place to the last one's, +Y
@@ -241,20 +323,44 @@ bool Predict(uint fit, float2 ndc, float depth, out float2 motion)
 // of the frame before is compared with this one where it is ("still") and where `motion` says it was ("moved"): a
 // texel whose picture clearly stayed put keeps its zero. Where the ground's own pattern moves, "moved" matches and
 // the fill stands; where nothing tells them apart (flat water, fog), it stands too.
+// carriedlight.1: so does it on a plain surface whose soft shading stays put on the screen while the camera turns
+// (the white walls of Mirror's Edge Catalyst, 22 Dec). Over a long motion that shading alone sets "moved" apart, and
+// the wall kept its zero as far as the picture before reached: a square with that picture's outline, standing still
+// inside the moving scene. What the camera carries, and an interface, has something to see that stood still with it.
 #define LIGHT_SHARE 0.5
 #define LIGHT_STEPS 4.0
-bool CarriedLight(uint2 at, float2 motion)
+// Of sixteen places on two rings around luma texel `centre`, at least DETAIL_PLACES differ from it by four steps of
+// 255 or more and show about what they showed a frame ago. The outer ring is HasDetail's.
+bool StoodDetail(int2 centre, float2 jitter)
+{
+    const int2 last = int2(sources.zw) - 1;
+    const int outer = DetailReach();
+    const float here = lumaNow.Load(int3(centre, 0));
+    uint stood = 0u;
+    [unroll] for (uint place = 0u; place < 16u; ++place)
+    {
+        const int2 texel = clamp(centre + DETAIL_WAYS[place & 7u] * (place < 8u ? outer : outer >> 1), int2(0, 0), last);
+        const float now = lumaNow.Load(int3(texel, 0));
+        const float detail = abs(now - here);
+        if (detail * 255.0 >= DETAIL_STEPS && abs(now - LumaBeforeAt(texel, jitter)) <= LIGHT_SHARE * detail)
+            ++stood;
+    }
+    return stood >= DETAIL_PLACES;
+}
+// The 3x3 luma texels around `centre` against the picture of the frame before, in mean 8-bit luma steps: where they are
+// (`still`) and where `motion` (output pixels) says they were (`moved`). False: that place is off the picture.
+bool StillAndMoved(int2 centre, float2 motion, out float still, out float moved)
 {
     const float2 lumaSize = float2(sources.zw);
-    const int2 centre = int2(Matching(at, sizes.xy, sources.zw));
     const int2 last = int2(sources.zw) - 1;
     const float2 jitter = JitterStep();
     const float2 shift = motion * lumaSize / float2(sizes.xy) + jitter;
     const float2 from = float2(centre) + 0.5 + shift;
+    still = 0.0;
+    moved = 0.0;
     // Where it came from is off the picture: nothing to compare.
     if (from.x < 0.0 || from.y < 0.0 || from.x > lumaSize.x || from.y > lumaSize.y)
         return false;
-    float still = 0.0, moved = 0.0;
     [unroll] for (int dy = -1; dy <= 1; ++dy)
     {
         [unroll] for (int dx = -1; dx <= 1; ++dx)
@@ -267,7 +373,85 @@ bool CarriedLight(uint2 at, float2 motion)
     }
     still *= 255.0 / 9.0;
     moved *= 255.0 / 9.0;
-    return still < LIGHT_SHARE * moved && moved - still >= LIGHT_STEPS;
+    return true;
+}
+bool CarriedLight(uint2 at, float2 motion)
+{
+    const int2 centre = int2(Matching(at, sizes.xy, sources.zw));
+    float still, moved;
+    return StillAndMoved(centre, motion, still, moved) && still < LIGHT_SHARE * moved && moved - still >= LIGHT_STEPS
+        && StoodDetail(centre, JitterStep());
+}
+
+// ---- what stays put on the screen (staymask.1)
+// In a game that writes no vectors at all, what the camera carries has nobody to say so: the interface, a cockpit, a tool
+// or a weapon in hand get the motion of the ground behind them, and every generated frame smears them by it (Shift At
+// Midnight, 22 Dec; the halos around the weapons of SULFUR and Mycopunk). CarriedLight sees them one frame at a time,
+// where this frame's picture tells: a flat panel, its text on the side the motion runs along, a dark weapon keep
+// slipping through. So the picture's word is kept: a mark per luma texel, from frame to frame, that rises by STAY_GAIN
+// each frame the picture clearly stayed put there, by more than a soft shading would (MoreThanShading), while the camera's
+// motion says it moved by STAY_REACH luma texels or more (a quarter: text under a slowly turning camera changed its mind every frame as well, Krypta FM's subtitles), goes
+// to nothing the first frame it clearly moved with the camera, and fades slowly where neither is clear. While
+// the camera stands still nothing tells, and the marks stay. A place marked STAY_ON or more gets no camera motion.
+#define STAY_ON 0.5
+#define STAY_GAIN 0.25
+#define STAY_REACH 0.25
+#define STAY_SHARE 0.5
+#define STAY_STEPS 3.0
+#define STAY_FADE (4.0 / 255.0)          // the picture changed there, neither way clearly
+#define STAY_FADE_FLAT (1.0 / 255.0)     // and where it shows nothing to tell by
+bool StaysPut(uint2 at)
+{
+    return (flow.w & 4u) != 0u && stayNow.Load(int3(Matching(at, sizes.xy, sources.zw), 0)) >= STAY_ON;
+}
+// Whether the picture differs between luma texel `centre` and where `way` (luma texels) leads by more than the soft shading
+// of a plain surface does (HasDetail's measure: DETAIL_STEPS over its reach): by all of it (`moved`, 8-bit steps), or at
+// a step somewhere on the way. Over a long motion such a shading, which stays put on the screen while the camera turns,
+// sets "moved" apart as well (carriedlight.1), and two frames of it marked a white wall as an interface.
+#define STAY_PARTS 16u
+bool MoreThanShading(int2 centre, float2 way, float moved)
+{
+    const float reaches = length(way) / float(DetailReach());
+    if (moved >= DETAIL_STEPS * reaches)
+        return true;
+    const uint parts = clamp(uint(ceil(reaches)), 1u, STAY_PARTS);
+    const float least = DETAIL_STEPS * max(1.0, reaches / float(parts));
+    const float2 from = float2(centre) + 0.5 + JitterStep(), lumaSize = float2(sources.zw);
+    float last = lumaBefore.SampleLevel(linearClamp, from / lumaSize, 0.0);
+    bool step = false;
+    [loop] for (uint part = 1u; part <= parts && !step; ++part)
+    {
+        const float next = lumaBefore.SampleLevel(linearClamp, (from + way * (float(part) / float(parts))) / lumaSize, 0.0);
+        step = abs(next - last) * 255.0 >= least;
+        last = next;
+    }
+    return step;
+}
+[numthreads(8, 8, 1)]
+void StayCS(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= sources.z || id.y >= sources.w)
+        return;
+    float mark = (flow.w & 8u) != 0u ? stayBefore.Load(int3(id.xy, 0)) : 0.0;
+    const uint2 at = Matching(id.xy, sources.zw, sizes.xy);
+    float depth = blank.x;
+    if (modes.x != 0u)
+        depth = SceneDepthAt(at);
+    float2 motion;
+    float still, moved;
+    if (fillState.Load(FILL_ON) != 0u && Predict(FIT_ROUNDS - 1u, Ndc(at), depth, motion)
+        && length(motion * float2(sources.zw) / float2(sizes.xy)) >= STAY_REACH
+        && StillAndMoved(int2(id.xy), motion, still, moved))
+    {
+        if (still < STAY_SHARE * moved && moved - still >= STAY_STEPS
+            && MoreThanShading(int2(id.xy), motion * float2(sources.zw) / float2(sizes.xy), moved))
+            mark += STAY_GAIN;
+        else if (moved < STAY_SHARE * still && still - moved >= STAY_STEPS)
+            mark = 0.0;
+        else
+            mark -= max(still, moved) >= STAY_STEPS ? STAY_FADE : STAY_FADE_FLAT;
+    }
+    stayOut[id.xy] = saturate(mark);
 }
 
 // Where a vector the game wrote disagrees with the camera's motion (CameraMotion=judged): over the 3x3 luma texels
@@ -305,8 +489,153 @@ bool PictureBacksCamera(uint2 at, float2 fitted, float2 own)
     return byFitted < VECTOR_SHARE * byOwn && byOwn - byFitted >= VECTOR_STEPS;
 }
 
+// ---- the picture's layers (flat2d.1)
+// Without the scene's depth the picture camera is one motion for the whole picture. A 2D game scrolls each of its
+// layers at a pace of its own and moves its characters over them, and one camera is right for one layer at the most.
+// So the places FlowCS followed vote on up to LAYERS more motions: LayerVoteCS counts, for every place that moved, how
+// many others moved as it did, and LayerTakeCS makes the largest group a layer and takes its places out, a round to a
+// layer. LayerCostCS then measures what each choice costs against the picture before (0 standing still, 1 the fitted
+// camera, 2 on the layers), a tile of the luma at a time; LayerPickCS chooses for each tile over its neighbourhood; and
+// ComposeCS settles a texel between tiles that chose differently on its own surroundings.
+// Fitted to layers, the camera is an average that is right for none of them; fitted to a 3D scene, it is right all over,
+// and it is the layers that are patches of it. So the moving places each of them told closely are counted, and the
+// camera leads when it told at least two for every five of the layers' (parallax: up to 0.28; a turning camera: from
+// 0.49). It then stands unless another choice fits clearly better, and a second vote leaves out the places it told, so a
+// 3D game whose depth was not found keeps its camera and gains what moves of itself. A camera that does not lead stays a
+// choice, but is the one that has to fit clearly better: where the picture shows little, next to where two layers meet,
+// the average of them costs a shade less than the right one (flat2d.2).
+#define FILL_LAYERS ((COUNTS_WORD + 24u) * 4u)    // layers found this frame
+#define FILL_LAYERED ((COUNTS_WORD + 25u) * 4u)   // output texels given a layer's motion
+#define LAYER_PLACES (FLOW_COLUMNS * FLOW_ROWS)
+// In luma texels: a place this close to standing still, or to a camera that leads, is told already; places this close to
+// one another vote together; the mean is taken once more over the closest; a layer takes the places around it; and a
+// motion this close to a place's told it (CameraLeads).
+#define LAYER_STILL 0.25
+#define LAYER_FITTED 0.6
+#define LAYER_TOGETHER 0.75
+#define LAYER_CLOSE 0.5
+#define LAYER_TAKEN 1.0
+#define LAYER_TELLS 0.3
+#define LAYER_MIN_VOTES 12u
+// A choice replaces the camera, or its tile's, when it costs at most this share of it and at least this many 8-bit luma
+// steps less.
+#define LAYER_SHARE 0.8
+#define LAYER_STEPS 1.0
+// What a motion from off the picture costs: more than a match, less than a mismatch, so a strip that scrolled in goes
+// with its layer. And what a choice that is not there costs, the most 16 bits hold.
+#define LAYER_OFF 4.0
+#define LAYER_NEVER 65535u
+
+uint FlowWordAt(uint place)
+{
+    return (FLOW_WORD + place * 3u) * 4u;
+}
+
+// A camera was fitted, and told enough of the places that moved.
+bool CameraLeads()
+{
+    const uint2 told = fillState.Load2(LAYER_TOLD_WORD * 4u);
+    return fillState.Load(FILL_ON) != 0u && told.x * 5u >= told.y * 2u;
+}
+
+uint2 LayerTiles()
+{
+    const uint size = uint(pictureScale.z);
+    return (sources.zw + size - 1u) / size;
+}
+
+// Choice `choice`'s motion at an NDC, in luma texels to where the picture was a frame ago, its jitter left out.
+bool ChoiceMotion(uint choice, float2 ndc, out float2 motion)
+{
+    motion = float2(0.0, 0.0);
+    if (choice == 0u)
+        return true;
+    if (choice == 1u)
+    {
+        float2 fitted;
+        if (fillState.Load(FILL_ON) == 0u || !Predict(FIT_ROUNDS - 1u, ndc, blank.x, fitted))
+            return false;
+        motion = fitted * asfloat(fillState.Load(FILL_FADE)) * float2(sources.zw) / float2(sizes.xy);
+        return true;
+    }
+    const uint3 layer = fillState.Load3((LAYER_WORD + (choice - 2u) * 3u) * 4u);
+    motion = asfloat(layer.xy);
+    return layer.z != 0u;
+}
+
+// What luma texel `texel` costs if the picture there moved by `motion` luma texels, in 8-bit steps.
+float LayerMiss(int2 texel, float2 motion)
+{
+    const float2 lumaSize = float2(sources.zw);
+    const float2 from = float2(texel) + 0.5 + motion + JitterStep();
+    if (from.x < 0.0 || from.y < 0.0 || from.x > lumaSize.x || from.y > lumaSize.y)
+        return LAYER_OFF;
+    return abs(lumaNow.Load(int3(texel, 0)) - lumaBefore.SampleLevel(linearClamp, from / lumaSize, 0.0)) * 255.0;
+}
+
+float LayerMissAround(int2 centre, float2 motion)
+{
+    const int2 last = int2(sources.zw) - 1;
+    float cost = 0.0;
+    [unroll] for (int dy = -1; dy <= 1; ++dy)
+    {
+        [unroll] for (int dx = -1; dx <= 1; ++dx)
+            cost += LayerMiss(clamp(centre + int2(dx, dy), int2(0, 0), last), motion);
+    }
+    return cost / 9.0;
+}
+
+// The same for choice `choice`, which moves by `motion` there: a camera that does not lead pays the margin.
+float ChoiceMiss(uint choice, int2 centre, float2 motion)
+{
+    const float cost = LayerMissAround(centre, motion);
+    return choice == 1u && !CameraLeads() ? cost / LAYER_SHARE + LAYER_STEPS : cost;
+}
+
+// The motion of output texel `at` in output pixels, and the choice it came from.
+float2 LayeredMotion(uint2 at, out uint choice)
+{
+    const uint2 tiles = LayerTiles();
+    const int2 centre = int2(Matching(at, sizes.xy, sources.zw));
+    const uint2 tile = min(uint2(centre) / uint(pictureScale.z), tiles - 1u);
+    const uint word = fillState.Load((LAYER_MASK_WORD + tile.y * tiles.x + tile.x) * 4u);
+    const float2 ndc = Ndc(at);
+    choice = word >> 16u;
+    float2 motion;
+    ChoiceMotion(choice, ndc, motion);
+    const uint others = word & 0xffffu & ~(1u << choice);
+    if (others != 0u)
+    {
+        const float own = ChoiceMiss(choice, centre, motion);
+        float least = own;
+        uint better = choice;
+        float2 found = motion;
+        [loop] for (uint other = 0u; other < LAYER_CHOICES; ++other)
+        {
+            float2 moved;
+            if (((others >> other) & 1u) != 0u && ChoiceMotion(other, ndc, moved))
+            {
+                const float cost = ChoiceMiss(other, centre, moved);
+                if (cost < least)
+                {
+                    least = cost;
+                    better = other;
+                    found = moved;
+                }
+            }
+        }
+        if (least < LAYER_SHARE * own && own - least >= LAYER_STEPS)
+        {
+            choice = better;
+            motion = found;
+        }
+    }
+    return motion * float2(sizes.xy) / float2(sources.zw);
+}
+
 // ---- the composing pass
-groupshared uint composeFilled, composeEmpty, composeCarried, composeOff, composeReplaced, composeBacked;
+groupshared uint composeFilled, composeEmpty, composeCarried, composeOff, composeReplaced, composeBacked, composeStayed;
+groupshared uint composeLayered;
 
 [numthreads(8, 8, 1)]
 void ComposeCS(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex)
@@ -319,6 +648,8 @@ void ComposeCS(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex)
         composeOff = 0u;
         composeReplaced = 0u;
         composeBacked = 0u;
+        composeLayered = 0u;
+        composeStayed = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
     if (id.x < sizes.x && id.y < sizes.y)
@@ -326,7 +657,7 @@ void ComposeCS(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex)
         float depth = blank.x;
         if (modes.x != 0u)
             depth = SceneDepthAt(id.xy);
-        if (flow.w != 0u)
+        if ((flow.w & 16u) != 0u)
             depth = 1.0 - depth;   // MFG Unlock: the generator's convention (Inputs::generatorReversed)
         depthOut[id.xy] = depth;
 
@@ -336,9 +667,9 @@ void ComposeCS(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex)
         if (modes.y != 0u)
         {
             const float2 stored = StoredAt(id.xy);
-            const float2 pixels = (stored - decode.xy) * decode.zw;
+            const float2 pixels = Moved(stored, decode.xy, decode.zw, (modes.z & 2u) != 0u);
             // A vector as long as the screen, or one that is not a number, is nothing a generator can use.
-            if ((modes.z == 0u || stored.x != 0.0) && abs(pixels.x) < float(sizes.x) && abs(pixels.y) < float(sizes.y))
+            if (((modes.z & 1u) == 0u || stored.x != 0.0) && abs(pixels.x) < float(sizes.x) && abs(pixels.y) < float(sizes.y))
                 motion = pixels;
             // Where the game wrote nothing: the camera's fitted motion, when DecideCS took it this frame, on surfaces
             // no nearer than the nearest point the fit kept. Nearer than that is what the camera carries (a cockpit,
@@ -347,10 +678,11 @@ void ComposeCS(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex)
             {
                 uint was;
                 InterlockedAdd(composeEmpty, 1u, was);
-                if (fillState.Load(FILL_ON) != 0u && NearnessOf(depth) <= asfloat(fillState.Load(FILL_NEAREST)))
+                float asked;
+                if (fillState.Load(FILL_ON) != 0u && FilledAt(depth, asked))
                 {
                     float2 fitted;
-                    if (Predict(FIT_ROUNDS - 1u, Ndc(id.xy), depth, fitted))
+                    if (Predict(FIT_ROUNDS - 1u, Ndc(id.xy), asked, fitted))
                     {
                         if (fill.w != 0u && CarriedLight(id.xy, fitted))
                             InterlockedAdd(composeCarried, 1u, was);
@@ -389,9 +721,22 @@ void ComposeCS(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex)
                 }
             }
         }
+        // The picture camera without the scene's depth: the camera's motion, a layer's, or none (LayeredMotion).
+        else if (fill.x == 2u && pictureScale.z != 0.0)
+        {
+            uint was, choice;
+            motion = LayeredMotion(id.xy, choice);
+            InterlockedAdd(composeEmpty, 1u, was);
+            if (choice != 0u)
+                InterlockedAdd(composeFilled, 1u, was);
+            else if (fillState.Load(FILL_ON) != 0u)
+                InterlockedAdd(composeCarried, 1u, was);
+            if (choice > 1u)
+                InterlockedAdd(composeLayered, 1u, was);
+        }
         // The picture camera: no vector of the game's anywhere. The camera's solved motion on every surface no nearer
         // than the nearest place its fit kept, but where the picture clearly stayed put on the screen (the game's
-        // interface, what the camera carries; fill.w), which keeps its zero.
+        // interface, what the camera carries; fill.w, and the marks StayCS keeps), which keeps its zero.
         else if (fill.x == 2u)
         {
             uint was;
@@ -401,7 +746,10 @@ void ComposeCS(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex)
                 float2 fitted;
                 if (Predict(FIT_ROUNDS - 1u, Ndc(id.xy), depth, fitted))
                 {
-                    if (fill.w != 0u && CarriedLight(id.xy, fitted))
+                    const bool stays = StaysPut(id.xy);
+                    if (stays)
+                        InterlockedAdd(composeStayed, 1u, was);
+                    if (stays || (fill.w != 0u && CarriedLight(id.xy, fitted)))
                         InterlockedAdd(composeCarried, 1u, was);
                     else
                     {
@@ -430,6 +778,9 @@ void ComposeCS(uint3 id : SV_DispatchThreadID, uint index : SV_GroupIndex)
         fillState.InterlockedAdd(FILL_OFF, composeOff, was);
         fillState.InterlockedAdd(FILL_REPLACED, composeReplaced, was);
         fillState.InterlockedAdd(FILL_BACKED, composeBacked, was);
+        if (pictureScale.z != 0.0)
+            fillState.InterlockedAdd(FILL_LAYERED, composeLayered, was);
+        fillState.InterlockedAdd(FILL_STAYED, composeStayed, was);
     }
 }
 
@@ -485,6 +836,7 @@ void AuditCS(uint3 id : SV_DispatchThreadID)
     uint still = 0u;
     uint edges[2] = {0u, 0u};
     uint steps[2] = {0u, 0u};
+    uint varied = 0u;
     uint warped[MAX_HYPOTHESES];
     [loop] for (uint zero = 0u; zero < uint(MAX_HYPOTHESES); ++zero)
         warped[zero] = 0u;
@@ -504,6 +856,8 @@ void AuditCS(uint3 id : SV_DispatchThreadID)
                 const float spread = abs(lumaNow.Load(int3(right, 0)) - lumaNow.Load(int3(left, 0)))
                     + abs(lumaNow.Load(int3(below, 0)) - lumaNow.Load(int3(above, 0)));
                 const uint rise = uint(spread * 255.0 + 0.5);
+                if (Nearness(left, false) != Nearness(right, false) || Nearness(above, false) != Nearness(below, false))
+                    ++varied;
                 [unroll] for (uint way = 0u; way < 2u; ++way)
                 {
                     const bool turned = way != 0u;
@@ -528,7 +882,7 @@ void AuditCS(uint3 id : SV_DispatchThreadID)
                 {
                     noData += 1u;
                 }
-                else
+                else if (HasDetail(int2(texel)))
                 {
                     samples += 1u;
                     still += same;
@@ -539,7 +893,8 @@ void AuditCS(uint3 id : SV_DispatchThreadID)
                         uint cost = same;
                         if (stored.x != 0.0 || hypothesisFlags[h].x == 0u)
                         {
-                            const float2 source = centre + (stored - hypothesis[h].xy) * hypothesis[h].zw + JitterStep();
+                            const float2 source = centre
+                                + Moved(stored, hypothesis[h].xy, hypothesis[h].zw, hypothesisFlags[h].z != 0u) + JitterStep();
                             if (source.x >= 0.0 && source.y >= 0.0 && source.x <= lumaSize.x && source.y <= lumaSize.y)
                                 cost = uint(abs(now - lumaBefore.SampleLevel(linearClamp, source / lumaSize, 0.0) * 255.0) + 0.5);
                         }
@@ -555,6 +910,7 @@ void AuditCS(uint3 id : SV_DispatchThreadID)
     sums.InterlockedAdd(8u, still, was);
     if (flips.z != 0u)
     {
+        sums.InterlockedAdd(12u, varied, was);
         sums.InterlockedAdd(16u, edges[0], was);
         sums.InterlockedAdd(20u, steps[0], was);
         sums.InterlockedAdd(24u, edges[1], was);
@@ -658,6 +1014,28 @@ float Between(float before, float least, float after)
     return clamp(0.5 * (before - after) / (larger - least), -0.5, 0.5);
 }
 
+// motionkeep.3: how far the last camera that held says the picture at `place` moves a frame, in coarse texels: a turn
+// goes on from frame to frame, and beyond FLOW_REACH only this finds it again. Zero without such a camera.
+int2 FlowGuess(uint2 place)
+{
+    if (fill.z == 0u || fillState.Load(LAST_VALID) == 0u)
+        return int2(0, 0);
+    const float2 uv = FlowCentre(place) / float2(sources.zw);
+    float depth = blank.x;
+    if (blank.z != 0.0)
+    {
+        depth = SceneDepthAt(min(uint2(uv * float2(sizes.xy)), sizes.xy - 1u));
+        const float nearest = asfloat(fillState.Load(LAST_NEAREST));
+        if (NearnessOf(depth) > nearest)
+            depth = flips.w != 0u ? nearest : 1.0 - nearest;
+    }
+    float2 motion;
+    // The last fit's words lie as one more model behind the rounds'.
+    if (!Predict(LAST_WORD / MODEL_WORDS, float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0), depth, motion))
+        return int2(0, 0);
+    return int2(round(motion * float2(sources.zw) / float2(sizes.xy) / float(flow.z)));
+}
+
 [numthreads(8, 8, 1)]
 void FlowCS(uint3 id : SV_DispatchThreadID)
 {
@@ -686,27 +1064,33 @@ void FlowCS(uint3 id : SV_DispatchThreadID)
     if (!(variety * 255.0 / float(FLOW_BLOCK * FLOW_BLOCK) >= FLOW_MIN_TEXTURE))
         return;
 
-    // The coarse level: every whole texel within reach.
+    // The coarse level: every whole texel within reach, and within reach of where the last camera says it was.
     float least = -1.0, total = 0.0, searched = 0.0;
     int2 shift = int2(0, 0);
-    [loop] for (int sy = -FLOW_REACH; sy <= FLOW_REACH; ++sy)
+    const int2 guess = FlowGuess(id.xy);
+    const bool twice = any(abs(guess) > 2);
+    [loop] for (uint around0 = 0u; around0 < (twice ? 2u : 1u); ++around0)
     {
-        [loop] for (int sx = -FLOW_REACH; sx <= FLOW_REACH; ++sx)
+        const int2 about = around0 != 0u ? guess : int2(0, 0);
+        [loop] for (int sy = -FLOW_REACH; sy <= FLOW_REACH; ++sy)
         {
-            const float cost = CoarseCost(origin, int2(sx, sy));
-            if (cost < 0.0)
-                continue;
-            total += cost;
-            searched += 1.0;
-            if (least < 0.0 || cost < least)
+            [loop] for (int sx = -FLOW_REACH; sx <= FLOW_REACH; ++sx)
             {
-                least = cost;
-                shift = int2(sx, sy);
+                const float cost = CoarseCost(origin, about + int2(sx, sy));
+                if (cost < 0.0)
+                    continue;
+                total += cost;
+                searched += 1.0;
+                if (least < 0.0 || cost < least)
+                {
+                    least = cost;
+                    shift = about + int2(sx, sy);
+                }
             }
         }
     }
-    if (least < 0.0 || searched < 9.0 || !(least <= FLOW_MAX_SHARE * total / searched) || abs(shift.x) == FLOW_REACH
-        || abs(shift.y) == FLOW_REACH)
+    const bool inside = all(abs(shift) < FLOW_REACH) || (twice && all(abs(shift - guess) < FLOW_REACH));
+    if (least < 0.0 || searched < 9.0 || !(least <= FLOW_MAX_SHARE * total / searched) || !inside)
         return;
     // A neighbour on every side: a best match against the level's edge is where the search ran out, not where the
     // block was.
@@ -719,7 +1103,9 @@ void FlowCS(uint3 id : SV_DispatchThreadID)
     // The luma: around the coarse answer, as far as that can be off (a quarter of a coarse texel, and one over).
     const int2 around = int2(round(coarse * float(flow.z)));
     const int reach = max(2, int(flow.z) / 4 + 1);
-    float finest = -1.0;
+    // Starting there: inside a plain patch, or a large pixel of a 2D game, neighbouring shifts cost exactly the same, and
+    // the first one tried would win, up and to the left of where the picture was (flat2d.1).
+    float finest = FineCost(origin, around);
     int2 fine = int2(0, 0);
     [loop] for (int fy = -reach; fy <= reach; ++fy)
     {
@@ -750,6 +1136,21 @@ void FlowCS(uint3 id : SV_DispatchThreadID)
 // the fit's normal equations, and SolveCS adds the groups up and solves them into model `iteration`.
 groupshared float fitSums[64][FIT_WORDS];
 
+// Every other point of the fit's grid each way is one of FlowCS's places, at the middle of the block of picture it
+// followed; its motion is in luma texels. False where `id` is none, or the place tells nothing.
+bool FlowPlace(uint2 id, out uint2 at, out float2 ndc, out float2 motion, out float measured)
+{
+    const uint2 place = id >> 1u;
+    const uint word = (FLOW_WORD + (place.y * FLOW_COLUMNS + place.x) * 3u) * 4u;
+    const float2 uv = FlowCentre(place) / float2(sources.zw);
+    const float2 toOutput = float2(sizes.xy) / float2(sources.zw);
+    at = min(uint2(uv * float2(sizes.xy)), sizes.xy - 1u);
+    ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    motion = float2(asfloat(fillState.Load(word)), asfloat(fillState.Load(word + 4u))) * toOutput - fillTuning.zw;
+    measured = max(toOutput.x, toOutput.y);
+    return (id.x & 1u) == 0u && (id.y & 1u) == 0u && fillState.Load(word + 8u) != 0u;
+}
+
 [numthreads(8, 8, 1)]
 void FitCS(uint3 id : SV_DispatchThreadID, uint3 tile : SV_GroupID, uint index : SV_GroupIndex)
 {
@@ -763,7 +1164,10 @@ void FitCS(uint3 id : SV_DispatchThreadID, uint3 tile : SV_GroupID, uint index :
         fillState.Store(FILL_OFF, 0u);
         fillState.Store(FILL_REPLACED, 0u);
         fillState.Store(FILL_BACKED, 0u);
+        fillState.Store(FILL_STAYED, 0u);
         fillState.Store(FILL_GAME, 0u);
+        fillState.Store(FILL_SEEN, 0u);
+        fillState.Store(FILL_VECTORS, 0u);
         fillState.Store(FILL_PICTURE, fill.x == 2u ? 1u : 0u);
     }
     [unroll] for (uint clear = 0u; clear < uint(FIT_WORDS); ++clear)
@@ -775,25 +1179,20 @@ void FitCS(uint3 id : SV_DispatchThreadID, uint3 tile : SV_GroupID, uint index :
     bool keep = false;
     // A place's tolerance is never finer than what its motion was measured to.
     float measured = 0.0;
+    bool seen = false;   // the picture's word, not a vector of the game's
     if (fill.x == 2u)
-    {
-        // The picture camera: every other grid point each way is one of FlowCS's places, at the middle of the block
-        // of picture it followed; its motion is in luma texels.
-        const uint2 place = id.xy >> 1u;
-        const uint word = (FLOW_WORD + (place.y * FLOW_COLUMNS + place.x) * 3u) * 4u;
-        const float2 uv = FlowCentre(place) / float2(sources.zw);
-        const float2 toOutput = float2(sizes.xy) / float2(sources.zw);
-        at = min(uint2(uv * float2(sizes.xy)), sizes.xy - 1u);
-        ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-        motion = float2(asfloat(fillState.Load(word)), asfloat(fillState.Load(word + 4u))) * toOutput - fillTuning.zw;
-        keep = (id.x & 1u) == 0u && (id.y & 1u) == 0u && fillState.Load(word + 8u) != 0u;
-        measured = max(toOutput.x, toOutput.y);
-    }
+        keep = FlowPlace(id.xy, at, ndc, motion, measured);
     else
     {
         const float2 stored = StoredAt(at);
-        motion = (stored - decode.xy) * decode.zw;
+        motion = Moved(stored, decode.xy, decode.zw, (modes.z & 2u) != 0u);
         keep = !StoredEmpty(stored);
+        // motionkeep.1: where the game wrote nothing, how the picture moved there.
+        if (!keep && (flow.w & 1u) != 0u)
+        {
+            seen = true;
+            keep = FlowPlace(id.xy, at, ndc, motion, measured) && StoredEmpty(StoredAt(at));
+        }
     }
     // One depth everywhere where the fit is not to read the scene's (blank.z): the camera's turn alone.
     float depth = 0.0;
@@ -848,7 +1247,13 @@ void FitCS(uint3 id : SV_DispatchThreadID, uint3 tile : SV_GroupID, uint index :
         if (iteration == FIT_ROUNDS - 1u)
         {
             uint was;
-            fillState.InterlockedMax(FILL_NEAREST, asuint(max(NearnessOf(depth), 0.0)), was);
+            if (seen)
+                fillState.InterlockedMax(FILL_SEEN, asuint(max(NearnessOf(depth), 0.0)), was);
+            else
+            {
+                fillState.InterlockedMax(FILL_NEAREST, asuint(max(NearnessOf(depth), 0.0)), was);
+                fillState.InterlockedAdd(FILL_VECTORS, 1u, was);
+            }
         }
     }
     GroupMemoryBarrierWithGroupSync();
@@ -969,6 +1374,8 @@ void SolveCS(uint index : SV_GroupIndex)
     fillState.Store(model + 60u, asuint(solveTotals[80] / points));   // the points' mean nearness (round 0's: FitCS)
     if (iteration != FIT_ROUNDS - 1u)
         return;
+    if ((flow.w & 1u) != 0u && ((flow.w & 2u) != 0u || fillState.Load(FILL_VECTORS) < FEW_VECTORS))
+        fillState.Store(FILL_NEAREST, asuint(max(asfloat(fillState.Load(FILL_NEAREST)), asfloat(fillState.Load(FILL_SEEN)))));
     // A frame whose fit does not hold takes the last fit that did, for up to HOLD_FRAMES frames in a row: one frame of
     // zero vectors makes a generator take the picture as standing still until its history clears, a smear for a
     // second or two (alpha.12 in Subnautica, 14 Nov). Only straight after a frame that ran the fill too (fill.z): the
@@ -1006,6 +1413,10 @@ void JudgeCS(uint3 id : SV_DispatchThreadID)
     if (id.x >= JUDGE_COLUMNS || id.y >= JUDGE_ROWS || !ModelHolds(FIT_ROUNDS - 1u))
         return;
     const uint2 texel = Matching(id.xy, uint2(JUDGE_COLUMNS, JUDGE_ROWS), sources.zw);
+    // The game's own camera is judged by the world alone: what stays put on the screen says nothing against it. A fit is
+    // judged by the whole picture, as DecideCS's limits were set.
+    if ((flow.w & 8u) != 0u && fillState.Load(FILL_GAME) != 0u && stayBefore.Load(int3(texel, 0)) >= STAY_ON)
+        return;
     const uint2 at = Matching(texel, sources.zw, sizes.xy);
     // The picture camera writes everywhere: there is no vector of the game's to stand aside for.
     if (fill.x != 2u && !StoredEmpty(StoredAt(at)))
@@ -1013,12 +1424,16 @@ void JudgeCS(uint3 id : SV_DispatchThreadID)
     float depth = blank.x;
     if (modes.x != 0u)
         depth = SceneDepthAt(at);
-    if (!(NearnessOf(depth) <= asfloat(fillState.Load(FILL_NEAREST))))
+    float asked;
+    if (!FilledAt(depth, asked))
         return;
     float2 motion;
-    if (!Predict(FIT_ROUNDS - 1u, Ndc(at), depth, motion))
+    if (!Predict(FIT_ROUNDS - 1u, Ndc(at), asked, motion))
         return;
     const float2 lumaSize = float2(sources.zw);
+    // A plain place says nothing of either (HasDetail).
+    if (!HasDetail(int2(texel)))
+        return;
     const float2 source = float2(texel) + 0.5 + motion * lumaSize / float2(sizes.xy) + JitterStep();
     if (source.x < 0.0 || source.y < 0.0 || source.x > lumaSize.x || source.y > lumaSize.y)
         return;
@@ -1066,7 +1481,10 @@ void DecideCS()
     const uint run = evidence ? (agrees ? 0u : min(before + 1u, 1000u)) : before;
     fillState.Store(VETO_RUN, run);
     bool on = ModelHolds(FIT_ROUNDS - 1u);
-    if (vetoable)
+    // motionkeep.3: a held fit over a picture with next to nothing to see goes on where the fill was on: no word against
+    // it is none for "nothing moved" either.
+    const bool silent = fill.y != 0u && points < JUDGE_MIN_POINTS;
+    if (vetoable && !(silent && held && was))
         on = on && (held || !was ? agrees : run < VETO_FRAMES);
     // A fill that was on, vetoed now, fades out with this frame's fit over FADE_FRAMES frames.
     float fade = 1.0;
@@ -1085,15 +1503,227 @@ void DecideCS()
     fillState.Store(FILL_ON, on ? 1u : 0u);
     fillState.Store(FILL_WAS_ON, on ? 1u : 0u);
 }
+// ---- the layers' passes (flat2d.1)
+// A place's third word: bit 0, FlowCS followed it; bit 1, it still votes. Round LAYER_START: every place that moved
+// votes. Rounds 0 on: each place that votes counts those that moved as it did, and the one with the most wins (LayerTakeCS
+// makes it a layer). Round LAYER_TELL: the moving places the camera told, and the layers. Round LAYER_AGAIN and the rounds
+// of the second vote, where the camera leads: the same without the places it told. Where it does not, the first stands.
+[numthreads(8, 8, 1)]
+void LayerVoteCS(uint3 id : SV_DispatchThreadID)
+{
+    uint was;
+    if (iteration == LAYER_START && id.x == 0u && id.y == 0u)
+    {
+        fillState.Store2(LAYER_TOLD_WORD * 4u, uint2(0u, 0u));
+        fillState.Store(FILL_LAYERED, 0u);
+    }
+    if (id.x >= FLOW_COLUMNS || id.y >= FLOW_ROWS)
+        return;
+    const uint place = id.y * FLOW_COLUMNS + id.x;
+    const uint3 told = fillState.Load3(FlowWordAt(place));
+    if (told.z == 0u)
+        return;
+    const float2 moved = asfloat(told.xy);
+    const float2 motion = moved - JitterStep();
+    if (iteration >= LAYER_START && iteration < LAYER_SECOND)
+    {
+        bool out_ = all(abs(motion) <= LAYER_STILL);
+        if (iteration != LAYER_START)
+        {
+            const float2 uv = FlowCentre(id.xy) / float2(sources.zw);
+            float2 theirs;
+            const bool camera = ChoiceMotion(1u, float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0), theirs);
+            if (iteration == LAYER_TELL)
+            {
+                if (all(abs(motion) <= LAYER_TELLS))
+                    return;
+                if (camera && all(abs(motion - theirs) <= LAYER_TELLS))
+                    fillState.InterlockedAdd(LAYER_TOLD_WORD * 4u, 1u, was);
+                bool layer = false;
+                [unroll] for (uint choice = 2u; choice < LAYER_CHOICES; ++choice)
+                {
+                    if (ChoiceMotion(choice, float2(0.0, 0.0), theirs) && all(abs(motion - theirs) <= LAYER_TELLS))
+                        layer = true;
+                }
+                if (layer)
+                    fillState.InterlockedAdd(LAYER_TOLD_WORD * 4u + 4u, 1u, was);
+                return;
+            }
+            if (!CameraLeads())
+                return;
+            out_ = out_ || (camera && all(abs(motion - theirs) <= LAYER_FITTED));
+        }
+        fillState.Store(FlowWordAt(place) + 8u, out_ ? 1u : 3u);
+        return;
+    }
+    const uint turn = iteration & 15u;
+    // A round after one that found nothing finds nothing either.
+    if ((told.z & 2u) == 0u || (iteration >= LAYER_SECOND && !CameraLeads())
+        || (turn != 0u && fillState.Load((LAYER_WORD + turn * 3u - 1u) * 4u) == 0u))
+        return;
+    uint votes = 0u;
+    [loop] for (uint other = 0u; other < LAYER_PLACES; ++other)
+    {
+        const uint3 voter = fillState.Load3(FlowWordAt(other));
+        if ((voter.z & 2u) != 0u && all(abs(asfloat(voter.xy) - moved) <= LAYER_TOGETHER))
+            ++votes;
+    }
+    fillState.InterlockedMax(LAYER_WIN_WORD * 4u, (votes << 12u) | (4095u - place), was);
+}
+
+groupshared float3 layerSums[64];
+
+[numthreads(64, 1, 1)]
+void LayerTakeCS(uint index : SV_GroupIndex)
+{
+    const uint number = iteration & 15u;
+    const bool stands = iteration >= LAYER_SECOND && !CameraLeads();   // the first vote's layers do
+    const uint won = fillState.Load(LAYER_WIN_WORD * 4u);
+    const bool found = (won >> 12u) >= LAYER_MIN_VOTES;
+    const uint winner = found ? 4095u - (won & 4095u) : 0u;
+    float2 centre = asfloat(fillState.Load2(FlowWordAt(winner)));
+    [unroll] for (uint turn = 0u; turn < 2u; ++turn)
+    {
+        const float reach = turn == 0u ? LAYER_TOGETHER : LAYER_CLOSE;
+        float3 sum = float3(0.0, 0.0, 0.0);
+        [loop] for (uint place = index; place < LAYER_PLACES; place += 64u)
+        {
+            const uint3 told = fillState.Load3(FlowWordAt(place));
+            const float2 moved = asfloat(told.xy);
+            if ((told.z & 2u) != 0u && all(abs(moved - centre) <= reach))
+                sum += float3(moved, 1.0);
+        }
+        layerSums[index] = sum;
+        GroupMemoryBarrierWithGroupSync();
+        float3 total = float3(0.0, 0.0, 0.0);
+        [loop] for (uint row = 0u; row < 64u; ++row)
+            total += layerSums[row];
+        if (total.z > 0.0)
+            centre = total.xy / total.z;
+        GroupMemoryBarrierWithGroupSync();
+    }
+    if (found)
+    {
+        [loop] for (uint taken = index; taken < LAYER_PLACES; taken += 64u)
+        {
+            const uint3 told = fillState.Load3(FlowWordAt(taken));
+            if ((told.z & 2u) != 0u && (taken == winner || all(abs(asfloat(told.xy) - centre) <= LAYER_TAKEN)))
+                fillState.Store(FlowWordAt(taken) + 8u, 1u);
+        }
+    }
+    if (index != 0u || stands)
+        return;
+    const float2 motion = centre - JitterStep();
+    fillState.Store3((LAYER_WORD + number * 3u) * 4u, uint3(asuint(motion.x), asuint(motion.y), found ? 1u : 0u));
+    fillState.Store(LAYER_WIN_WORD * 4u, 0u);   // the next round's, and the next frame's first, starts at none
+    fillState.Store(FILL_LAYERS, (number != 0u ? fillState.Load(FILL_LAYERS) : 0u) + (found ? 1u : 0u));
+}
+
+// What each choice costs in a tile: the mean over sixteen of its luma texels, in sixteenths of a step.
+[numthreads(8, 8, 1)]
+void LayerCostCS(uint3 id : SV_DispatchThreadID)
+{
+    const uint2 tiles = LayerTiles();
+    if (id.x >= tiles.x || id.y >= tiles.y)
+        return;
+    const uint size = uint(pictureScale.z);
+    const float2 uv = (float2(id.xy) + 0.5) * float(size) / float2(sources.zw);
+    const float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    uint costs[LAYER_CHOICES];
+    [unroll] for (uint choice = 0u; choice < LAYER_CHOICES; ++choice)
+    {
+        costs[choice] = LAYER_NEVER;
+        float2 motion;
+        if (ChoiceMotion(choice, ndc, motion))
+        {
+            float cost = 0.0;
+            [unroll] for (uint point_ = 0u; point_ < 16u; ++point_)
+            {
+                const uint2 inside = (uint2(point_ & 3u, point_ >> 2u) * 2u + 1u) * size / 8u;
+                cost += LayerMiss(int2(min(id.xy * size + inside, sources.zw - 1u)), motion);
+            }
+            costs[choice] = min(uint(cost + 0.5), LAYER_NEVER - 1u);
+        }
+    }
+    fillState.Store4((LAYER_COST_WORD + (id.y * tiles.x + id.x) * (LAYER_CHOICES / 2u)) * 4u,
+        uint4(costs[0] | (costs[1] << 16u), costs[2] | (costs[3] << 16u), costs[4] | (costs[5] << 16u), costs[6] | (costs[7] << 16u)));
+}
+
+// Round 0: each tile's choice, on its costs averaged with the eight tiles around it, and a quarter of the mean of eight
+// more three tiles away, which decide where the nearer ones show nothing. Round 1: the choices of the tiles around each,
+// a bit each, under its own (LayeredMotion).
+[numthreads(8, 8, 1)]
+void LayerPickCS(uint3 id : SV_DispatchThreadID)
+{
+    const uint2 tiles = LayerTiles();
+    if (id.x >= tiles.x || id.y >= tiles.y)
+        return;
+    const uint here = id.y * tiles.x + id.x;
+    const int2 last = int2(tiles) - 1;
+    if (iteration != 0u)
+    {
+        uint chosen = 0u;
+        [unroll] for (int my = -1; my <= 1; ++my)
+        {
+            [unroll] for (int mx = -1; mx <= 1; ++mx)
+            {
+                const uint2 tile = uint2(clamp(int2(id.xy) + int2(mx, my), int2(0, 0), last));
+                chosen |= 1u << fillState.Load((LAYER_PICK_WORD + tile.y * tiles.x + tile.x) * 4u);
+            }
+        }
+        fillState.Store((LAYER_MASK_WORD + here) * 4u, chosen | (fillState.Load((LAYER_PICK_WORD + here) * 4u) << 16u));
+        return;
+    }
+    float4 low = float4(0.0, 0.0, 0.0, 0.0), high = low;
+    [unroll] for (int y = -1; y <= 1; ++y)
+    {
+        [unroll] for (int x = -1; x <= 1; ++x)
+        {
+            const uint2 beside = uint2(clamp(int2(id.xy) + int2(x, y), int2(0, 0), last));
+            const uint4 costs = fillState.Load4((LAYER_COST_WORD + (beside.y * tiles.x + beside.x) * (LAYER_CHOICES / 2u)) * 4u);
+            low += float4(costs & 0xffffu) / 9.0;
+            high += float4(costs >> 16u) / 9.0;
+            if (x != 0 || y != 0)
+            {
+                const uint2 around = uint2(clamp(int2(id.xy) + int2(x, y) * 3, int2(0, 0), last));
+                const uint4 wide = fillState.Load4((LAYER_COST_WORD + (around.y * tiles.x + around.x) * (LAYER_CHOICES / 2u)) * 4u);
+                low += float4(wide & 0xffffu) * (0.25 / 8.0);
+                high += float4(wide >> 16u) * (0.25 / 8.0);
+            }
+        }
+    }
+    const bool leads = CameraLeads();
+    if (!leads)
+        high.x = high.x / LAYER_SHARE + LAYER_STEPS * 16.0;   // choice 1, as in ChoiceMiss
+    const float costs8[LAYER_CHOICES] = {low.x, high.x, low.y, high.y, low.z, high.z, low.w, high.w};
+    // The camera, where it leads and has a motion here; else standing still.
+    const uint own = fillState.Load((LAYER_COST_WORD + here * (LAYER_CHOICES / 2u)) * 4u);
+    const uint base = leads && (own >> 16u) != LAYER_NEVER ? 1u : 0u;
+    const float standing = base != 0u ? costs8[1] : costs8[0];
+    float least = standing;
+    uint pick = base;
+    [unroll] for (uint choice = 0u; choice < LAYER_CHOICES; ++choice)
+    {
+        if (costs8[choice] < least)
+        {
+            least = costs8[choice];
+            pick = choice;
+        }
+    }
+    if (!(least < LAYER_SHARE * standing && standing - least >= LAYER_STEPS * 16.0))
+        pick = base;
+    fillState.Store((LAYER_PICK_WORD + here) * 4u, pick);
+}
+
 // ---- the game's own camera (ue4view.1, Inputs::gameCamera)
 // Its ClipToPrevClip, read from its constants this frame (Unreal Engine's view buffer), stands in for the fit: no
 // FitCS or SolveCS runs, and model FIT_ROUNDS - 1 holds the game's matrix. It fills every place the game left without
 // a vector, however near: an engine that hands over its camera writes vectors for whatever moves of itself or with the
 // camera (Unreal does), so what it left at exactly zero is the world, standing still, which the camera's motion moves
-// exactly. The frame's counts start at zero as FitCS's first round starts them; the other rounds' models hold nothing.
+// exactly. Where the game writes no vectors at all (fill.x == 2) that does not hold, and StayCS's marks say what the
+// camera carries. The frame's counts start at zero as FitCS's first round starts them; the other rounds' models hold nothing.
 // It also becomes the last fit that held, so a frame without the game's camera right after it may hold it as it
 // holds a fit. DecideCS takes it whatever the picture says.
-#define GAME_NEAREST 2.0
 [numthreads(1, 1, 1)]
 void GameCameraCS()
 {
@@ -1104,7 +1734,10 @@ void GameCameraCS()
     fillState.Store(FILL_OFF, 0u);
     fillState.Store(FILL_REPLACED, 0u);
     fillState.Store(FILL_BACKED, 0u);
+    fillState.Store(FILL_STAYED, 0u);
     fillState.Store(FILL_GAME, 1u);
+    fillState.Store(FILL_SEEN, 0u);
+    fillState.Store(FILL_VECTORS, 0u);
     fillState.Store(FILL_PICTURE, fill.x == 2u ? 1u : 0u);
     // Every surface: a nearness above any the depth gives (NearnessOf runs from 0 to 1).
     fillState.Store(FILL_NEAREST, asuint(GAME_NEAREST));

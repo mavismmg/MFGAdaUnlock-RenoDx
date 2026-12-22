@@ -8,7 +8,13 @@
 #include "scene_feed/discovery_status.h"
 #include "scene_feed/census_policy.h"
 #include "scene_feed/engine_fingerprint.h"
+#include "scene_feed/engine_motion.h"
+#include "scene_feed/creation_screen.h"
+#include "scene_feed/live.h"
 #include "diagnostic_paths.h"
+#include "dxvk_module.h"
+#include "engine_module.h"
+#include "overlay_application_imports.h"
 #include "session_diagnostics.h"
 #include "single_module.h"
 #include "xess/module_list.h"
@@ -30,6 +36,7 @@ namespace
 namespace fp = engine_fingerprint;
 
 constexpr DWORD kCardWaitMs = 20000;           // the card waits this long for the game's first swap chain
+constexpr double kNoGraphicsSeconds = 30.0;    // the card comes without one when the process is this old
 constexpr uint64_t kFirstReportMs = 30000;     // the first report after the feed's first facts
 constexpr uint64_t kReportMs = 120000;         // then this often
 constexpr size_t kLineChars = 760;             // the module's log keeps 768 characters of a line
@@ -414,7 +421,9 @@ struct State
     uint32_t reports = 0;
 };
 State gState;
-std::atomic<bool> gStarted{false};
+std::atomic<bool> gStarted{false};             // the card's thread
+std::atomic<bool> gGated{false};               // the feed's gate was decided
+std::atomic<engine_motion::Family> gMotionFamily{engine_motion::Family::eNone};
 
 HANDLE FirstChainEvent() noexcept
 {
@@ -579,10 +588,14 @@ try
         observation[fp::Place::eBranch].push_back(fp::LowerCopy(branch));
     }
 
+    const FileVersion exeVersion = VersionOf(exePath);
+    observation.fileVersion = exeVersion.version;
     fp::Verdict verdict = fp::Identify(observation);
+    if (verdict.confidence != fp::Confidence::eNone)
+        gMotionFamily.store(engine_motion::FamilyOf(verdict.engine, verdict.flavour, verdict.pipeline), std::memory_order_release);
+    if (verdict.engine == "creation") creation_screen::Start();   // gameprofile.4
     const std::string exeLower = LowerNarrow(exePath);
     const char* store = fp::Store(exeLower, observation);
-    const FileVersion exeVersion = VersionOf(exePath);
 
     // ---- game and engine
     const uint32_t stamp = TimeStamp(GetModuleHandleW(nullptr));
@@ -631,16 +644,20 @@ try
     }();
     std::vector<std::string> graphics;
     std::string api = "none";
-    static constexpr const char* kGraphics[] = {"d3d9.dll", "d3d10.dll", "d3d10_1.dll", "d3d11.dll", "d3d12.dll", "d3d12core.dll",
-        "dxgi.dll", "d3d11on12.dll", "vulkan-1.dll", "opengl32.dll", "dxvk_d3d11.dll", "libvkd3d-proton-d3d12.dll"};
+    static constexpr const char* kGraphics[] = {"d3d8.dll", "d3d9.dll", "d3d10.dll", "d3d10_1.dll", "d3d10core.dll", "d3d11.dll",
+        "d3d12.dll", "d3d12core.dll", "dxgi.dll", "d3d11on12.dll", "vulkan-1.dll", "opengl32.dll", "dxvk_d3d9.dll", "dxvk_d3d11.dll",
+        "libvkd3d-proton-d3d12.dll"};
     for (const char* wanted : kGraphics)
         for (const Module& module : modules)
             if (module.name == wanted)
             {
                 const std::wstring folder = Parent(module.path);
                 const bool system = !systemDir.empty() && SameText(folder, systemDir.c_str());
-                graphics.push_back(module.name + (system ? "(system)" : "(" + Narrow(Private(folder)) + ")"));
-                break;
+                // V1.8.1: a DXVK runtime under a DirectX name is told apart, and both copies are listed when Windows' own
+                // is loaded beside it.
+                const wchar_t* const leaf = wcsrchr(module.path.c_str(), L'\\');
+                const bool dxvk = !system && leaf && dxvk_module::Is(GetModuleHandleW(module.path.c_str()), leaf + 1);
+                graphics.push_back(module.name + (system ? "(system)" : std::string(dxvk ? "(dxvk, " : "(") + Narrow(Private(folder)) + ")"));
             }
     {
         std::lock_guard lock(gState.mutex);
@@ -701,6 +718,24 @@ try
             gState.detail.c_str(), chains);
     }
 
+    // ---- no swap chain: which of the game's DLLs look DirectX up themselves, and whether the menu's gateways answer
+    // them. One that is not hooked is where the game draws (enginedll.1).
+    if (!chains)
+    {
+        std::vector<std::string> lookups;
+        for (const Module& module : modules)
+        {
+            if (module.path.size() <= root.size() || _wcsnicmp(module.path.c_str(), root.c_str(), root.size())
+                || engine_module::Middleware(Leaf(module.path).c_str())) continue;
+            HMODULE handle = nullptr;
+            if (!GetModuleHandleExW(0, module.path.c_str(), &handle) || !handle) continue;   // stays loaded over the search
+            if (handle != single_module::Self() && handle != GetModuleHandleW(nullptr) && engine_module::LooksUpDirectX(handle))
+                lookups.push_back(module.name + (single_overlay::application_imports::Armed(handle) ? "(hooked)" : "(not hooked)"));
+            FreeLibrary(handle);
+        }
+        LogList(L"no swap chain; the game's DLLs that look DirectX up themselves:", lookups);
+    }
+
     // ---- for an engine no signature knows: what a person needs to tell it
     if (verdict.confidence != fp::Confidence::eKnown)
     {
@@ -747,10 +782,10 @@ void FormatReport(const char* reason, bool log) noexcept;
 
 // The card, then a report. While the feed may act but has not reported a frame (no generator took the game's chain),
 // a report every two minutes says so; the feed's own reports take over once it has.
-DWORD WINAPI CardThread(void*)
+DWORD WINAPI CardThread(void* waitMs)
 {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-    WaitForSingleObject(FirstChainEvent(), kCardWaitMs);
+    WaitForSingleObject(FirstChainEvent(), DWORD(reinterpret_cast<uintptr_t>(waitMs)));
     GatherCard();
     FormatReport("after the card", true);
     for (;;)
@@ -878,7 +913,8 @@ try
         block(!strcmp(chain.api, "d3d11") ? "fp16_back_buffer (DirectX 11: presented as HDR10 while [SceneFeed] Hdr10=1)"
             : "fp16_back_buffer (DLSS-G generates nothing on an FP16 scRGB chain)");
     if (wanted && chainCount && !haveFacts) block("feed_not_attached (no generator took the chain: see the feed's seat lines)");
-    if (f.frames > 1800 && !f.depth) block("no_scene_depth");
+    // flat2d.4: a target the game never writes to is a 2D game, or a flat menu, and no fault.
+    if (f.frames > 1800 && !f.depth) block(f.depthEmpty ? "2d_no_depth (expected: DLSS stays off, frame generation runs)" : "no_scene_depth");
     if (audit == "rejected") block("vectors_rejected");
     if (f.frames > 1800 && velocityVerdict == std::string("missing")) block("no_velocity_target");
     if (f.sceneGivenUp) block("scene_event_given_up");
@@ -891,19 +927,12 @@ try
         for (uint32_t i = 0; i < gClosingCount; ++i) LogLine(gClosing[i]);
 }
 catch (...) {}
-} // namespace
 
-void OnGate(bool wanted, const char* refusal, const wchar_t* detail) noexcept
+// Once a process. `waitMs`: how long the card still waits for the game's first swap chain.
+void StartCard(DWORD waitMs) noexcept
 {
     if (gStarted.exchange(true)) return;
     try {
-        {
-            std::lock_guard lock(gState.mutex);
-            gState.wanted = wanted;
-            gState.refusal = refusal ? refusal : "";
-            gState.detail = detail ? Private(detail) : L"";
-            gState.gateMs = uint64_t(ProcessSeconds() * 1000.0);
-        }
 #if MFG_UNLOCK_SESSION_DIAGNOSTICS
         session_diagnostics::SetClosingWriter(&WriteClosing);
 #endif
@@ -913,9 +942,35 @@ void OnGate(bool wanted, const char* refusal, const wchar_t* detail) noexcept
         if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                 reinterpret_cast<LPCWSTR>(&CardThread), &self))
             LogLine(L"SCENEFEED_CARD the module could not be pinned: no card");
-        else if (const HANDLE thread = CreateThread(nullptr, 0, &CardThread, nullptr, 0, nullptr)) CloseHandle(thread);
+        else if (const HANDLE thread = CreateThread(nullptr, 0, &CardThread,
+                reinterpret_cast<void*>(uintptr_t(waitMs)), 0, nullptr)) CloseHandle(thread);
         else LogLine(L"SCENEFEED_CARD the card's thread could not start");
     } catch (...) {}
+}
+} // namespace
+
+void OnGate(bool wanted, const char* refusal, const wchar_t* detail) noexcept
+{
+    if (gGated.exchange(true)) return;
+    try {
+        std::lock_guard lock(gState.mutex);
+        gState.wanted = wanted;
+        gState.refusal = refusal ? refusal : "";
+        gState.detail = detail ? Private(detail) : L"";
+        gState.gateMs = uint64_t(ProcessSeconds() * 1000.0);
+    } catch (...) {}
+    StartCard(kCardWaitMs);
+}
+
+void WatchForGraphics() noexcept
+{
+    if (gStarted.load(std::memory_order_acquire) || ProcessSeconds() < kNoGraphicsSeconds || !live::Config().discovery) return;
+    try {
+        std::lock_guard lock(gState.mutex);
+        // The gate, decided meanwhile, keeps its own answer.
+        if (!gGated.load(std::memory_order_acquire)) gState.refusal = "no_swap_chain_reached_the_mod";
+    } catch (...) {}
+    StartCard(0);
 }
 
 void OnChain(const char* api, HWND window, const DXGI_SWAP_CHAIN_DESC1& desc) noexcept
@@ -978,6 +1033,8 @@ bool RequestReport() noexcept
     FormatReport("saved from the menu", true);
     return true;
 }
+
+engine_motion::Family MotionFamily() noexcept { return gMotionFamily.load(std::memory_order_acquire); }
 
 Card Snapshot() noexcept
 {

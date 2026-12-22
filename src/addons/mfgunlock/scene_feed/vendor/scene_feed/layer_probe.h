@@ -45,7 +45,7 @@ private:
     uint64_t last_ = 0, writing_ = 0;
     uint32_t width_ = 0, height_ = 0, slot_ = 0, turn_ = 0, increment_ = 0;
     DXGI_FORMAT format_ = DXGI_FORMAT_UNKNOWN;
-    bool failed_ = false, canRestore_ = false;
+    bool failed_ = false, canRestore_ = false, standing_ = false;
     const char* why_ = "unseen";
 
     static void Move(ID3D12GraphicsCommandList* list, ID3D12Resource* texture,
@@ -112,7 +112,7 @@ private:
         if (FAILED(device_->CreateDescriptorHeap(&heap,IID_PPV_ARGS(&targets_)))) return false;
         why_ = "layer_buffer";
         for (auto& slot : slots_) if (!Buffer(kStats,true,slot.result)) return false;
-        return Buffer(32+4*kPoints,false,grid_);
+        return Buffer(32+8*kPoints,false,grid_);   // a word a place of what it showed, and one of whether it is the interface
     }
 
     bool Texture(ComPtr<ID3D12Resource>& texture,bool target) noexcept
@@ -167,6 +167,7 @@ private:
         Bind(list);
         list->SetGraphicsRootSignature(root_.Get());
         list->SetGraphicsRootDescriptorTable(0,Table());
+        list->SetGraphicsRoot32BitConstant(2,standing_ ? 2u : 0u,0);
         list->SetGraphicsRootShaderResourceView(3,grid_->GetGPUVirtualAddress());
         if (restore) list->SetGraphicsRootDescriptorTable(4,Table(2));
         list->SetPipelineState(restore ? images_->restore.Get() : images_->choose.Get());
@@ -203,6 +204,9 @@ public:
         ID3D12Resource* candidate = nullptr;
         D3D12_RESOURCE_STATES state = kRead;
         bool restore = false;
+        // flat2d.1: of what was drawn over the candidate, only what has stood still on the screen for half a second at 60
+        // frames a second is the interface; the rest stays in the picture (layers.hlsl, Interface).
+        bool standing = false;
     };
 
     const char* Reason() const noexcept { return why_; }
@@ -319,7 +323,8 @@ public:
         list->SetComputeRootSignature(root_.Get());
         list->SetComputeRootDescriptorTable(0,Table());
         list->SetComputeRootUnorderedAccessView(1,grid->GetGPUVirtualAddress());
-        list->SetComputeRoot32BitConstant(2,consecutive ? 1u : 0u,0);
+        standing_ = pair.standing;
+        list->SetComputeRoot32BitConstant(2,(consecutive ? 1u : 0u) | (standing_ ? 2u : 0u),0);
         list->SetPipelineState(compare_.Get());
         list->Dispatch(1,1,1);
         Move(list,grid,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE);

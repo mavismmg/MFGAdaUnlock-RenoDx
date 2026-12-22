@@ -354,6 +354,34 @@ inline bool LargeEnough(uint32_t width, uint32_t outputWidth) noexcept { return 
 // A triangle (3), a strip quad (4), or a two-triangle quad (6, which is what Unity draws).
 inline bool FullscreenDraw(uint32_t vertices, uint32_t instances) noexcept { return vertices <= 6 && instances <= 1; }
 
+// Such a draw with the scene's depth bound is a full-screen pass, or an object of the scene's made of one quad (grass, a
+// sign, a road marking, a letter): Krypta FM draws about 650 of those a frame, a third of its scene. An object compares
+// its depth with the scene's (`compares`: the test is on, and neither ALWAYS nor NEVER nor NOT_EQUAL). Most passes do
+// not. Those that do, a deferred renderer's lighting and a copy whose author left the test on, read a picture of the
+// scene (`readsPicture`: PictureFormat, drawn into, the scene's size).
+inline bool SceneQuad(bool compares, bool readsPicture) noexcept { return compares && !readsPicture; }
+
+// Three colours or more: a picture or a deferred renderer's surfaces. Depth, vectors and ambient occlusion are none;
+// objects read those too, and Unity leaves them bound for the draws that follow.
+inline bool PictureFormat(DXGI_FORMAT format) noexcept
+{
+    switch (format)
+    {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_R8G8B8A8_SNORM: case DXGI_FORMAT_R8G8B8A8_UINT: case DXGI_FORMAT_R8G8B8A8_SINT:
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8X8_TYPELESS: case DXGI_FORMAT_B8G8R8X8_UNORM: case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UNORM: case DXGI_FORMAT_R10G10B10A2_UINT:
+    case DXGI_FORMAT_R11G11B10_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_UNORM:
+    case DXGI_FORMAT_R16G16B16A16_SNORM: case DXGI_FORMAT_R16G16B16A16_UINT: case DXGI_FORMAT_R16G16B16A16_SINT:
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32G32B32A32_FLOAT:
+        return true;
+    default:
+        return false;
+    }
+}
+
 inline bool IsTwoChannelFormat(DXGI_FORMAT format) noexcept
 {
     switch (format)

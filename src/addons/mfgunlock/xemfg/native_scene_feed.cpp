@@ -61,7 +61,7 @@ bool Tag(ID3D12GraphicsCommandList* list,const scenefeed::XemfgFrame& f,uint64_t
         ++logBudget;
         xess_mod::WriteLog("native_scene_frame","\"id\":"+std::to_string(id)+",\"adapter\":\""+adapter+"\",\"issues\":"+std::to_string(issues)
             +",\"resources\":"+std::to_string(frame->resources)+",\"width\":"+std::to_string(f.width)+",\"height\":"+std::to_string(f.height)
-            +",\"reversed\":"+(f.reversed?"true":"false"));
+            +",\"reversed\":"+(f.reversed?"true":"false")+",\"reset\":"+(f.reset?"true":"false"));
       }
     }
   }

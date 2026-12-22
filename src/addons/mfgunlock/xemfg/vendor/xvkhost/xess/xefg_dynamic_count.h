@@ -1,7 +1,8 @@
 #pragma once
 // XeMFG standalone's Dynamic MFG count. Our own controller from the OptiScaler XeFG output's
 // Dynamic MFG (fork commit fe47b437, framegen/xefg/XeFG_DynamicCount.h, the optiscaler/OptiScaler#1220 line), kept
-// unchanged below so the two stay one. Where its comments say OptiScaler, read the host that drives it here
+// unchanged below so the two stay one, but for atleast.1 (the try at the refresh rate), which the fork still needs.
+// Where its comments say OptiScaler, read the host that drives it here
 // (xess/xemfg_dynamic.h): the game's waits are its XeLL sleep and XeFG's Present in the XeMFG host, the FPS limit is
 // the menu's (applied by XeLL). Tests: tests/xemfg_standalone/dynamic_count_tests.cpp.
 
@@ -400,8 +401,13 @@ class XeFG_DynamicCount
         // driver cap) while the present call still waits a little: not hidden, and the expected rate one step less
         // never reaches the bar, so nothing stepped down. As in the cap controller, a step less is tried now and then
         // (15 s after the last change at least; a failure backs off up to 60 s).
+        // atleast.1: V-Sync's wait can also show in part (V-Sync from the driver, frames in flight). More than
+        // kUnseenWaitShare of the frame then ruled the try out, while the expected rate still fell short of the bar, which
+        // is highest when rounding up (118% of the target from 3X): after one dip 3X stayed for good (75 Hz, "At least").
+        // At the refresh rate the try runs whatever the waits show, but not down to 1X, which drops far below it.
         const bool heldAtCap = atCap(target) || atCap(s.limitFps) || atCap(s.refreshFps);
-        const bool capProbe = canDown && heldAtCap && waitShare < kUnseenWaitShare && sinceChange >= kCapProbeMs;
+        const bool waitsUnsure = waitShare < kUnseenWaitShare || (!toOff && atCap(s.refreshFps));
+        const bool capProbe = canDown && heldAtCap && waitsUnsure && sinceChange >= kCapProbeMs;
 
         // The back-off is the step's block after a failure (knownBad) and the time since the last change; the hold
         // only shows the condition stands. A minute-long hold broke at every hitch or short heavy spell.

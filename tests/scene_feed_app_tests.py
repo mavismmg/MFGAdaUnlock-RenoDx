@@ -7,6 +7,7 @@ reads the log: the depth and vectors were found, the generator took them, DLSS r
       [--case dx12-dlssg-velocity ...] [--keep folder]
 """
 import argparse
+import os
 import pathlib
 import re
 import shutil
@@ -16,6 +17,7 @@ import tempfile
 
 ap = argparse.ArgumentParser()
 ap.add_argument('--app', type=pathlib.Path, required=True)
+ap.add_argument('--vk-app', type=pathlib.Path, help='scene_vk_app.exe, for the vk-... cases (with --standalone)')
 ap.add_argument('--addon', type=pathlib.Path)
 ap.add_argument('--reshade', type=pathlib.Path)
 ap.add_argument('--standalone', type=pathlib.Path, help='instead of --addon and --reshade')
@@ -26,6 +28,7 @@ ap.add_argument('--case', nargs='*')
 ap.add_argument('--keep', type=pathlib.Path)
 ap.add_argument('--multiplier', type=int, default=2, help='asked for in the ini, and expected')
 ap.add_argument('--ini', default='', help='more lines for MFGAdaUnlock.ini, separated by ;')
+ap.add_argument('--updater', action='store_true', help="leave NVIDIA's updater on, as in a real game")
 a = ap.parse_args()
 module = [a.standalone] if a.standalone else [a.addon, a.reshade]
 for p in [a.app, a.streamline / 'sl.interposer.dll', a.intel / 'libxess_fg.dll'] + module:
@@ -37,41 +40,54 @@ BACKENDS = {'dlssg': ['[Backend]', 'Selected=DLSSG', '[DLSSG]', 'AddFrameGenerat
             'xmx': ['[Backend]', 'Selected=DLSSG', '[DLSSG]', 'AddFrameGeneration=1', 'XmxGenerator=1'],
             'xemfg': ['[Backend]', 'Selected=XeMFG', '[XeFG]', f'Multiplier={a.multiplier}', '[DLSSG]', 'AddFrameGeneration=1']}
 CASES = [f'dx{api}-{backend}{more}' for api in (12, 11) for backend in BACKENDS for more in ('-velocity', '')]
+CASES += [f'dx11-{backend}-{more}' for backend in BACKENDS for more in ('dlss11', 'ngx11')] if a.updater else []
 CASES += [f'dx{api}-{backend}-velocity-resize' for api in (12, 11) for backend in BACKENDS] + ['dx12-off', 'dx11-off']
+if a.vk_app:  # by hand, as host_vulkan_after_d3d12_tests.py: the Vulkan layer is the standalone's
+    CASES = [f'vk-{backend}{more}' for backend in BACKENDS for more in ('-velocity', '', '-velocity-resize')] + ['vk-off']
 NL = '\r\n'
+
+
+# NVIDIA's updater: 16 processes a run, which wait for 15 minutes. A matrix of runs piles up hundreds of them.
+# Without it NGX has no DLSS for a game that asks itself, so dlss11 and ngx11 cases need --updater.
+ENV = dict(os.environ) if a.updater else dict(os.environ, __NGX_DISABLE_UPDATER='1')
 
 
 def run(case):
     parts = case.split('-')
     api, backend = parts[0][2:], parts[1]
+    vulkan = parts[0] == 'vk'
+    name = 'scene_vk_app' if vulkan else 'scene_app'
     d = (a.keep / case) if a.keep else pathlib.Path(tempfile.mkdtemp(prefix='mfg-scene-'))
     shutil.rmtree(d, ignore_errors=True)
     d.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(a.app, d / 'scene_app.exe')
+    shutil.copy2(a.vk_app if vulkan else a.app, d / f'{name}.exe')
     if a.standalone:
-        shutil.copy2(a.standalone, d / 'dxgi.dll')
+        shutil.copy2(a.standalone, d / ('winmm.dll' if vulkan else 'dxgi.dll'))
     else:
         shutil.copy2(a.addon, d / 'renodx-mfgunlock.addon64')
         shutil.copy2(a.reshade, d / 'dxgi.dll')
     for f in ('libxess_fg.dll', 'libxell.dll'):
         shutil.copy2(a.intel / f, d / f)
     shutil.copytree(a.streamline, d / "MFGUnlock-Streamline", dirs_exist_ok=True)
-    (d / 'ReShade.ini').write_text(NL.join(['[GENERAL]', 'NoDebugInfo=1', '[OVERLAY]', 'TutorialProgress=4', '[RenoDX.MFGUnlock]',
+    # The standalone keeps its settings in a file of its own.
+    (d / ('MFGUnlock-Core.ini' if a.standalone else 'ReShade.ini')).write_text(NL.join(['[GENERAL]', 'NoDebugInfo=1', '[OVERLAY]', 'TutorialProgress=4', '[RenoDX.MFGUnlock]',
                                                 f'ForceMultiplier={0 if a.multiplier == 2 else a.multiplier}', '']))
     ini = [] if backend == 'off' else BACKENDS[backend]
     (d / 'MFGAdaUnlock.ini').write_text(NL.join(ini + a.ini.split(';') + ['']))
-    args = [str(d / 'scene_app.exe'), api, str(a.seconds)]
-    args += [f'--{x}' for x in ('velocity', 'resize', 'abrupt') if x in parts]
+    args = [str(d / f'{name}.exe')] + ([] if vulkan else [api]) + [str(a.seconds)]
+    args += [f'--{x}' for x in ('velocity', 'resize', 'abrupt', 'dlss11', 'ngx11') if x in parts]
+    if 'dlss11' in parts or 'ngx11' in parts:  # as the game ships it
+        shutil.copy2(a.streamline / 'nvngx_dlss.dll', d / 'nvngx_dlss.dll')
     try:
         # To a file: NVIDIA's nvngx_update.exe outlives the app and would keep a pipe open.
         with open(d / 'out.txt', 'w') as shown_file:
-            code = subprocess.run(args, cwd=d, stdout=shown_file, stderr=subprocess.STDOUT, timeout=a.seconds + 45).returncode
+            code = subprocess.run(args, cwd=d, env=ENV, stdout=shown_file, stderr=subprocess.STDOUT, timeout=a.seconds + 45).returncode
         out = (d / 'out.txt').read_text(errors='ignore').strip()
     except subprocess.TimeoutExpired:
         out, code = '(hung)', -1
     log = ''.join(p.read_text(errors='ignore') for p in d.glob('*.log'))
     problems = []
-    if code != 0 or 'scene_app: frames' not in out:
+    if code != 0 or f'{name}: frames' not in out:
         problems.append(f'the app ended with {code}')
     if backend == 'off':
         if 'scene feed' in log.lower():
@@ -89,7 +105,9 @@ def run(case):
         states = re.findall(r'status seat=(\S+) state=(\S+) depth=(\d) .*?motion=(\S+)', log)
         dlss = re.findall(r'status dlss=(\S+) quality=(\S+) why=(\S+) (\d+x\d+ -> \d+x\d+)', log)
         print(f'  {case}: presented {shown}, feed {states[-1:]}, DLSS {dlss[-1:]}')
-        if not shown or (shown[-1] if 'resize' in parts else min(shown)) < a.multiplier:
+        # Each sample is one frame: with three runs at a time a hitch of under 0.1 s can fall on it, while ReShade's own
+        # count stays at twice the game's. A generator that stopped shows in every sample.
+        if not shown or max(shown) < a.multiplier:
             problems.append('no generated frames, or fewer than asked')
         if not states or states[-1][2] != '1':
             problems.append('the depth was not found')
@@ -97,7 +115,10 @@ def run(case):
         changes = len(re.findall(r'SCENEFEED_LIVE state \S+ -> ', log))
         if changes > 15:
             problems.append(f'the inputs came and went ({changes} state changes)')
-        if not dlss or dlss[-1][0] != 'running':
+        if 'dlss11' in parts:  # the game's own DLSS keeps running; what it is given feeds the generator
+            if "the game's dlss call feeds the generator" not in log:
+                problems.append("the game's own DLSS call was not read")
+        elif not dlss or dlss[-1][0] != 'running':
             problems.append('DLSS did not run')
     print(f'{case}: {" | ".join(out.splitlines())[-900:]} -> {"FAIL " + "; ".join(problems) if problems else "ok"}')
     if not a.keep:

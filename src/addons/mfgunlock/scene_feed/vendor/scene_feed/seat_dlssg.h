@@ -24,6 +24,15 @@ namespace scene_feed::seat_dlssg
 // "driver_files_downloaded" (restart to use them), "driver_files_not_downloaded", and with DriverFiles=0
 // "missing_sl.dlss_g.dll", ...).
 bool Available(const char*& why) noexcept;
+// The seat can be tried, its folder holds no DLSS-G model, and NVIDIA's cache has one.
+bool ModelFromCache() noexcept;
+// Registers the filter that answers NGX's reads of the NVIDIA app's DLSS override (model_override_policy.h). While the
+// seat starts, for the models its folder lacks. Outside that, for DLSS-G alone and only where `game` says so: a game with
+// DLSS of its own starts NGX before the seat does, and NGX keeps the first model a process loads for a feature. Never
+// for DLSS there: such a game keeps the version it ships. Only stores pointers.
+void AnswerModelOverride(bool (*game)() noexcept) noexcept;
+// Places the read hook that filter needs, for a game about to start NGX itself where nothing else does.
+void PrepareModelOverride() noexcept;
 // The folder searched: [SceneFeed] StreamlinePath, else "RTXMFG-Streamline" beside the mod's DLL, else beside the
 // game's executable.
 const wchar_t* Folder() noexcept;
@@ -55,6 +64,31 @@ HRESULT CreateQueue(const D3D12_COMMAND_QUEUE_DESC& desc, ID3D12CommandQueue** n
 // What to hand the upgraded factory's swap chain creation for this presenting queue: Streamline's proxy when the
 // queue was created through it, else the queue itself (Streamline accepts a native queue).
 IUnknown* CreationQueue(IUnknown* queue) noexcept;
+
+// MFG Unlock. DLSS-G presents on a queue it creates itself, on the native device, while it creates the swap chain.
+// ReShade leaves a chain alone whose queue it did not wrap, so there was no panel, shortcut or overlay in the game.
+// While one of these lives, the DIRECT queues this thread creates on the seat's device are made by the device the
+// game's queue came from (ReShade's wrapper), and Wrapped() names that wrapper for a native queue made so.
+class PresentQueues
+{
+public:
+    explicit PresentQueues(IUnknown* gameQueue) noexcept;
+    ~PresentQueues();
+    PresentQueues(const PresentQueues&) = delete;
+    PresentQueues& operator=(const PresentQueues&) = delete;
+    // `queue` itself when it was not made here.
+    static IUnknown* Wrapped(IUnknown* queue) noexcept;
+    // The hook's side: a queue made by the wrapper. False: create it as it would have been.
+    static bool Create(ID3D12Device* self, const D3D12_COMMAND_QUEUE_DESC* desc, ID3D12CommandQueue** native) noexcept;
+
+private:
+    struct Made { ID3D12CommandQueue* native; ID3D12CommandQueue* wrapped; };   // one reference to `wrapped`
+    ID3D12Device* device_ = nullptr;
+    Made made_[4]{};
+    size_t count_ = 0;
+    bool creating_ = false;
+    PresentQueues* outer_ = nullptr;
+};
 // slUpgradeInterface on a DXGI factory. True: *factory is Streamline's proxy over the one passed in, with one
 // reference that is the caller's; the proxy holds a reference of its own on the factory passed in, and the caller
 // still owns the reference it came with. False: *factory is unchanged.

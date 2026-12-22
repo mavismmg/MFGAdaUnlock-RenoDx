@@ -33,6 +33,15 @@ bool Ask(uint32_t gameWidth, uint32_t gameHeight, uint32_t width, uint32_t heigh
 // lists were not found), and the DLSS mode's own size is asked as before.
 uint32_t ListedSizes(uint32_t* pairs, uint32_t capacity) noexcept;
 
+// fromsoftres.5: once the game renders at the size asked, the engine's settings hold the player's own resolution again,
+// so that the engine saves that one. In full screen the engine goes back to it by itself when the game's window was left
+// and taken again; true once after that (asked again then, and not counted as the game changing it).
+bool TakeReturned() noexcept;
+
+// fromsoftres.5: the engine asked for the player's own resolution again, when the game renders at a size asked here and no
+// DLSS mode wants one any more. Nothing otherwise.
+void GiveBack(uint32_t gameWidth, uint32_t gameHeight) noexcept;
+
 // For the log and the menu: the last outcome's reason, the screen mode ("full_screen", "borderless", "window", "").
 const char* LastWhy() noexcept;
 const char* ModeName() noexcept;

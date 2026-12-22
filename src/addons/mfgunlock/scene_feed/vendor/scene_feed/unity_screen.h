@@ -44,8 +44,13 @@ Runtime Detect() noexcept;
 struct UrpTarget
 {
     uint32_t width = 0, height = 0; // native output, never the scaled camera
-    float scale = 0;
+    float scale = 0;                // 0: URP's motion pass alone, the game's scale and Screen stay as they are
     bool nativeCanvas = true;
+    // urpdirect.1, the DirectX 11 bridge: only a URP game is served through this target. A game on the built-in
+    // pipeline keeps its Screen.SetResolution and scene event, and nothing of its camera choice changes.
+    bool urpOnly = false;
+    // indiefix.2: URP's own temporal anti-aliasing is off on the cameras drawn to the screen while DLSS runs.
+    bool dropTaa = false;
     bool operator==(const UrpTarget&) const = default;
 };
 struct UrpStatus
@@ -57,6 +62,7 @@ struct UrpStatus
     bool waiting = false;         // waiting for Screen.SetResolution to take effect
     int bridge = 0;               // managed URP request and canvas diagnostics; not proof of GPU output
     bool bridgeActive = false;    // reconcile even if renderScale was already the requested value
+    int taaCameras = 0;           // cameras whose temporal anti-aliasing is left out (-1: it could not be)
     const char* why = "";
 };
 // Updates the desired state without calling Unity. True requests a main-thread pass even if the observed
@@ -118,5 +124,10 @@ struct Outcome
     float nearPlane = 0.0f, farPlane = 0.0f;
     bool orthographic = false;
 };
+
+// flat2d.6: how Camera.main projects, as the last pass that could read it found it: a 2D game's is orthographic. Kept
+// while later passes find no main camera or end in a fault. Any thread.
+enum class Projection : uint32_t { eUnknown = 0, ePerspective = 1, eOrthographic = 2 };
+Projection MainCameraProjection() noexcept;
 Outcome Last() noexcept;
 }

@@ -19,6 +19,10 @@
 #define d3d12_fence sf_d3d12_fence
 #define xess_d3d12 sf_xess_d3d12
 #define xess_mod sf_xess_mod
+#define dlssg_preset sf_dlssg_preset
+#define xess_vulkan sf_xess_vulkan
+#define engine_module sf_engine_module
+#define dxvk_module sf_dxvk_module
 #define xess_policy sf_xess_policy
 #define xemfg_standalone sf_xemfg_standalone
 // MinHook is one copy for the whole DLL: the feed's calls go through shim_minhook.cpp, which takes the lock every

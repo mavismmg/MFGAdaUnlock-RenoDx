@@ -27,6 +27,7 @@
 #include <Windows.h>
 #include <d3d11.h>
 #include <dxgiformat.h>
+#include "scene_feed/shared_texture.h"
 #include <cstdint>
 
 namespace scene_feed::live11
@@ -34,13 +35,7 @@ namespace scene_feed::live11
 // A texture of the observer's on the game's DirectX 11 device, shared by NT handle (D3D11_RESOURCE_MISC_SHARED |
 // D3D11_RESOURCE_MISC_SHARED_NTHANDLE, no keyed mutex). The handle stays the observer's; `generation` changes
 // whenever the texture behind it was created again (the bridge then opens it again).
-struct SharedTexture
-{
-    HANDLE handle = nullptr;
-    uint64_t generation = 0;
-    uint32_t width = 0, height = 0;
-    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-};
+using scene_feed::SharedTexture;
 
 struct Capture
 {
@@ -114,11 +109,12 @@ struct GameInput
     uint32_t runtime = 0;                        // game_inputs::Runtime
     float scaleX = 1.0f, scaleY = 1.0f, jitterX = 0.0f, jitterY = 0.0f;
     bool reset = false, invertedKnown = false, inverted = false;
+    bool colourDepth = false;                    // a depth in a colour format is taken too (dlss11input.1: the game's DLSS)
 };
 // Copies the call's depth (through the observer's conversion) and vectors now, as this frame's capture in place of the
 // observer's picks; the observer's own copies are left out for the rest of the frame, and CaptureFrame reports these
-// with what the call declared. False: not attached, a texture that is not the call's size, or one it cannot copy.
-bool OfferGameInput(const GameInput& in) noexcept;
+// with what the call declared. False: not attached, a texture that is not the call's size, or one it cannot copy (`why`).
+bool OfferGameInput(const GameInput& in, const char** why = nullptr) noexcept;
 
 // The game's device and immediate context, and the size of the back buffer the game renders to. One at a time.
 // False: hooks could not be placed or the device cannot share textures (the reason is logged once).
@@ -197,10 +193,16 @@ struct ColourPass
     ID3D11Texture2D* picture = nullptr;       // the picture the pass read (alive for the call)
     uint32_t width = 0, height = 0;           // active part of the input texture
     uint32_t x = 0, y = 0;
-    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN; // the picture texture's
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN; // the picture texture's (a typeless one's plain format)
     ID3D11Texture2D* output = nullptr;        // the image the pass wrote at its full size (alive for the call)
     uint32_t outputWidth = 0, outputHeight = 0;
     DXGI_FORMAT outputFormat = DXGI_FORMAT_UNKNOWN;
+    // gameprofile.4: `output` is the back buffer itself (live_policy::JudgeDirectEffect). The game leaves a smaller scene
+    // in its corner, so the handler fills it whole, by DLSS or without; the formats may differ.
+    bool direct = false;
+    // taatone.1: the pass writes its 8-bit picture out of sRGB into a float image (live_policy::PassTone::eDecoded,
+    // measured): the handler's image has to be written the same way. False: values as the picture stores them.
+    bool decodedOutput = false;
 };
 struct TaaPass : ColourPass {};
 // Mixed-format replacement is legal only at a handler that produces the target's
@@ -215,7 +217,18 @@ void SetTaaHandler(TaaHandler handler) noexcept;
 // string that lives as long as the process), called on its thread before it returns false. The observer's log line says it.
 void NoteTaaMiss(const char* why) noexcept;
 // Called by the feed every frame: whether the anti-aliasing pass goes to the handler (a DLSS mode is picked).
-void SetTaaEvent(bool on, bool requireTrace = false, bool separateOutput = false) noexcept;
+// `separateOutput`: also a pass of SeparateTaaOutput's formats at the picture's size; `separateScaled` (indiefix.2): one
+// that upsamples too, for a handler that makes its image in the output's format at any size (the bridge's).
+void SetTaaEvent(bool on, bool requireTrace = false, bool separateOutput = false, bool separateScaled = false) noexcept;
+// gameprofile.3: the engine's family (engine_motion::Family), eNone while it is not known: which targets hold no vectors.
+void SetMotionFamily(uint32_t family) noexcept;
+// gameprofile.4: the engine's own camera offset for the frame being drawn on a screen of this size, in clip units
+// (creation_screen::Offset), asked at a direct anti-aliasing pass. Null: none is known.
+using CameraOffset = bool (*)(uint32_t width, uint32_t height, float& x, float& y) noexcept;
+void SetCameraOffset(CameraOffset source) noexcept;
+// gameprofile.6: Creation Engine draws its scene into a part of this screen's size, a pixel short of it each way
+// (creation_policy::WholeView): those viewports and scissors of the game's go on whole. (0, 0): none do.
+void SetWholeParts(uint32_t width, uint32_t height) noexcept;
 // A scriptable camera may never issue the built-in camera event. At a verified
 // final scaling draw, hand back one owned view to substitute only for that draw.
 using ScaleHandler = bool (*)(const ColourPass&, ID3D11ShaderResourceView**) noexcept;
@@ -279,15 +292,18 @@ bool LastColourTarget(ColourTarget& out) noexcept;
 //     format: the game's own copy of its camera's image to its screen (or to the back buffer) copies DLSS's image,
 //     the right way up and through the game's own conversion. The game's views go back into the slots ours still
 //     hold when the window closes.
-//   - When `camera` is smaller than `target`: the first texture the game binds after this that has `camera`'s size,
-//     the back buffer's format family and is neither is the game's screen texture (Unity draws its frame there at
-//     its own resolution and stretches it over the back buffer at the end). Every bind of it (mip 0, slot 0, nothing
+//   - When `camera` is smaller than `target`: the game's screen texture is of `camera`'s size and the back buffer's
+//     format family (Unity draws its frame there at its own resolution and stretches it over the back buffer at the
+//     end). Its image effects have scratch textures of that size too, so it is known by its part: the one the game's
+//     first draw into the back buffer read in the windows before (live_policy::ScreenTexture; the first two windows
+//     leave it alone, and show DLSS's image at the smaller size). Every bind of it (mip 0, slot 0, nothing
 //     else bound) goes on with a view of ours of the interface texture (the back buffer's size and typeless family)
 //     in the same format, and a depth-stencil view of its size with one of ours at the back buffer's (cleared to 1.0
 //     and 0 when made; the game's clears of its own are repeated on ours). The viewports and scissor rectangles set
 //     meanwhile go on scaled by target / camera, RSGetViewports answers with the game's own, and a colour clear of the
-//     screen texture clears the interface texture. When the window closes the interface texture is copied over the
-//     back buffer (over the game's own stretch of its screen).
+//     screen texture clears the interface texture. Every view of it the game sets for its pixel shader goes on as one
+//     of ours of the interface texture, so the game's own stretch over the back buffer copies that texel for texel.
+//     Nothing of ours is copied over the finished frame.
 //   - Every bind of `camera` itself (mip 0, slot 0, nothing else bound) goes on with a view of ours of `upscaled` in
 //     the same format, scaled as above: what the game draws into its camera's image after the scene (Subnautica's
 //     interface camera draws its HUD there) lands on DLSS's image at the target's size, which is what the game then
@@ -301,10 +317,10 @@ bool LastColourTarget(ColourTarget& out) noexcept;
 bool OpenRedirect(ID3D11Texture2D* camera, ID3D11Texture2D* upscaled, ID3D11Texture2D* target) noexcept;
 // This frame's window, from its close (CaptureFrame at Present) until EndFrame: whether one opened, closed early (and
 // why), how many binds went to the interface texture, how many reads of the camera's image read DLSS's, and whether
-// the interface texture went over the back buffer.
+// the game's stretch over the back buffer read the interface texture.
 struct RedirectOutcome
 {
-    bool opened = false, failed = false, copied = false;
+    bool opened = false, failed = false, stretched = false;
     uint32_t binds = 0, cameraBinds = 0, substitutions = 0;   // binds: of the screen texture; cameraBinds: of the camera's image
     const char* why = "";
 };
@@ -322,6 +338,8 @@ namespace testing
 {
 // Model a new D3D object occupying a previous history's address.
 bool RecycleEffectIdentity(ID3D11Resource* resource) noexcept;
+// What the anti-aliasing pass writes is measured again from the next one on (taatone.1).
+void ForgetTone() noexcept;
 void Reset() noexcept;
 }
 #endif

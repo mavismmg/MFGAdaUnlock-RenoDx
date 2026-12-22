@@ -309,7 +309,9 @@
         bool fed = false;
 #if defined(MFGUNLOCK_NATIVE_XEMFG)
         // 1.13.1: a game without DLSS, or one with anti-cheat (scene_feed/).
-        if (add_wanted == add_running && add_running && vk_host == 0) fed = ui::feed::Draw(true);
+        if (add_wanted == add_running && add_running && vk_host == 0) {
+          fed = ui::feed::Draw(true, mfgunlock::slhost::Current() >= mfgunlock::slhost::State::kReady);
+        }
 #endif
         const H host = vk_host != 0 ? static_cast<H>(vk_host) : mfgunlock::slhost::Current();
         // 1.12.2 (item 5): the game (or a port) started its own Streamline: say where, and the way out.

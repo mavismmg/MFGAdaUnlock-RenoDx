@@ -7,6 +7,8 @@
 // calling into the provider module) pass straight through.
 #include "../../feed_host.hpp"
 #include "game_inputs/game_inputs_internal.h"
+#include "game_inputs/game_inputs_vk.h"
+#include "game_inputs/dlss11.h"
 #include "optiscaler_host.h"
 #include "overlay_native.h"
 #include "single_module.h"
@@ -44,6 +46,7 @@ std::atomic<CallObserver> gXemfg{nullptr};
 std::atomic<Wanted> gXemfgWanted{nullptr};
 std::atomic<FgSwitched> gFgSwitched{nullptr};
 std::atomic<Call11Handler> gFeed11{nullptr};
+std::atomic<CallVkHandler> gFeedVk{nullptr};
 
 std::atomic<uint64_t> gCalls[kRuntimes]{};
 std::atomic<uint64_t> gReplaced{0}, gRefused{0};
@@ -397,6 +400,99 @@ bool HookFfx(HMODULE module) noexcept
     return true;
 }
 
+// ---------------------------------------------------------------- the FidelityFX API on Vulkan (V1.8.1, amd_fidelityfx_vk.dll)
+// The game's FSR always runs; its inputs are copied for the generator first. AMD's own frame generation there is left
+// alone: its swap chain is made inside FrameGenerationCreate, so the feed does not take it (live.cpp CreateVulkan).
+struct FfxVkModule { abi::ffx::CreateFn create = nullptr; abi::ffx::DestroyFn destroy = nullptr; abi::ffx::DispatchFn dispatch = nullptr; };
+constexpr size_t kFfxVkSlots = 2;
+std::array<FfxVkModule, kFfxVkSlots> gFfxVk{};
+size_t gFfxVkCount = 0;
+std::unordered_map<void*, FsrSetup> gFfxVkContexts;          // under gContextMutex
+
+// One call as read, or why not (told once): handed to the Vulkan feed.
+void DeliverVk(CallVkHandler handler, const CallVk& call, const char* why, const wchar_t* name) noexcept
+{
+    if (why) {
+        internal::CountRefused();
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true)) internal::Log(L"the game's %ls call on Vulkan is not read: %hs", name, why);
+        return;
+    }
+    internal::Count(call.runtime);
+    handler(call);
+}
+
+template<size_t Slot> uint32_t FfxVkCreateHook(void** context, abi::ffx::Header* desc, const void* allocation)
+{
+    const auto create = gFfxVk[Slot].create;
+    if (!create) return abi::ffx::kError;
+    if (internal::FindFfx(desc, abi::ffx::kCreateSwapChainVk)) {
+        const internal::FrameGenerationCreate inside;
+        return create(context, desc, allocation);
+    }
+    const uint32_t result = create(context, desc, allocation);
+    if (result == abi::ffx::kOk && context && *context)
+        if (const auto* upscale = reinterpret_cast<const abi::ffx::CreateUpscale*>(internal::FindFfx(desc, abi::ffx::kCreateUpscale))) {
+            try {
+                std::lock_guard lock(gContextMutex);
+                gFfxVkContexts[*context] = FsrSetup{true, upscale->flags, upscale->maxUpscaleSize.width, upscale->maxUpscaleSize.height};
+            } catch (...) {}
+        }
+    return result;
+}
+template<size_t Slot> uint32_t FfxVkDestroyHook(void** context, const void* allocation)
+{
+    const auto destroy = gFfxVk[Slot].destroy;
+    if (!destroy) return abi::ffx::kError;
+    if (context && *context) {
+        std::lock_guard lock(gContextMutex);
+        gFfxVkContexts.erase(*context);
+    }
+    return destroy(context, allocation);
+}
+template<size_t Slot> uint32_t FfxVkDispatchHook(void** context, const abi::ffx::Header* desc)
+{
+    const auto dispatch = gFfxVk[Slot].dispatch;
+    if (!dispatch) return abi::ffx::kError;
+    const CallVkHandler handler = gFeedVk.load(std::memory_order_acquire);
+    if (handler && !internal::Inside())
+        if (const auto* upscale = reinterpret_cast<const abi::ffx::DispatchUpscale*>(internal::FindFfx(desc, abi::ffx::kDispatchUpscale))) {
+            const internal::Nest nest;
+            try {
+                FsrSetup setup;
+                if (context && *context) {
+                    std::lock_guard lock(gContextMutex);
+                    if (const auto found = gFfxVkContexts.find(*context); found != gFfxVkContexts.end()) setup = found->second;
+                }
+                CallVk call;
+                const char* const why = ReadFfxVk(*upscale, setup, call);
+                DeliverVk(handler, call, why, L"FSR");
+            } catch (...) {}
+        }
+    return dispatch(context, desc);
+}
+constexpr abi::ffx::CreateFn kFfxVkCreate[] = {&FfxVkCreateHook<0>, &FfxVkCreateHook<1>};
+constexpr abi::ffx::DestroyFn kFfxVkDestroy[] = {&FfxVkDestroyHook<0>, &FfxVkDestroyHook<1>};
+constexpr abi::ffx::DispatchFn kFfxVkDispatch[] = {&FfxVkDispatchHook<0>, &FfxVkDispatchHook<1>};
+
+bool HookFfxVk(HMODULE module) noexcept
+{
+    size_t slot = 0;
+    {
+        std::lock_guard lock(gHookMutex);
+        if (gFfxVkCount >= kFfxVkSlots) return false;
+        slot = gFfxVkCount++;
+    }
+    FfxVkModule& entry = gFfxVk[slot];
+    const bool contexts = internal::HookExport(module, "ffxCreateContext", reinterpret_cast<void*>(kFfxVkCreate[slot]), reinterpret_cast<void**>(&entry.create))
+        && internal::HookExport(module, "ffxDestroyContext", reinterpret_cast<void*>(kFfxVkDestroy[slot]), reinterpret_cast<void**>(&entry.destroy));
+    // Without the contexts' flags the depth's direction would be a guess, so the calls are read only with them.
+    const bool hooked = contexts
+        && internal::HookExport(module, "ffxDispatch", reinterpret_cast<void*>(kFfxVkDispatch[slot]), reinterpret_cast<void**>(&entry.dispatch));
+    internal::Log(L"hooked the FidelityFX API on Vulkan in %ls (complete=%d)", BaseName(module).c_str(), hooked);
+    return true;
+}
+
 // ---------------------------------------------------------------- FSR 2.1 / 2.2 and FSR 3.0 (the SDKs' own DLLs)
 struct Fsr2Module { abi::fsr2::CreateFn create = nullptr; abi::fsr2::DispatchFn dispatch = nullptr; abi::fsr2::DestroyFn destroy = nullptr; };
 struct Fsr3Module { abi::fsr3::CreateFn create = nullptr; abi::fsr3::DispatchUpscaleFn dispatch = nullptr; abi::fsr3::DestroyFn destroy = nullptr; };
@@ -494,6 +590,17 @@ template<size_t Slot> int32_t Fsr2DispatchHook(void* context, const abi::fsr2::D
     if (!dispatch) return -1;
     if (internal::Inside() || !description) return dispatch(context, description);
     const internal::Nest nest;
+    // V1.8.1: a Vulkan game's handles are no COM objects: they are read as what they are, and never probed as DirectX's.
+    if (const CallVkHandler handler = gFeedVk.load(std::memory_order_acquire)) {
+        try {
+            FsrContext known{};
+            const bool found = FsrContextOf(context, known);
+            CallVk call;
+            const char* const why = ReadFsr2Vk(*description, FsrSetup{found, known.flags, known.outputWidth, known.outputHeight}, call);
+            DeliverVk(handler, call, why, L"FSR 2");
+        } catch (...) {}
+        return dispatch(context, description);
+    }
     try {
         if (SdkUpscale(Runtime::eFsr2, context, *description, description->output, &Fsr2State) == Answer::eReplaced) return 0;
     } catch (...) {}
@@ -524,7 +631,7 @@ template<size_t Slot> int32_t Fsr3DispatchHook(void* context, const abi::fsr3::D
 {
     const auto dispatch = gFsr3[Slot].dispatch;
     if (!dispatch) return -1;
-    if (internal::Inside() || !description) return dispatch(context, description);
+    if (internal::Inside() || !description || gFeedVk.load(std::memory_order_acquire)) return dispatch(context, description);
     const internal::Nest nest;
     try {
         if (SdkUpscale(Runtime::eFsr3, context, *description, description->upscaleOutput, &FfxState) == Answer::eReplaced) return 0;
@@ -584,20 +691,14 @@ struct XessModule
 {
     abi::xess::D3D12ExecuteFn execute12 = nullptr;
     abi::xess::D3D11ExecuteFn execute11 = nullptr;
+    abi::xess::VkExecuteFn executeVk = nullptr;
     abi::xess::GetInitParamsFn initParams = nullptr;
     abi::xess::GetScaleFn velocityScale = nullptr;
 };
 constexpr size_t kXessSlots = 2;
-std::array<XessModule, kXessSlots> gXess12{}, gXess11{};
-size_t gXess12Count = 0, gXess11Count = 0;
+std::array<XessModule, kXessSlots> gXess12{}, gXess11{}, gXessVk{};
+size_t gXess12Count = 0, gXess11Count = 0, gXessVkCount = 0;
 
-// What XeSS was told at its initialisation, and its velocity scale.
-struct XessSetup
-{
-    bool known = false;
-    uint32_t flags = 0, outputWidth = 0, outputHeight = 0;
-    float scaleX = 1.0f, scaleY = 1.0f;
-};
 XessSetup ReadXess(const XessModule& module, void* context) noexcept
 {
     XessSetup setup;
@@ -720,6 +821,30 @@ template<size_t Slot> int32_t Xess11ExecuteHook(void* context, const abi::xess::
     } catch (...) {}
     return module.execute11(context, params);
 }
+// V1.8.1: XeSS on Vulkan. Its inputs are copied for the generator; XeSS itself always runs.
+template<size_t Slot> int32_t XessVkExecuteHook(void* context, void* command, const abi::xess::VkExecuteParams* params)
+{
+    const XessModule module = gXessVk[Slot];
+    if (!module.executeVk) return -1;
+    const CallVkHandler handler = gFeedVk.load(std::memory_order_acquire);
+    if (handler && command && params && !internal::Inside()) {
+        const internal::Nest nest;
+        try {
+            CallVk call;
+            if (const char* const why = ReadXessVk(*params, ReadXess(module, context), call)) {
+                internal::CountRefused();
+                static std::atomic<bool> told{false};
+                if (!told.exchange(true)) internal::Log(L"the game's XeSS call on Vulkan is not read: %hs", why);
+            } else {
+                call.command = command;
+                internal::Count(Runtime::eXess);
+                handler(call);
+            }
+        } catch (...) {}
+    }
+    return module.executeVk(context, command, params);
+}
+constexpr abi::xess::VkExecuteFn kXessVkExecute[] = {&XessVkExecuteHook<0>, &XessVkExecuteHook<1>};
 constexpr abi::xess::D3D12ExecuteFn kXess12Execute[] = {&Xess12ExecuteHook<0>, &Xess12ExecuteHook<1>};
 constexpr abi::xess::D3D11ExecuteFn kXess11Execute[] = {&Xess11ExecuteHook<0>, &Xess11ExecuteHook<1>};
 
@@ -728,6 +853,28 @@ bool XessVersionOk(HMODULE module, abi::xess::Version& version) noexcept
     const auto get = reinterpret_cast<abi::xess::GetVersionFn>(GetProcAddress(module, "xessGetVersion"));
     version = {};
     return get && get(&version) == 0 && version.major >= 1 && version.major <= 3;
+}
+bool HookXessVk(HMODULE module) noexcept
+{
+    abi::xess::Version version{};
+    if (!XessVersionOk(module, version)) {
+        internal::Log(L"XeSS on Vulkan in %ls not hooked: version %u.%u", BaseName(module).c_str(), unsigned(version.major), unsigned(version.minor));
+        return true;
+    }
+    size_t slot = 0;
+    {
+        std::lock_guard lock(gHookMutex);
+        if (gXessVkCount >= kXessSlots) return false;
+        slot = gXessVkCount++;
+    }
+    XessModule& entry = gXessVk[slot];
+    entry.initParams = reinterpret_cast<abi::xess::GetInitParamsFn>(GetProcAddress(module, "xessVKGetInitParams"));
+    entry.velocityScale = reinterpret_cast<abi::xess::GetScaleFn>(GetProcAddress(module, "xessGetVelocityScale"));
+    const bool hooked = internal::HookExport(module, "xessVKExecute", reinterpret_cast<void*>(kXessVkExecute[slot]),
+        reinterpret_cast<void**>(&entry.executeVk));
+    internal::Log(L"hooked XeSS %u.%u.%u (Vulkan) in %ls: %d", unsigned(version.major), unsigned(version.minor), unsigned(version.patch),
+        BaseName(module).c_str(), hooked);
+    return true;
 }
 bool HookXess(HMODULE module, bool d3d12) noexcept
 {
@@ -873,6 +1020,7 @@ void SetHookObserver(HookObserver observer) noexcept
     if (observer)
         for (const HookEvent& event : past) observer(event);
 }
+void SetFeedHandlerVk(CallVkHandler handler) noexcept { gFeedVk.store(handler, std::memory_order_release); }
 void SetFeedHandler11(Call11Handler handler) noexcept { gFeed11.store(handler, std::memory_order_release); }
 
 void OnDlssEvaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* parameters) noexcept
@@ -950,6 +1098,24 @@ void OnDlssEvaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* 
     } catch (...) {}
 }
 
+void OnDlssEvaluate11(ID3D11DeviceContext* context, const NVSDK_NGX_Parameter* parameters) noexcept
+{
+    const Call11Handler handler = gFeed11.load(std::memory_order_acquire);
+    if (!handler || !context || !parameters || internal::Inside() || optiscaler_host::Detected()) return;
+    try {
+        Call11 call;
+        if (!dlss11::Read(parameters, call)) return;
+        // The observer copies on the immediate context, where a deferred one's DLSS has not run yet.
+        if (call.inputs && context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) {
+            call.inputs = false;
+            call.why = "deferred_context";
+        }
+        if (call.inputs) internal::Count(Runtime::eDlss);
+        else internal::CountRefused();
+        handler(call);
+    } catch (...) {}
+}
+
 void Discover() noexcept
 {
     if (single_overlay::native::InsideLoader() || optiscaler_host::Detected()) return;
@@ -962,7 +1128,7 @@ void Discover() noexcept
         std::lock_guard lock(gDiscoveryMutex);
         // Per module, the kinds of hooks placed so far: the XeMFG host's (the FidelityFX API and XeSS on DirectX 12)
         // may come before the feed wants its own (the others), so a module is looked at again until all are placed.
-        enum : uint32_t { kFfx = 1, kXess12 = 2, kXess11 = 4, kFsr2 = 8, kFsr3 = 16, kXefg = 32 };
+        enum : uint32_t { kFfx = 1, kXess12 = 2, kXess11 = 4, kFsr2 = 8, kFsr3 = 16, kXefg = 32, kXessVk = 64, kFfxVk = 128 };
         static std::unordered_map<HMODULE, uint32_t> done;
         static bool initialised = false;
         if (!initialised) {
@@ -978,19 +1144,26 @@ void Discover() noexcept
             if (GetProcAddress(module, "ffxDispatch") && GetProcAddress(module, "ffxCreateContext")) present |= kFfx;
             if (GetProcAddress(module, "xessD3D12Execute") && GetProcAddress(module, "xessGetVersion")) present |= kXess12;
             else if (GetProcAddress(module, "xessD3D11Execute") && GetProcAddress(module, "xessGetVersion")) present |= kXess11;
+            if (GetProcAddress(module, "xessVKExecute") && GetProcAddress(module, "xessGetVersion")) present |= kXessVk;
             if (GetProcAddress(module, "ffxFsr2ContextDispatch") && GetProcAddress(module, "ffxFsr2ContextCreate")) present |= kFsr2;
             if (GetProcAddress(module, "ffxFsr3ContextDispatchUpscale") && GetProcAddress(module, "ffxFsr3ContextCreate")) present |= kFsr3;
             if (GetProcAddress(module, "xefgSwapChainD3D12CreateContext")) present |= kXefg;
             const std::wstring name = present ? Lower(BaseName(module)) : std::wstring();
             if (present & kFfx)
-                if (!StartsWith(name, L"amd_fidelityfx") || name.find(L"dx12") == std::wstring::npos) present &= ~uint32_t(kFfx);
+                if (!StartsWith(name, L"amd_fidelityfx") || name.find(L"dx12") == std::wstring::npos) {
+                    present &= ~uint32_t(kFfx);
+                    if (StartsWith(name, L"amd_fidelityfx") && name.find(L"_vk") != std::wstring::npos) present |= kFfxVk;
+                }
             if (!present || OwnFolder(module)) {
                 done[module] = UINT32_MAX;
                 continue;
             }
             uint32_t& placed = done[module];
-            // The kinds that can be placed now: the feed's only once it wants them.
-            const uint32_t wanted = present & (feed ? ~0u : uint32_t(kFfx | kXess12)) & ~placed;
+            // The kinds that can be placed now: the feed's only once it wants them, and XeSS's and FSR's on Vulkan only once
+            // a Vulkan game's feed has set its handler (the module may have been seen before that).
+            uint32_t allowed = feed ? ~0u : uint32_t(kFfx | kXess12);
+            if (!gFeedVk.load(std::memory_order_acquire)) allowed &= ~uint32_t(kXessVk | kFfxVk);
+            const uint32_t wanted = present & allowed & ~placed;
             if (!wanted) continue;
             // Hooked modules stay loaded for the process (the trampolines point into them).
             HMODULE pinned = nullptr;
@@ -1001,6 +1174,8 @@ void Discover() noexcept
             if ((wanted & kFfx) && HookFfx(module)) placed |= kFfx;
             if ((wanted & kXess12) && HookXess(module, true)) placed |= kXess12;
             if ((wanted & kXess11) && HookXess(module, false)) placed |= kXess11;
+            if ((wanted & kXessVk) && HookXessVk(module)) placed |= kXessVk;
+            if ((wanted & kFfxVk) && HookFfxVk(module)) placed |= kFfxVk;
             if ((wanted & kFsr2) && HookFsr2(module)) placed |= kFsr2;
             if ((wanted & kFsr3) && HookFsr3(module)) placed |= kFsr3;
             if (wanted & kXefg) {

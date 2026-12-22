@@ -91,9 +91,14 @@ struct HookEvent
 using HookObserver = void (*)(const HookEvent& event) noexcept;
 void SetHookObserver(HookObserver observer) noexcept;
 
-// XeSS on DirectX 11: the call's textures (valid for the call) and what XeSS was told.
+// XeSS on DirectX 11, and the game's own DLSS there (dlss11input.1): the call's textures (valid for the call) and what the
+// upscaler was told. DLSS is never replaced. `inputs` false: the game's DLSS runs, but its depth and vectors can't be
+// taken (`why`, a fixed string).
 struct Call11
 {
+    Runtime runtime = Runtime::eXess11;
+    bool inputs = true;
+    const char* why = "";
     ID3D11Resource* color = nullptr;
     ID3D11Resource* depth = nullptr;
     ID3D11Resource* motion = nullptr;
@@ -102,9 +107,13 @@ struct Call11
     uint32_t motionWidth = 0, motionHeight = 0;
     float jitterX = 0.0f, jitterY = 0.0f, motionScaleX = 1.0f, motionScaleY = 1.0f;
     bool reset = false, flagsKnown = false, inverted = false, hdr = false;
+    uint32_t depthFormat = 0, motionFormat = 0;   // DXGI_FORMAT, for the log (DLSS only)
 };
 using Call11Handler = Answer (*)(const Call11& call) noexcept;
 void SetFeedHandler11(Call11Handler handler) noexcept;
+// V1.8.1: the game's XeSS on Vulkan (game_inputs_vk.h). Its module is only looked for once a handler is set.
+struct CallVk;
+void SetFeedHandlerVk(void (*handler)(const CallVk& call) noexcept) noexcept;
 
 // The game's DLSS Super Resolution evaluation (ampere_backend.cpp's NGX hooks), for the feed. DLSS is never replaced.
 // An evaluation made while this thread is inside one of the tap's hooks or in the feed's own work (OwnWork), or one
@@ -112,6 +121,9 @@ void SetFeedHandler11(Call11Handler handler) noexcept;
 // thread), is the mod's own, not the game's, and is not read. Textures the parameters name are checked to be textures
 // still before anything is read from them.
 void OnDlssEvaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* parameters) noexcept;
+// dlss11input.1: the same on DirectX 11, right before the game's DLSS runs. The seat evaluates on DirectX 12 only, so an
+// evaluation here is the game's. Nothing is read beside OptiScaler, which runs the game's upscaler itself.
+void OnDlssEvaluate11(ID3D11DeviceContext* context, const NVSDK_NGX_Parameter* parameters) noexcept;
 
 // The feed's own work on this thread (its frame, its DLSS, the events it runs DLSS at): every call the tap's hooks see
 // meanwhile passes straight through, and OnDlssEvaluate reads none. Without it the feed's DLSS, evaluated through

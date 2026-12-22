@@ -17,6 +17,8 @@
 // that stands still on the screen keeps its own vector unless the camera's motion is given everywhere.
 // The game's own camera (ue4view.1, Inputs::gameCamera): it fills the distant ground and the cockpit alike in place of
 // a fit, from its first frame on, and the generator gets it for that very frame, with or without the fill.
+// What stays put on the screen in a game that writes no vectors (staymask.1): a flat panel over a moving world, the
+// camera turning one way and then the other, keeps zero vectors along the edges no single frame could tell.
 // With the D3D12 debug layer installed, anything it calls an error fails the test
 // (MFG_HARNESS_SCENEFEED_NO_DEBUG_LAYER=1 runs without it).
 // Exit code 77: no WARP device on this machine (not a failure of the composer).
@@ -28,6 +30,7 @@
 #include <d3d12sdklayers.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -305,21 +308,49 @@ bool InFigure(UINT x, UINT y) noexcept
     return x >= kFigureLeft && x < kFigureRight && y >= kFigureTop && y < kFigureBottom;
 }
 
-// What the game shows: the moving picture; the same with its lower half standing still; the ledge; the picture
-// standing still; or the moving picture with the figure standing still in it.
-enum class Picture { eMoving, eLowerStill, eLedge, eStill, eFigureStill };
+// The bands of a 2D game (flat2d.1): a sky that stands still, hills that scroll and a ground that scrolls three times as
+// fast, each a third of the picture's height, in image pixels a frame to the right.
+constexpr UINT kBandRows = kHeight / 3;
+constexpr int kBandMoves[3] = {0, 4, 12};
+int BandMove(UINT y) noexcept { return kBandMoves[(std::min)(y / kBandRows, 2u)]; }
 
-void Paint(const Source& image, int frame, Picture picture) noexcept
+// A flat panel that stands still on the screen (an interface): one shade, so only its edges tell that it stays.
+constexpr UINT kPanelLeft = 160, kPanelRight = 320, kPanelTop = 120, kPanelBottom = 220;
+constexpr uint8_t kPanelShade = 6;   // darker than any block of the picture (Shade)
+
+bool InPanel(UINT x, UINT y) noexcept
+{
+    return x >= kPanelLeft && x < kPanelRight && y >= kPanelTop && y < kPanelBottom;
+}
+
+// What the game shows: the moving picture; the same with its lower half standing still; the ledge; the picture
+// standing still; the moving picture with the figure standing still in it; the bands; a fast
+// turn past a plain wall; or the moving picture under the panel.
+enum class Picture { eMoving, eLowerStill, eLedge, eStill, eFigureStill, eBands, ePlainWall, ePanel };
+// The plain wall (Mirror's Edge Catalyst, 22 Dec): the picture moves kTurnX pixels a frame, and the wall in its middle
+// rows shows nothing but a soft shading that stays put on the screen: a step of 255 every eight pixels.
+constexpr int kTurnX = 120;
+constexpr UINT kWallTop = 96, kWallBottom = 288;
+uint8_t WallShade(UINT x) noexcept
+{
+    return uint8_t(60u + x / 8u);
+}
+
+void Paint(const Source& image, int frame, Picture picture, int moveX = kMoveX, int moveY = kMoveY) noexcept
 {
     for (UINT y = 0; y < image.height; ++y)
     {
         uint8_t* const row = image.Row(y);
         const bool still = picture == Picture::eStill || (picture == Picture::eLowerStill && y >= image.height / 2);
+        const bool turning = picture == Picture::ePlainWall, wall = turning && y >= kWallTop && y < kWallBottom;
         for (UINT x = 0; x < image.width; ++x)
         {
             const int moved = still || (picture == Picture::eFigureStill && InFigure(x, y)) ? 0 : frame;
             const uint8_t shade = picture == Picture::eLedge ? (y < kLedgeRow ? kLedgeAbove : kLedgeBelow)
-                : Shade(int(x) - kMoveX * moved, int(y) - kMoveY * moved);
+                : picture == Picture::eBands ? Shade(int(x) - BandMove(y) * frame, int(y))
+                : wall ? WallShade(x) : turning ? Shade(int(x) - kTurnX * frame, int(y))
+                : picture == Picture::ePanel && InPanel(x, y) ? kPanelShade
+                : Shade(int(x) - moveX * moved, int(y) - moveY * moved);
             row[x * 4 + 0] = shade;
             row[x * 4 + 1] = shade;
             row[x * 4 + 2] = shade;
@@ -375,6 +406,12 @@ uint16_t UnrealStored(float ndc) noexcept
     return uint16_t(32767 + std::lround(ndc * (0.499f * 0.5f) * 65535.0f));
 }
 
+// live_policy::Bias::eUnreal5's encoding of the same: the square root of the vector, packed alike.
+uint16_t Unreal5Stored(float ndc) noexcept
+{
+    return UnrealStored((ndc < 0.0f ? -1.0f : 1.0f) * std::sqrt(2.0f * std::fabs(ndc)));
+}
+
 // The 16-bit unsigned target: the picture's move in that encoding, and a left quarter the game never wrote. Its
 // upper half is cleared; its lower half has an x of zero beside a y left over from something else.
 void UnrealAt(UINT x, UINT y, uint16_t& storedX, uint16_t& storedY) noexcept
@@ -386,6 +423,15 @@ void UnrealAt(UINT x, UINT y, uint16_t& storedX, uint16_t& storedY) noexcept
         storedX = 0;
         if (y < kHeight / 2) storedY = 0;
     }
+}
+
+// The same target as Unreal Engine 5 stores it.
+void Unreal5At(UINT x, UINT y, uint16_t& storedX, uint16_t& storedY) noexcept
+{
+    UnrealAt(x, y, storedX, storedY);
+    if (x < kWidth / 4) return;
+    storedX = Unreal5Stored(float(kMoveX) / (0.5f * float(kWidth)));
+    storedY = Unreal5Stored(float(-kMoveY) / (0.5f * float(kHeight)));
 }
 
 template <typename At>
@@ -451,6 +497,15 @@ void SmallFillAt(UINT x, UINT y, uint16_t& storedX, uint16_t& storedY) noexcept
     if (!DistantGround(x, y) && !InCockpit(x, y)) storedX = ToHalf(-kSmallVectorX / float(kWidth));
 }
 
+// The fill's scene turning fast (Picture::ePlainWall): the game wrote the turn everywhere but on the distant ground, which
+// is the wall, and the cockpit.
+static_assert(kWallTop == kFillTop && kWallBottom == kFillBottom);
+void TurnVelocityAt(UINT x, UINT y, uint16_t& storedX, uint16_t& storedY) noexcept
+{
+    storedX = storedY = 0;
+    if (!DistantGround(x, y) && !InCockpit(x, y)) storedX = ToHalf(float(kTurnX) / float(kWidth));
+}
+
 // The fill's scene with the picture's move written on the distant ground too, but for the patch (half the move) and
 // the figure (next to nothing: an x of 1/65536 of the screen, 0.0078 pixels, so that it is not "nothing written").
 // The cockpit is left at zero as before.
@@ -472,9 +527,11 @@ void MisfitVelocityAt(UINT x, UINT y, uint16_t& storedX, uint16_t& storedY) noex
 struct Game
 {
     Gpu gpu;
-    Source image, depth, depth16, velocity, halfVelocity, unrealVelocity, turnedVelocity, ledgeDepth;
-    Source fillDepth, fillVelocity, cornerVelocity, smallVelocity, misfitVelocity;
+    Source image, depth, depth16, velocity, halfVelocity, unrealVelocity, unreal5Velocity, turnedVelocity, ledgeDepth;
+    Source fillDepth, fillVelocity, cornerVelocity, smallVelocity, turnVelocity, turnWhole, misfitVelocity;
+    Source emptyDepth;   // flat2d.1: what a target holds that was cleared and never written
     int frame = 0;
+    int moveX = kMoveX, moveY = kMoveY;   // how far the picture moves from one frame to the next, in pixels
     Picture picture = Picture::eMoving;
 
     bool Create()
@@ -490,15 +547,22 @@ struct Game
             || !MakeSource(gpu, kWidth, kHeight, DXGI_FORMAT_R16G16_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, kRead,
                 unrealVelocity)
             || !MakeSource(gpu, kWidth, kHeight, DXGI_FORMAT_R16G16_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, kRead,
+                unreal5Velocity)
+            || !MakeSource(gpu, kWidth, kHeight, DXGI_FORMAT_R16G16_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, kRead,
                 turnedVelocity)
             || !MakeSource(gpu, kWidth, kHeight, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_NONE, kRead, ledgeDepth)
             || !MakeSource(gpu, kWidth, kHeight, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_NONE, kRead, fillDepth)
+            || !MakeSource(gpu, kWidth, kHeight, DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_NONE, kRead, emptyDepth)
             || !MakeSource(gpu, kWidth, kHeight, DXGI_FORMAT_R16G16_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, kRead,
                 fillVelocity)
             || !MakeSource(gpu, kWidth, kHeight, DXGI_FORMAT_R16G16_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, kRead,
                 cornerVelocity)
             || !MakeSource(gpu, kWidth, kHeight, DXGI_FORMAT_R16G16_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, kRead,
                 smallVelocity)
+            || !MakeSource(gpu, kWidth, kHeight, DXGI_FORMAT_R16G16_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, kRead,
+                turnVelocity)
+            || !MakeSource(gpu, kWidth, kHeight, DXGI_FORMAT_R16G16_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, kRead,
+                turnWhole)
             || !MakeSource(gpu, kWidth, kHeight, DXGI_FORMAT_R16G16_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, kRead,
                 misfitVelocity))
             return false;
@@ -513,18 +577,28 @@ struct Game
                 std::memcpy(ledgeDepth.Row(y) + size_t(x) * 4, &ledge, sizeof(ledge));
                 const float filled = FillDepth(x, y);
                 std::memcpy(fillDepth.Row(y) + size_t(x) * 4, &filled, sizeof(filled));
+                const float cleared = 0.0f;
+                std::memcpy(emptyDepth.Row(y) + size_t(x) * 4, &cleared, sizeof(cleared));
             }
         FillPairs(velocity, [](UINT, UINT, uint16_t& storedX, uint16_t& storedY) { FloatAt(storedX, storedY); });
         FillPairs(halfVelocity, StepsAt);
         FillPairs(unrealVelocity, UnrealAt);
+        FillPairs(unreal5Velocity, Unreal5At);
         FillPairs(turnedVelocity, TurnedAt);
         FillPairs(fillVelocity, FillVelocityAt);
         FillPairs(cornerVelocity, CornerVelocityAt);
         FillPairs(smallVelocity, SmallFillAt);
+        FillPairs(turnVelocity, TurnVelocityAt);
+        FillPairs(turnWhole, [](UINT, UINT, uint16_t& storedX, uint16_t& storedY) {
+            storedX = ToHalf(float(kTurnX) / float(kWidth));
+            storedY = 0;
+        });
         FillPairs(misfitVelocity, MisfitVelocityAt);
         if (!gpu.Begin()) return false;
-        for (const Source* source : {&depth, &depth16, &velocity, &halfVelocity, &unrealVelocity, &turnedVelocity, &ledgeDepth,
-                 &fillDepth, &fillVelocity, &cornerVelocity, &smallVelocity, &misfitVelocity})
+        for (const Source* source : {&depth, &depth16, &velocity, &halfVelocity, &unrealVelocity, &unreal5Velocity,
+                 &turnedVelocity, &ledgeDepth,
+                 &fillDepth, &fillVelocity, &cornerVelocity, &smallVelocity, &turnVelocity, &turnWhole, &misfitVelocity,
+                 &emptyDepth})
             Upload(gpu.list.Get(), *source);
         return gpu.Finish(false);
     }
@@ -542,7 +616,7 @@ struct Game
     // False when the composer recorded nothing (or the device stopped answering).
     bool Present(const compose::Inputs& inputs, live::FeedFrame& feed)
     {
-        Paint(image, frame++, picture);
+        Paint(image, frame++, picture, moveX, moveY);
         if (!gpu.Begin()) return false;
         Upload(gpu.list.Get(), image);
         const bool recorded = compose::Record(gpu.list.Get(), inputs, feed);
@@ -737,10 +811,12 @@ struct TurnedSteps
 struct UnrealExpected
 {
     live_policy::Decode decode;
+    bool five = false;                 // the target as Unreal Engine 5 stores it
     void operator()(UINT x, UINT y, float& wantedX, float& wantedY) const noexcept
     {
         uint16_t storedX = 0, storedY = 0;
-        UnrealAt(x, y, storedX, storedY);
+        if (five) Unreal5At(x, y, storedX, storedY);
+        else UnrealAt(x, y, storedX, storedY);
         wantedX = wantedY = 0.0f;
         if (x >= kWidth / 4)
             live_policy::DecodeValue(decode, float(storedX) / 65535.0f, float(storedY) / 65535.0f, wantedX, wantedY);
@@ -761,6 +837,15 @@ struct FillExpected
 };
 
 // The small motion beside a still picture: the game's vectors where it wrote them, nothing filled.
+// The picture's move on every texel.
+struct EveryExpected
+{
+    void operator()(UINT, UINT, float& wantedX, float& wantedY) const noexcept
+    {
+        wantedX = kVectorX;
+        wantedY = kVectorY;
+    }
+};
 struct SmallExpected
 {
     void operator()(UINT x, UINT y, float& wantedX, float& wantedY) const noexcept
@@ -816,12 +901,15 @@ bool CameraMoves(const live::FeedFrame& feed) noexcept
 void ShowFill(const char* what, const compose::FillReport& report) noexcept
 {
     std::printf("%s: frames=%u picture=%u fitted=%u held=%u judged=%u used=%u points=%llu kept=%llu miss=%.4f motion=%.3f still=%llu "
-        "moved=%llu texels=%llu empty=%llu filled=%llu carried=%llu off=%llu replaced=%llu nearest=%.5f\n", what, report.frames,
+        "moved=%llu places=%llu texels=%llu empty=%llu filled=%llu carried=%llu stayed=%llu off=%llu replaced=%llu nearest=%.5f\n",
+        what, report.frames,
         report.picture, report.fitted, report.held, report.judged, report.used,
         static_cast<unsigned long long>(report.points), static_cast<unsigned long long>(report.kept), report.miss, report.motion,
         static_cast<unsigned long long>(report.still), static_cast<unsigned long long>(report.moved),
+        static_cast<unsigned long long>(report.judgePoints),
         static_cast<unsigned long long>(report.texels), static_cast<unsigned long long>(report.empty),
         static_cast<unsigned long long>(report.filled), static_cast<unsigned long long>(report.carried),
+        static_cast<unsigned long long>(report.stayed),
         static_cast<unsigned long long>(report.off), static_cast<unsigned long long>(report.replaced), double(report.nearest));
 }
 
@@ -864,6 +952,33 @@ bool CarriedIs(Gpu& gpu, const live::FeedFrame& feed, uint64_t& still, uint64_t&
                 std::printf("a carried light: motion at %u,%u is %.5f,%.5f\n", x, y, double(motionX), double(motionY));
                 return false;
             }
+        }
+    return true;
+}
+
+// The fast turn past a plain wall under the light check: the turn's motion on the whole wall, also where the picture of
+// the frame before shows the same shading in the same place. Rows within kWallBand of the wall's edges may be either:
+// the blocks beyond them may look as they did a frame ago by chance. `wall`: the texels looked at.
+constexpr UINT kWallBand = 16;
+bool WallIs(Gpu& gpu, const live::FeedFrame& feed, uint64_t& wall)
+{
+    wall = 0;
+    Texels texels;
+    if (!feed.motion || !ReadBack(gpu, feed.motion, texels) || texels.width != kWidth || texels.height != kHeight
+        || texels.format != DXGI_FORMAT_R16G16_FLOAT)
+    {
+        std::printf("a plain wall: the motion could not be read back as %ux%u\n", kWidth, kHeight);
+        return false;
+    }
+    for (UINT y = kWallTop + kWallBand; y < kWallBottom - kWallBand; ++y)
+        for (UINT x = 0; x < kWidth; ++x)
+        {
+            float motionX = 0.0f, motionY = 0.0f;
+            texels.Motion(x, y, motionX, motionY);
+            ++wall;
+            if (std::fabs(motionX + float(kTurnX)) <= 2.0f && std::fabs(motionY) <= 2.0f) continue;
+            std::printf("a plain wall: motion at %u,%u is %.5f,%.5f\n", x, y, double(motionX), double(motionY));
+            return false;
         }
     return true;
 }
@@ -953,6 +1068,102 @@ bool StandingFigureIs(Gpu& gpu, const live::FeedFrame& feed, uint64_t& inside, u
                 std::printf("a standing figure: motion at %u,%u is %.5f,%.5f\n", x, y, double(motionX), double(motionY));
                 return false;
             }
+        }
+    return true;
+}
+
+// The bands: each its own motion to a tenth of a pixel, but within kBandEdge rows of where two meet, where either may be
+// given (the picture of the frame before mixes them there). What scrolled in since the frame before was not in that
+// picture, which cannot tell whose it is: there it is one of the bands' motions, and never something between them.
+constexpr UINT kBandEdge = 16;
+bool BandsAre(Gpu& gpu, const live::FeedFrame& feed)
+{
+    Texels texels;
+    if (!feed.motion || !ReadBack(gpu, feed.motion, texels) || texels.width != kWidth || texels.height != kHeight
+        || texels.format != DXGI_FORMAT_R16G16_FLOAT)
+    {
+        std::printf("the bands: the motion could not be read back as %ux%u\n", kWidth, kHeight);
+        return false;
+    }
+    for (UINT y = 0; y < kHeight; ++y)
+    {
+        const UINT within = y % kBandRows;
+        const bool edge = (y >= kBandRows && within < kBandEdge) || (y < 2 * kBandRows && within + kBandEdge >= kBandRows);
+        for (UINT x = 0; x < kWidth && !edge; ++x)
+        {
+            float motionX = 0.0f, motionY = 0.0f;
+            texels.Motion(x, y, motionX, motionY);
+            bool right = std::fabs(motionX + float(BandMove(y))) <= 0.1f;
+            if (int(x) < BandMove(y))
+                for (const int move : kBandMoves) right = right || std::fabs(motionX + float(move)) <= 0.1f;
+            if (!right || !(std::fabs(motionY) <= 0.1f))
+            {
+                std::printf("the bands: motion at %u,%u is %.5f,%.5f, expected %d,0\n", x, y, double(motionX), double(motionY),
+                    -BandMove(y));
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// The panel's frame with the camera turning back (Picture::ePanel): the turned-back camera's motion everywhere around
+// the panel, and nothing on the panel's left and lower edges, but for a few texels there (where a block of the picture is
+// nearly as dark). This frame's motion comes to those edges from inside the panel, where its one shade tells nothing;
+// only the frames that turned the other way could. Within kStandingBand outside the panel, and elsewhere on it, either
+// will do. `edge` and `kept`: the texels of those two edges, and those of them left at zero.
+bool PanelIs(Gpu& gpu, const live::FeedFrame& feed, uint64_t& edge, uint64_t& kept)
+{
+    edge = kept = 0;
+    Texels texels;
+    if (!feed.motion || !ReadBack(gpu, feed.motion, texels) || texels.width != kWidth || texels.height != kHeight
+        || texels.format != DXGI_FORMAT_R16G16_FLOAT)
+    {
+        std::printf("a panel: the motion could not be read back as %ux%u\n", kWidth, kHeight);
+        return false;
+    }
+    for (UINT y = 0; y < kHeight; ++y)
+        for (UINT x = 0; x < kWidth; ++x)
+        {
+            float motionX = 0.0f, motionY = 0.0f;
+            texels.Motion(x, y, motionX, motionY);
+            const bool camera = std::fabs(motionX + kVectorX) <= 0.1f && std::fabs(motionY + kVectorY) <= 0.1f;
+            const bool zero = motionX == 0.0f && motionY == 0.0f;
+            const bool around = x + kStandingBand >= kPanelLeft && x < kPanelRight + kStandingBand && y + kStandingBand >= kPanelTop
+                && y < kPanelBottom + kStandingBand;
+            // Two texels in from the edge (one of the luma's), out to what the motion reaches; clear of the corners the
+            // other two edges have a part in.
+            const bool left = x >= kPanelLeft + 2 && x < kPanelLeft + 6 && y >= kPanelTop + 12 && y + 12 < kPanelBottom;
+            const bool lower = y + 4 >= kPanelBottom && y + 2 < kPanelBottom && x >= kPanelLeft + 12 && x + 12 < kPanelRight;
+            if (left || lower)
+            {
+                ++edge;
+                if (zero) ++kept;
+            }
+            if (!(around ? camera || zero : camera))
+            {
+                std::printf("a panel: motion at %u,%u is %.5f,%.5f\n", x, y, double(motionX), double(motionY));
+                return false;
+            }
+        }
+    return true;
+}
+
+// The panel's left edge alone, one luma texel in: its texels, and those of them left at zero.
+bool PanelEdge(Gpu& gpu, const live::FeedFrame& feed, uint64_t& edge, uint64_t& kept)
+{
+    edge = kept = 0;
+    Texels texels;
+    if (!feed.motion || !ReadBack(gpu, feed.motion, texels) || texels.width != kWidth || texels.height != kHeight
+        || texels.format != DXGI_FORMAT_R16G16_FLOAT)
+        return false;
+    for (UINT y = kPanelTop + 12; y + 12 < kPanelBottom; ++y)
+        for (UINT x = kPanelLeft + 2; x < kPanelLeft + 4; ++x)
+        {
+            float motionX = 0.0f, motionY = 0.0f;
+            texels.Motion(x, y, motionX, motionY);
+            ++edge;
+            if (motionX == 0.0f && motionY == 0.0f) ++kept;
         }
     return true;
 }
@@ -1443,42 +1654,48 @@ int Checks(Game& game)
     game.picture = Picture::eMoving;
     compose::ResetHistory();
 
-    // ---- a 16-bit unsigned target with texels the game never wrote
-    live::SceneCapture unreal = scene;
-    unreal.velocity = game.unrealVelocity.texture.Get();
-    unreal.velocityFormat = DXGI_FORMAT_R16G16_UNORM;
-    live_policy::Hypothesis unorms[live_policy::kMaxHypotheses]{};
-    const uint32_t unormCount = live_policy::BuildHypotheses(DXGI_FORMAT_R16G16_UNORM, unorms);
-    if (unormCount != 32) return Fail("thirty-two hypotheses for an unsigned target");
-    audit.Start(unormCount);
-    // A stored x of zero is "no data" whatever y holds once a hypothesis of the set has the marker rule: the whole
-    // left quarter, under a point and in its mirrored row alike, is left out.
-    if (!Learn(game, unreal, unorms, unormCount, 20, kSamples / 4, audit, pairs, provenAfter)) return Fail("learning from the unsigned target");
-    live_policy::DescribeHypothesis(unorms[audit.Best()], best, sizeof(best));
-    std::printf("unsigned target: %u pairs, proven after %u, best %s at %.3f of \"nothing moved\"\n", pairs, provenAfter, best,
-        audit.BestRatio());
-    if (audit.State() != live_policy::AuditState::eProven) return Fail("the unsigned target's decoding was not proven");
-    // The two readings differ by a fifth of a percent: either is the right one as far as the image can tell.
-    if (std::strcmp(best, "unreal/ndc/x-/y+") && std::strcmp(best, "half/uv/x-/y+")) return Fail("the unsigned target: the wrong decoding was proven");
-    if (provenAfter != live_policy::kMinAuditPairs) return Fail("the unsigned target: proof took more pairs than the policy asks for");
-    if (!(audit.BestRatio() < 0.5)) return Fail("the unsigned target: the right decoding costs too much");
-
-    const int unrealIndex = Find(unorms, unormCount, "unreal/ndc/x-/y+"), halfIndex = Find(unorms, unormCount, "half/uv/x-/y+");
-    if (unrealIndex < 0 || halfIndex < 0) return Fail("the hypotheses for an unsigned target have other names");
-    for (const int index : {unrealIndex, halfIndex})
+    // ---- a 16-bit unsigned target with texels the game never wrote, as Unreal Engine 4 stores it and as 5 does
+    for (const bool five : {false, true})
     {
-        compose::Inputs inputs = game.InputsFor(&unreal);
-        inputs.motion = live_policy::MotionSource::eVelocity;
-        inputs.decode = live_policy::DecodeOf(unorms[index], kWidth, kHeight);
-        const UnrealExpected expected{inputs.decode};
-        float wantedX = 0.0f, wantedY = 0.0f;
-        expected(kWidth - 1, kHeight - 1, wantedX, wantedY);
-        if (!(std::fabs(wantedX - kVectorX) <= 0.05f) || !(std::fabs(wantedY - kVectorY) <= 0.05f))
-            return Fail("the test's own encoding does not come to the picture's move");
-        if (!game.Present(inputs, feed) || !feed.sceneMotion
-            || !MotionIs(gpu, feed, kWidth, kHeight, 0.01f, index == unrealIndex ? "motion decoded as unreal/ndc" : "motion decoded as half/uv",
-                expected))
-            return Fail("motion from the unsigned target");
+        compose::ResetHistory();
+        const char* const wantedName = five ? "unreal5/ndc/x-/y+" : "unreal/ndc/x-/y+";
+        live::SceneCapture unreal = scene;
+        unreal.velocity = (five ? game.unreal5Velocity : game.unrealVelocity).texture.Get();
+        unreal.velocityFormat = DXGI_FORMAT_R16G16_UNORM;
+        live_policy::Hypothesis unorms[live_policy::kMaxHypotheses]{};
+        const uint32_t unormCount = live_policy::BuildHypotheses(DXGI_FORMAT_R16G16_UNORM, unorms);
+        if (unormCount != 32) return Fail("thirty-two hypotheses for an unsigned target");
+        audit.Start(unormCount);
+        // A stored x of zero is "no data" whatever y holds once a hypothesis of the set has the marker rule: the whole
+        // left quarter, under a point and in its mirrored row alike, is left out.
+        if (!Learn(game, unreal, unorms, unormCount, 20, kSamples / 4, audit, pairs, provenAfter)) return Fail("learning from the unsigned target");
+        live_policy::DescribeHypothesis(unorms[audit.Best()], best, sizeof(best));
+        std::printf("unsigned target, Unreal Engine %d: %u pairs, proven after %u, best %s at %.3f of \"nothing moved\"\n",
+            five ? 5 : 4, pairs, provenAfter, best, audit.BestRatio());
+        if (audit.State() != live_policy::AuditState::eProven) return Fail("the unsigned target's decoding was not proven");
+        if (std::strcmp(best, wantedName)) return Fail("the unsigned target: the wrong decoding was proven");
+        if (provenAfter != live_policy::kMinAuditPairs) return Fail("the unsigned target: proof took more pairs than the policy asks for");
+        if (!(audit.BestRatio() < 0.5)) return Fail("the unsigned target: the right decoding costs too much");
+
+        // Each target reads as the other engine's nowhere near the picture's move.
+        const int otherIndex = Find(unorms, unormCount, five ? "unreal/ndc/x-/y+" : "unreal5/ndc/x-/y+");
+        const int index = Find(unorms, unormCount, wantedName);
+        if (index < 0 || otherIndex < 0) return Fail("the hypotheses for an unsigned target have other names");
+        if (!(audit.Ratio(uint32_t(otherIndex)) > 1.3 * audit.BestRatio())) return Fail("the unsigned target: the other engine's decoding fits as well");
+        {
+            compose::Inputs inputs = game.InputsFor(&unreal);
+            inputs.motion = live_policy::MotionSource::eVelocity;
+            inputs.decode = live_policy::DecodeOf(unorms[index], kWidth, kHeight);
+            const UnrealExpected expected{inputs.decode, five};
+            float wantedX = 0.0f, wantedY = 0.0f;
+            expected(kWidth - 1, kHeight - 1, wantedX, wantedY);
+            if (!(std::fabs(wantedX - kVectorX) <= 0.05f) || !(std::fabs(wantedY - kVectorY) <= 0.05f))
+                return Fail("the test's own encoding does not come to the picture's move");
+            if (!game.Present(inputs, feed) || !feed.sceneMotion
+                || !MotionIs(gpu, feed, kWidth, kHeight, 0.01f, five ? "motion decoded as unreal5/ndc" : "motion decoded as unreal/ndc",
+                    expected))
+                return Fail("motion from the unsigned target");
+        }
     }
 
     // ---- the camera-motion fill: where the game wrote no vector, the camera's own motion fitted to the ones it did
@@ -1594,6 +1811,116 @@ int Checks(Game& game)
     compose::CollectFill(report);
     if (report.frames != 1 || report.carried || report.filled != kFillFilledTexels)
         return Fail("a carried light with the check switched off: its counts");
+    // A plain wall in a fast turn, its soft shading standing still on the screen: nothing on it stood still to see, so
+    // the check leaves the fill alone. The first frame only makes the history.
+    game.picture = Picture::ePlainWall;
+    live::SceneCapture turnScene = filling;
+    turnScene.velocity = game.turnVelocity.texture.Get();
+    compose::Inputs walled = lit;
+    walled.scene = &turnScene;
+    if (!game.Present(walled, feed)) return Fail("a plain wall's first frame");
+    compose::CollectFill(report);
+    report = compose::FillReport{};
+    uint64_t wall = 0;
+    const bool wallMoves = game.Present(walled, feed) && WallIs(gpu, feed, wall);
+    compose::CollectFill(report);
+    ShowFill("fill, plain wall", report);
+    if (!wallMoves) return Fail("a plain wall kept still inside a turning scene");
+    if (report.frames != 1 || report.fitted != 1 || report.judged != 1 || report.used != 1 || !wall
+        || report.filled + report.carried != kFillFilledTexels || report.carried > uint64_t(2 * kWallBand) * kWidth)
+        return Fail("a plain wall: its counts");
+
+    // motionkeep.3: the audit of the same turn. The wall has nothing to see, so its points are left out: about half the
+    // grid is compared, and there the right reading explains the picture.
+    compose::Inputs wallAudit = walled;
+    wallAudit.audit = true;
+    wallAudit.hypotheses = floats;
+    wallAudit.hypothesisCount = floatCount;
+    live::SceneCapture turnedWhole = turnScene;
+    turnedWhole.velocity = game.turnWhole.texture.Get();
+    wallAudit.scene = &turnedWhole;
+    compose::Collect(spare, 8);
+    if (!game.Present(wallAudit, feed) || !game.Present(wallAudit, feed)) return Fail("the audit beside a plain wall: frames");
+    compose::CollectFill(report);
+    live_policy::AuditPair wallPair{};
+    for (uint32_t back = compose::Collect(spare, 8); back; --back)
+        if (spare[back - 1].compared) { wallPair = spare[back - 1]; break; }
+    uint64_t bestWarped = UINT64_MAX;
+    for (uint32_t index = 0; index < floatCount; ++index) bestWarped = (std::min)(bestWarped, wallPair.warped[index]);
+    std::printf("audit beside a plain wall: %u of %u points, best reading %llu against nothing moved %llu\n", wallPair.samples,
+        kSamples, static_cast<unsigned long long>(bestWarped), static_cast<unsigned long long>(wallPair.still));
+    if (wallPair.samples * 10 < kSamples * 4 || wallPair.samples * 10 > kSamples * 6 || bestWarped * 2 > wallPair.still)
+        return Fail("the audit let a plain wall speak");
+    // motionkeep.3: from the game's vectors to the picture camera in the middle of a turn of 120 pixels a frame, nearly
+    // four times what FlowCS reaches from a standstill here: the first frame of the picture camera has the motion already,
+    // found around the last camera's, and so have those after it.
+    compose::Inputs beforeHandover = walled;
+    beforeHandover.fillPicture = true;
+    if (!game.Present(beforeHandover, feed) || !game.Present(beforeHandover, feed)) return Fail("before the handover");
+    compose::CollectFill(report);
+    compose::Inputs handed = beforeHandover;
+    handed.motion = live_policy::MotionSource::ePicture;
+    report = compose::FillReport{};
+    for (int index = 0; index < 6; ++index)
+    {
+        if (!game.Present(handed, feed) || !feed.pictureMotion || !WallIs(gpu, feed, wall))
+        {
+            std::printf("handover: frame %d\n", index);
+            return Fail("the picture camera taking over in a fast turn");
+        }
+        compose::CollectFill(report);
+    }
+    ShowFill("picture camera, taking over in a fast turn", report);
+    if (report.frames != 6 || report.picture != 6 || report.fitted != 6 || report.held || report.used != 6)
+        return Fail("the picture camera taking over in a fast turn: its counts");
+
+    // motionkeep.1: a game that wrote vectors in one corner only, for more frames than a held fit lasts (Mirror's Edge
+    // Catalyst, 22 Dec: a frame of zeros each time). With fillPicture the fit reads how the picture moved where the game
+    // wrote nothing: every frame has a fit of its own, and every texel the camera's motion.
+    game.picture = Picture::eMoving;
+    compose::Inputs scarce = corner;
+    scarce.fillPicture = true;
+    if (!game.Present(scarce, feed) || !game.Present(scarce, feed)) return Fail("few vectors beside the picture: first frames");
+    compose::CollectFill(report);
+    report = compose::FillReport{};
+    for (int index = 0; index < 7; ++index)
+    {
+        if (!game.Present(scarce, feed) || !MotionIs(gpu, feed, kWidth, kHeight, 0.1f, "few vectors beside the picture", EveryExpected{}))
+            return Fail("few vectors beside the picture: the camera's motion everywhere");
+        compose::CollectFill(report);
+    }
+    ShowFill("fill, few vectors beside the picture", report);
+    if (report.frames != 7 || report.fitted != 7 || report.held || report.used != 7 || report.picture
+        || report.filled != 7 * (uint64_t(kWidth) * kHeight - uint64_t(kCornerSide) * kCornerSide))
+        return Fail("few vectors beside the picture: its counts");
+
+    // worldNear: in a game whose own camera is known, what it left empty is the world however near: the cockpit is
+    // filled as well, on a fit's frame and on a held one's. It lies 25 times nearer than anything the fit was made from
+    // (nearness 0.5 against 0.02), and still moves as the picture does: the fit is not stretched out to it (motionkeep.1
+    // moved it 6.74, 4.55 pixels instead of 6, 4).
+    compose::Inputs known = filled;
+    known.worldNear = true;
+    if (!game.Present(known, feed)) return Fail("near places in a game whose camera is known: first frame");
+    compose::CollectFill(report);
+    report = compose::FillReport{};
+    if (!game.Present(known, feed) || !MotionIs(gpu, feed, kWidth, kHeight, 0.1f, "near places filled", EveryExpected{}))
+        return Fail("near places in a game whose camera is known");
+    compose::CollectFill(report);
+    ShowFill("fill, near places", report);
+    if (report.frames != 1 || report.fitted != 1 || report.used != 1 || report.filled != kFillEmptyTexels)
+        return Fail("near places in a game whose camera is known: its counts");
+    compose::Inputs knownHeld = corner;
+    knownHeld.worldNear = true;
+    report = compose::FillReport{};
+    if (!game.Present(knownHeld, feed) || !MotionIs(gpu, feed, kWidth, kHeight, 0.1f, "near places on a held fit", EveryExpected{}))
+        return Fail("near places on a held fit");
+    compose::CollectFill(report);
+    if (report.frames != 1 || report.fitted || report.held != 1) return Fail("near places on a held fit: its counts");
+    // Without either the cockpit keeps its zero, as before.
+    report = compose::FillReport{};
+    if (!game.Present(filled, feed) || !MotionIs(gpu, feed, kWidth, kHeight, 0.1f, "near places left alone", FillExpected{true}))
+        return Fail("near places in a game whose camera is not known");
+    compose::CollectFill(report);
 
     // ---- where the game's vector disagrees with the camera's motion (CameraMotion): the patch with half the move and
     // the figure standing still. "game" keeps both and counts nothing; "all" gives both the camera's motion; "judged"
@@ -1788,6 +2115,36 @@ int Checks(Game& game)
             || !(report.miss < 0.05) || !(report.nearest > 0.49f && report.nearest < 0.51f))
             return Fail("the picture camera with the scene's depth: its counts");
 
+        // depthmiss.1: one frame the depth is missing from. It stores its picture and solves nothing, and the frame after it
+        // goes on from there with the fit from before the gap. A second one in a row has no fit any more.
+        picturedDeep.cameraFitFrames = 12;
+        if (!game.Present(picturedDeep, feed) || !feed.pictureMotion || !feed.pictureFit || !feed.cameraKnown)
+            return Fail("the picture camera with depth: running before a missed frame");
+        compose::CollectFill(report);
+        compose::Inputs missing = game.InputsFor(nullptr);
+        missing.motion = live_policy::MotionSource::ePicture;
+        missing.cameraFitFrames = 12;
+        missing.depthMissed = true;
+        compose::ResetHistory(false);
+        if (!game.Present(missing, feed) || feed.sceneDepth || feed.pictureMotion || feed.pictureFit || feed.cameraKnown
+            || !MotionIs(gpu, feed, kWidth, kHeight, 0.0f, "the frame the depth is missing from", unmoved))
+            return Fail("a missed depth frame was solved or kept a camera");
+        compose::ResetHistory(false);
+        if (!game.Present(picturedDeep, feed) || !feed.sceneDepth || !feed.pictureMotion || !feed.pictureFit || !feed.cameraKnown
+            || !DepthIs(gpu, feed, kWidth, kHeight, 0.0f, "the frame after a missed one: depth", FillDepth)
+            || !MotionIs(gpu, feed, kWidth, kHeight, 0.1f, "the frame after a missed one", moved))
+            return Fail("the picture camera did not go on after one missed depth frame");
+        compose::CollectFill(report);
+        compose::ResetHistory(false);
+        if (!game.Present(missing, feed) || feed.pictureMotion) return Fail("a missed depth frame before a second one");
+        compose::ForgetCamera();
+        missing.depthMissed = false;
+        if (!game.Present(missing, feed) || !feed.pictureMotion || feed.cameraKnown || feed.pictureFit
+            || !MotionIs(gpu, feed, kWidth, kHeight, 0.1f, "a second frame without depth", moved))
+            return Fail("a second missed depth frame kept the camera of the frames before");
+        compose::CollectFill(report);
+        picturedDeep.cameraFitFrames = 0;
+
         // Beside a velocity texture the audit is still learning from (the feed's state while a game's vectors are
         // unproven): the audit's sums come back as before, and the motion written is the picture camera's.
         compose::Inputs learning = game.InputsFor(&scene);
@@ -1823,6 +2180,147 @@ int Checks(Game& game)
         if (counted != 1 || report.picture != 1 || report.fitted != 1 || report.used != 1 || !report.carried
             || report.filled + report.carried != every || !inside || stayed * 10 < inside * 8)
             return Fail("the picture camera around a standing figure: its counts");
+
+        // The picture's layers (flat2d.1). A picture that moves as one is the camera's as before, and no layer is found.
+        compose::Inputs layeredPicture = pictured;
+        layeredPicture.light = true;
+        layeredPicture.layers = true;
+        game.picture = Picture::eMoving;
+        if (!game.Present(layeredPicture, feed)) return Fail("the layers' first frame");
+        compose::CollectFill(report);
+        report = compose::FillReport{};
+        if (!game.Present(layeredPicture, feed) || !feed.pictureMotion
+            || !MotionIs(gpu, feed, kWidth, kHeight, 0.1f, "the layers of a picture that moves as one", moved))
+            return Fail("a picture that moves as one with the layers asked for");
+        counted = compose::CollectFill(report);
+        ShowFill("layers, one motion", report);
+        std::printf("layers, one motion: frames %u, found %llu, texels %llu\n", report.layered,
+            static_cast<unsigned long long>(report.layers), static_cast<unsigned long long>(report.layerTexels));
+        if (counted != 1 || report.layered != 1 || report.layers || report.layerTexels || report.filled != every)
+            return Fail("a picture that moves as one: its counts");
+        // Three bands at three speeds: each gets its own, where one camera could be right for one of them.
+        game.picture = Picture::eBands;
+        if (!game.Present(layeredPicture, feed)) return Fail("the bands' first frame");
+        compose::CollectFill(report);
+        report = compose::FillReport{};
+        if (!game.Present(layeredPicture, feed) || !feed.pictureMotion || !BandsAre(gpu, feed))
+            return Fail("the layers of a 2D game");
+        counted = compose::CollectFill(report);
+        ShowFill("layers, three bands", report);
+        std::printf("layers, three bands: frames %u, found %llu, texels %llu\n", report.layered,
+            static_cast<unsigned long long>(report.layers), static_cast<unsigned long long>(report.layerTexels));
+        if (counted != 1 || report.layered != 1 || report.layers < 2 || report.layers > 6 || report.layerTexels * 10 < every * 6
+            || report.layerTexels * 10 > every * 7)
+            return Fail("the layers of a 2D game: their counts");
+        // The blocks lie differently against the tiles on every frame (flat2d.2: a third of them gave the average of two
+        // bands to a strip at the picture's side).
+        for (int more = 0; more < 6; ++more)
+            if (!game.Present(layeredPicture, feed) || !BandsAre(gpu, feed)) return Fail("the layers of a 2D game, a later frame");
+        // The same game keeping a depth target bound that it never writes to: measured, found to hold one value, and with
+        // that said (Inputs::depthEmpty) composed as if there were none.
+        live::SceneCapture cleared = deep;
+        cleared.depth = game.emptyDepth.texture.Get();
+        cleared.depthRead = DXGI_FORMAT_R32_FLOAT;
+        cleared.depthWidth = kWidth;
+        cleared.depthHeight = kHeight;
+        cleared.depthFresh = cleared.reversedKnown = cleared.reversed = true;
+        cleared.depthKey = 0x2D;
+        compose::Inputs hollow = layeredPicture;
+        hollow.scene = &cleared;
+        hollow.orient = true;
+        hollow.depthEmpty = true;
+        live_policy::AuditPair contents[8]{};
+        compose::Collect(contents, 8);
+        if (!game.Present(hollow, feed) || feed.sceneDepth || !feed.pictureMotion || !BandsAre(gpu, feed)
+            || !DepthIs(gpu, feed, kWidth, kHeight, 0.0f, "an empty depth target: depth", Flat{0.0f}))
+            return Fail("a 2D game with a depth target it never writes to");
+        if (compose::Collect(contents, 8) != 1 || contents[0].depthKey != 0x2D || contents[0].depthPoints != kSamples
+            || contents[0].depthVaried)
+            return Fail("an empty depth target's measurement");
+        // A camera read at the draws into such a target is not the scene's (Vampire Survivors, 22 Dec: it stood still on
+        // every frame, and the whole picture was told that nothing moved).
+        cleared.gameCameraKnown = true;
+        cleared.gameCamera[0] = cleared.gameCamera[5] = 1.0f;
+        hollow.gameCamera = true;
+        if (!game.Present(hollow, feed) || !feed.pictureMotion || !BandsAre(gpu, feed))
+            return Fail("a still camera read at draws into an empty depth target");
+        compose::Collect(contents, 8);
+        compose::CollectFill(report);
+
+        // What stays put on the screen, kept from frame to frame (staymask.1): a flat panel over the moving picture, with
+        // the game's own camera and no vectors. Three frames one way, three back: every edge of the panel keeps its zero
+        // on the last, though that frame's picture tells of two of them alone; the camera is judged without them; and
+        // the world around gets the camera's motion. With the light check off nothing is held back.
+        game.picture = Picture::ePanel;
+        live::SceneCapture steered = deep;
+        steered.gameCameraKnown = true;
+        compose::Inputs picturedPanel = game.InputsFor(&steered);
+        picturedPanel.motion = live_policy::MotionSource::ePicture;
+        picturedPanel.gameCamera = true;
+        picturedPanel.light = true;
+        const auto steer = [&](bool back) {
+            const float way = back ? 1.0f : -1.0f;   // the vectors run from this frame's place to the last one's
+            const float steering[11] = {1.0f, 0.0f, 0.0f, way * 2.0f * float(game.moveX) / float(kWidth), 0.0f, 1.0f, 0.0f,
+                way * -2.0f * float(game.moveY) / float(kHeight), 0.0f, 0.0f, 0.0f};
+            std::memcpy(steered.gameCamera, steering, sizeof(steering));
+            if (back) game.frame -= 2;   // Present paints this frame and counts on: the picture before the last one
+            report = compose::FillReport{};
+            return game.Present(picturedPanel, feed) && feed.pictureMotion;
+        };
+        compose::ResetHistory();   // the marks of the standing figure's frames go with it
+        if (!steer(false)) return Fail("the panel's first frame");
+        compose::CollectFill(report);
+        if (report.judged || report.carried) return Fail("the panel's first frame has nothing to be judged against");
+        uint64_t places = 0;
+        for (int step = 0; step < 6; ++step)
+        {
+            if (!steer(step >= 3)) return Fail("the panel's frames");
+            counted = compose::CollectFill(report);
+            ShowFill("panel", report);
+            if (counted != 1 || report.game != 1 || report.judged != 1 || report.filled + report.carried != every
+                || report.stayed > report.carried)
+                return Fail("the panel: its counts");
+            if (!step) places = report.judgePoints;
+        }
+        uint64_t edge = 0, kept = 0;
+        if (!PanelIs(gpu, feed, edge, kept)) return Fail("the panel: the world around it, or a vector that is neither");
+        std::printf("panel: the texels of its left and lower edges %llu, left at zero %llu\n",
+            static_cast<unsigned long long>(edge), static_cast<unsigned long long>(kept));
+        if (!edge || kept * 100 < edge * 85) return Fail("the panel: the edges only earlier frames could tell");
+        if (!report.stayed || report.judgePoints >= places || !(report.moved * 4 < report.still))
+            return Fail("the panel: the camera is judged by what does not stay put");
+        picturedPanel.light = false;
+        if (!steer(true) || !MotionIs(gpu, feed, kWidth, kHeight, 0.1f, "the panel, light check off", Everywhere{-kVectorX, -kVectorY}))
+            return Fail("the panel with the light check switched off");
+        counted = compose::CollectFill(report);
+        if (counted != 1 || report.carried || report.stayed || report.filled != every)
+            return Fail("the panel with the light check switched off: its counts");
+
+        // The same with the camera turning slowly, a pixel a frame, half a texel of the luma: text under it changed its
+        // mind every frame as well (Krypta FM's subtitles). The left edge keeps its zero on the way back, and the marks
+        // stay on the panel: the picture's own edges, resampled at half a texel, do not collect them.
+        game.moveX = 1;
+        game.moveY = 0;
+        picturedPanel.light = true;
+        compose::ResetHistory();
+        if (!steer(false)) return Fail("the slow panel's first frame");
+        compose::CollectFill(report);
+        for (int step = 0; step < 6; ++step)
+        {
+            if (!steer(step >= 3)) return Fail("the slow panel's frames");
+            counted = compose::CollectFill(report);
+            ShowFill("slow panel", report);
+            if (counted != 1 || report.game != 1 || report.judged != 1) return Fail("the slow panel: its counts");
+        }
+        if (!PanelEdge(gpu, feed, edge, kept)) return Fail("the slow panel: the motion could not be read back");
+        std::printf("slow panel: the texels of its left edge %llu, left at zero %llu, marked in all %llu\n",
+            static_cast<unsigned long long>(edge), static_cast<unsigned long long>(kept),
+            static_cast<unsigned long long>(report.stayed));
+        if (!edge || kept * 100 < edge * 85) return Fail("the slow panel: the edge only earlier frames could tell");
+        constexpr uint64_t kPanelRing = uint64_t(kPanelRight - kPanelLeft + 8) * (kPanelBottom - kPanelTop + 8);
+        if (!report.stayed || report.stayed > kPanelRing) return Fail("the slow panel: marks beyond the panel");
+        game.moveX = kMoveX;
+        game.moveY = kMoveY;
 
         // Asked for without an image: nothing to measure, zero vectors, and the frame is composed all the same.
         compose::Inputs blindPicture = pictured;
@@ -2000,6 +2498,55 @@ bool ScreenLayers(Gpu& gpu)
     return true;
 }
 
+// flat2d.1, Pair::standing: of what is drawn over the scene, the panel that stands still is the interface, and the
+// character that walks past above it is not. Before the panel has stood for half a second everything stays in the picture.
+bool StandingLayers(Gpu& gpu)
+{
+    using scene_feed::layers::Detector;
+    Detector probe;
+    for (unsigned mode = 0; mode < 2; ++mode) {
+        constexpr UINT w = 384, h = 216;
+        Source world, final;
+        if (!MakeSource(gpu,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_PRESENT,final)
+            || !MakeSource(gpu,w,h,DXGI_FORMAT_R8G8B8A8_UNORM,D3D12_RESOURCE_FLAG_NONE,kRead,world)) return false;
+        const Detector::Pair pair{final.texture.Get(),world.texture.Get(),world.rest,mode == 1,true};
+        for (uint32_t frame = 1; frame <= 45; ++frame) {
+            const uint8_t scene = (frame & 1) ? 45 : 148;
+            const auto panel = [](UINT x,UINT y) { return x >= 297 && y >= 156; };
+            const auto walker = [frame](UINT x,UINT y) { return x >= 2*frame && x < 2*frame+40 && y >= 40 && y < 80; };
+            for (UINT y = 0; y < h; ++y) for (UINT x = 0; x < w; ++x) for (UINT c = 0; c < 4; ++c) {
+                world.Row(y)[4*x+c] = c == 3 ? 255 : scene;
+                final.Row(y)[4*x+c] = c == 3 ? 255 : panel(x,y) ? 230 : walker(x,y) ? 200 : scene;
+            }
+            if (!gpu.Begin()) return false;
+            Upload(gpu.list.Get(),world);
+            Upload(gpu.list.Get(),final);
+            const UINT slot = frame % 3;
+            ID3D12Resource* kept = probe.Record(gpu.device.Get(),gpu.list.Get(),slot,frame,gpu.value,pair);
+            if (kept && pair.restore) probe.Restore(gpu.list.Get(),pair,kept);
+            if (!gpu.Finish(false)) return false;
+            probe.Submitted(slot,gpu.value);
+            if (frame != 20 && frame != 45) continue;
+            Texels before, after;
+            if (!kept || !ReadBack(gpu,kept,before) || !ReadBack(gpu,final.texture.Get(),after,final.rest)) return false;
+            for (UINT y = 0; y < h; ++y) for (UINT x = 0; x < w; ++x) {
+                const size_t at = size_t(4)*(y*w+x);
+                const uint8_t shown = panel(x,y) ? 230 : walker(x,y) ? 200 : scene;
+                const uint8_t clean = panel(x,y) && frame == 45 ? scene : shown;
+                if (before.bytes[at] != clean || after.bytes[at] != shown) {
+                    std::printf("standing layers mode %u frame %u pixel %u,%u got clean=%u final=%u, expected %u and %u\n",
+                        mode,frame,x,y,before.bytes[at],after.bytes[at],clean,shown);
+                    return false;
+                }
+            }
+        }
+        std::printf("standing layers mode %u: the panel is kept apart, the walking character stays in the picture\n",mode);
+        probe.Reset();
+    }
+    probe.Release();
+    return true;
+}
+
 int Run()
 {
     wchar_t setting[4]{};
@@ -2021,6 +2568,7 @@ int Run()
     if (!game.gpu.CreateObjects()) result = Fail("queue, list and fence");
     else if (!game.Create()) result = Fail("the game's textures");
     else if (!ScreenLayers(game.gpu)) result = Fail("pre-interface comparison or recomposition");
+    else if (!StandingLayers(game.gpu)) result = Fail("the interface told from characters by standing still");
     else result = Checks(game);
     compose::Destroy();
     // Listed whatever the checks said: an error here is often why one of them failed.

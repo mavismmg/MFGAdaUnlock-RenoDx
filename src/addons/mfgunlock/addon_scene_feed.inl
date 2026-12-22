@@ -54,7 +54,10 @@ inline void Startup() {
   };
   callbacks.xefg_is_ours = [] { return Xemfg() || mfgunlock::xmx::generator::Enabled(); };
   callbacks.streamline_folder = [] { return mfgunlock::sllocation::Ours().folder.wstring(); };
-  callbacks.interposer_loaded = &mfgunlock::slmodule::HostLoaded;
+  callbacks.interposer_loaded = [](HMODULE module) {
+    mfgunlock::slmodule::HostLoaded(module);
+    mfgunlock::slexit::Watch(module);
+  };
   callbacks.game_frame = [] {
     if (const auto notify = mfgunlock::slhost::internal::on_game_frame.load(std::memory_order_relaxed)) notify();
   };
@@ -65,6 +68,16 @@ inline void Startup() {
   callbacks.xemfg_cancel = [](uint64_t submission) { mfgunlock::xemfg::native::scene::Cancel(submission); };
   callbacks.xemfg_reversed = &mfgunlock::xemfg::native::scene::Reversed;
   callbacks.upscaler_call = &OnUpscalerCall;
+  callbacks.before_vulkan_chain = [] {
+    if (Xemfg()) mfgunlock::xemfg::native::InstallForScene();
+    else sf::InstallFactoryHooks();
+  };
+  callbacks.prepare_drs = [] {
+    mfgunlock::drsoverride::g_feed_read.store(&sf::OnDrsRead, std::memory_order_release);
+    mfgunlock::drsoverride::TryInstall(true);
+    return mfgunlock::drsoverride::g_hooked.load(std::memory_order_acquire);
+  };
+  callbacks.discover_ngx = &mfgunlock::ngx11::TryInstall;
   sf::Initialize(callbacks);
 }
 // True: the feed serves this process, so Streamline is not hosted for the game's DLSS.
@@ -84,4 +97,15 @@ inline bool OnDevice(reshade::api::device*) { return false; }
 inline bool Seated() { return false; }
 #endif
 }  // namespace scenefeeddrive
+// Now and then, from the game's presents: NGX's DirectX 11 functions, for the DLSS preset (the feed looks by itself).
+void TryInstallNgx11() {
+#if defined(MFGUNLOCK_NATIVE_XEMFG)
+  if (mfgunlock::ngx11::g_installed.load(std::memory_order_acquire) ||
+      g_render_api.load(std::memory_order_relaxed) != DetectedRenderApi::kD3D11 ||
+      mfgunlock::dlsspreset::g_selected.load(std::memory_order_relaxed) == 0 ||
+      GetModuleHandleW(L"_nvngx.dll") == nullptr || !EnsureResident())
+    return;
+  mfgunlock::ngx11::TryInstall();
+#endif
+}
 bool SceneFeedOnDevice(reshade::api::device* device) { return scenefeeddrive::OnDevice(device); }

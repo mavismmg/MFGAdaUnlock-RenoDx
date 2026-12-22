@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <vector>
 
 using namespace scene_feed::d3d12_bindings;
@@ -188,6 +189,55 @@ void TestGroupSizes()
     Put(tokens,4,100u);
     CHECK(!read(shex,tokens).Valid());
     CHECK(groups::Read(nullptr,0).Missing());
+}
+
+// V1.8.1: a program without its reflection, by its own declarations.
+void TestTokens()
+{
+    const auto program = [](std::initializer_list<uint32_t> words) {
+        std::vector<uint8_t> part;
+        for (const uint32_t bits : words) Put(part, part.size(), bits);
+        Put(part, 4, uint32_t(part.size() / 4));
+        return Container(FourCC('S', 'H', 'E', 'X'), part);
+    };
+    const auto op = [](uint32_t opcode, uint32_t length) { return opcode | (length << 24); };
+    // Operands: the register's type at bit 12, how many indices at bit 20.
+    constexpr uint32_t read1 = (7u << 12) | (1u << 20), write1 = (30u << 12) | (1u << 20), constants2 = (8u << 12) | (2u << 20),
+        sampler1 = (6u << 12) | (1u << 20);
+    ShaderRegisters found[8];
+    uint32_t count = 0;
+    const auto five = program({0x50050u, 0u,
+        op(106, 1),                                     // global flags
+        op(89, 4), constants2, 1u, 24u,                 // b1, 24 vectors
+        op(90, 3), sampler1, 0u,                        // s0
+        op(88, 4), read1, 3u, 0x5555u,                  // t3, a texture
+        op(162, 4), read1, 5u, 16u,                     // t5, structured
+        op(156, 4), write1, 0u, 0x5555u,                // u0
+        op(157, 3), write1, 2u,                         // u2, raw
+        op(155, 4), 8u, 8u, 1u,                         // the thread group
+        op(54, 5), 0u, 0u, 0u, 0u,                      // an instruction ends them
+        op(88, 4), read1, 9u, 0u});
+    CHECK(ReadShader(five.data(), five.size(), found, 8, count) && count == 5);
+    CHECK(Same(found[0], Register::eConstants, 0, 1, 1) && Same(found[1], Register::eRead, 0, 3, 3));
+    CHECK(Same(found[2], Register::eRead, 0, 5, 5) && Same(found[3], Register::eWrite, 0, 0, 0) && Same(found[4], Register::eWrite, 0, 2, 2));
+    CHECK(!ReadShader(five.data(), five.size(), found, 4, count) && count == 0);
+    // Shader model 5.1: identifier, first and last register, and the space last.
+    constexpr uint32_t read3 = (7u << 12) | (3u << 20), write3 = (30u << 12) | (3u << 20), constants3 = (8u << 12) | (3u << 20);
+    const auto spaced = program({0x50051u, 0u,
+        op(89, 7), constants3, 0u, 2u, 2u, 24u, 1u,
+        op(88, 7), read3, 0u, 4u, UINT32_MAX, 0x5555u, 3u,
+        op(157, 6), write3, 0u, 1u, 1u, 2u,
+        op(62, 1)});
+    CHECK(ReadShader(spaced.data(), spaced.size(), found, 8, count) && count == 3);
+    CHECK(Same(found[0], Register::eConstants, 1, 2, 2) && Same(found[1], Register::eRead, 3, 4, UINT32_MAX)
+        && Same(found[2], Register::eWrite, 2, 1, 1));
+    // An index that is no immediate, a declaration longer than the program, and another shader model.
+    const auto relative = program({0x50050u, 0u, op(88, 4), read1 | (1u << 22), 3u, 0u});
+    CHECK(!ReadShader(relative.data(), relative.size(), found, 8, count) && count == 0);
+    const auto cut = program({0x50050u, 0u, op(88, 40), read1, 3u, 0u});
+    CHECK(!ReadShader(cut.data(), cut.size(), found, 8, count));
+    const auto newer = program({0x50060u, 0u, op(88, 4), read1, 3u, 0u});
+    CHECK(!ReadShader(newer.data(), newer.size(), found, 8, count));
 }
 
 void TestPsv()
@@ -371,6 +421,7 @@ int main()
     TestStream();
     TestGroupSizes();
     TestPsv();
+    TestTokens();
     TestRdef();
     TestRootLayout();
     if (gFailures)

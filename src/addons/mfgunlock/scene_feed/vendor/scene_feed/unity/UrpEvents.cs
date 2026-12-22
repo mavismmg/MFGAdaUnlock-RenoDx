@@ -3,8 +3,10 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using UnityEngine;
 using UnityEngine.Rendering;
+using UnityEngine.Rendering.RenderGraphModule;
 using UnityEngine.Rendering.Universal;
 using Object = UnityEngine.Object;
 
@@ -24,11 +26,38 @@ namespace SceneFeed
             public override void Execute(ScriptableRenderContext context, ref RenderingData data) {}
         }
 
-        Input input;
+        // The same for Unity 6's render graph. A pass without RecordRenderGraph is warned about in the player's log every
+        // frame. Older versions of URP have other types in that place: this class is only touched where GraphPasses says so.
+        sealed class GraphInput : ScriptableRenderPass
+        {
+            public GraphInput()
+            {
+                renderPassEvent = RenderPassEvent.BeforeRenderingPostProcessing;
+                ConfigureInput(ScriptableRenderPassInput.Motion);
+            }
+            public override void Execute(ScriptableRenderContext context, ref RenderingData data) {}
+            public override void RecordRenderGraph(RenderGraph graph, ContextContainer frame) {}
+        }
+        static bool GraphPasses()
+        {
+            foreach (MethodInfo method in typeof(ScriptableRenderPass).GetMethods(
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.DeclaredOnly))
+            {
+                if (method.Name != "RecordRenderGraph" || !method.IsVirtual) continue;
+                ParameterInfo[] takes = method.GetParameters();
+                if (takes.Length == 2 && takes[0].ParameterType.FullName == "UnityEngine.Rendering.RenderGraphModule.RenderGraph"
+                    && takes[1].ParameterType.FullName == "UnityEngine.Rendering.ContextContainer") return true;
+            }
+            return false;
+        }
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static ScriptableRenderPass NewGraphInput() { return new GraphInput(); }
+
+        ScriptableRenderPass input;
         Camera owner;
         bool drawing, active;
         public bool Queued { get; private set; }
-        public override void Create() { input = new Input(); }
+        public override void Create() { input = GraphPasses() ? NewGraphInput() : new Input(); }
 
         void Begin(ScriptableRenderContext context, Camera camera)
         {
@@ -83,11 +112,34 @@ namespace SceneFeed
                 && (objects == null || (objects.FieldType == typeof(Material) && (objects.GetValue(pass) as Material)));
         }
 
+        // A game need not tag its camera (How To Fish has no Camera.main): then the only camera that fills the window with a
+        // base renderer. Two of them are no answer. In a method of its own, for a player whose build stripped allCameras.
+        static Camera OnlyCamera()
+        {
+            Camera only = null;
+            foreach (Camera camera in Camera.allCameras)
+            {
+                if (!NativeCanvases.FullScreen(camera)) continue;
+                var data = camera.GetComponent(typeof(UniversalAdditionalCameraData)) as UniversalAdditionalCameraData;
+                if (!data || data.renderType != CameraRenderType.Base) continue;
+                if (only) return null;
+                only = camera;
+            }
+            return only;
+        }
+        static Camera Owner()
+        {
+            Camera main = Camera.main;
+            if (main) return main;
+            try { return OnlyCamera(); }
+            catch { return null; }
+        }
+
         public static int Update(bool enable)
         {
             try
             {
-                Camera camera = enable ? Camera.main : null;
+                Camera camera = enable ? Owner() : null;
                 UniversalAdditionalCameraData data = camera && camera.isActiveAndEnabled && !camera.targetTexture
                     ? camera.GetComponent(typeof(UniversalAdditionalCameraData)) as UniversalAdditionalCameraData : null;
                 ScriptableRenderer renderer = data && data.renderType == CameraRenderType.Base ? data.scriptableRenderer : null;
@@ -134,7 +186,7 @@ namespace SceneFeed
         static readonly List<Lease> leases = new List<Lease>();
         const int Limit = 128;
 
-        static bool FullScreen(Camera camera)
+        internal static bool FullScreen(Camera camera)
         {
             if (!camera || !camera.isActiveAndEnabled || camera.targetTexture ||
                 camera.cameraType != CameraType.Game || camera.targetDisplay != 0) return false;
@@ -195,8 +247,53 @@ namespace SceneFeed
         }
     }
 
+    // URP's own temporal anti-aliasing is a setting of each camera. DLSS takes its place on the finished picture, so while
+    // DLSS runs the cameras drawn to the screen that have it go without, and with it goes the sub-pixel offset URP gives
+    // them. Nothing else of theirs changes; a mode the game picks meanwhile is the game's.
+    static class CameraTaa
+    {
+        sealed class Lease
+        {
+            public UniversalAdditionalCameraData data;
+            public AntialiasingMode mode;
+        }
+        static readonly List<Lease> leases = new List<Lease>();
+        const int Temporal = 3;    // AntialiasingMode.TemporalAntiAliasing: URP 14 and later, no other mode has the number
+        const int Limit = 32;
+
+        // How many cameras go without it.
+        public static int Update(bool leaveOut)
+        {
+            for (int i = leases.Count - 1; i >= 0; --i)
+            {
+                Lease item = leases[i];
+                if (item.data && leaveOut && item.data.antialiasing == AntialiasingMode.None) continue;
+                if (item.data && !leaveOut && item.data.antialiasing == AntialiasingMode.None) item.data.antialiasing = item.mode;
+                leases.RemoveAt(i);
+            }
+            if (!leaveOut) return 0;
+            foreach (Camera camera in Camera.allCameras)
+            {
+                if (!camera || !camera.isActiveAndEnabled || camera.targetTexture || camera.cameraType != CameraType.Game
+                    || camera.targetDisplay != 0 || leases.Count >= Limit) continue;
+                var data = camera.GetComponent(typeof(UniversalAdditionalCameraData)) as UniversalAdditionalCameraData;
+                if (!data || (int)data.antialiasing != Temporal) continue;
+                leases.Add(new Lease { data = data, mode = data.antialiasing });
+                data.antialiasing = AntialiasingMode.None;
+            }
+            return leases.Count;
+        }
+    }
+
     public static class UrpEvents
     {
+        // Cameras whose temporal anti-aliasing is left out; -1: it failed (a stripped or unknown URP).
+        public static int TemporalAa(int leaveOut)
+        {
+            try { return CameraTaa.Update(leaveOut != 0); }
+            catch { return -1; }
+        }
+
         public static int Reconcile(int vectors, int scaled)
         {
             int result;

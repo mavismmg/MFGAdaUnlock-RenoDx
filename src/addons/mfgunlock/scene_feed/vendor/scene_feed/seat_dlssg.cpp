@@ -22,6 +22,8 @@
 //                      input and output tags; DLSS options; slEvaluateFeature into the feed's list
 //   BeforePresent      common constants and tags (unless Evaluate sent them), or no tags; DLSS-G options;
 //                      render-submit end, present start
+// A latency tool's ping (pclping.1, latency_ping.h) is answered on the frame that picked it up, right after its
+// simulation start or before its render-submit end.
 // Every marker also goes to the latency monitor (seatlatency.1): the menu's Latency row runs from this simulation start
 // to the flip of the first output carrying the frame.
 // DLSS-G is asked on once eight frames in a row carried tags and off for every frame without them, before a resize
@@ -45,8 +47,12 @@
 #include "../../feed_host.hpp"
 #include "scene_feed/seat_dlssg.h"
 #include "scene_feed/driver_cache_policy.h"
+#include "scene_feed/latency_ping.h"
 #include "scene_feed/live_policy.h"
+#include "scene_feed/model_copies.h"
+#include "scene_feed/model_override_policy.h"
 #include "ampere_provider_arch.h"
+#include "dlssg_preset.h"
 #include "dlssg_provider_policy.h"
 #include "latency_probe.h"
 #include "latency_probe_ring.h"
@@ -321,6 +327,10 @@ std::atomic<uint32_t> gMaxGenerated{0};
 std::atomic<uint64_t> gTagged{0};
 // The frame still owes its simulation-end and render-submit-start markers (FirstSubmit's test, without the lock).
 std::atomic<bool> gSubmitPending{true};
+latency_ping::Tracker gPing;               // pclping.1: the frame that answers a latency tool's ping
+// pclping.1: Streamline's ping message reached the game's window (overlay_platform.h WatchMessage), on its thread. No
+// lock: the presenting thread holds the frame's through Reflex's sleep.
+void PingSeen() noexcept { gPing.Seen(GetCurrentThreadId()); }
 std::atomic<int32_t> gApiError{0};         // from Streamline's present thread
 // DLSS Super Resolution. gDlssWhy is a literal or gDlssWhyText, which is written once before it is pointed at.
 std::atomic<bool> gDlssReady{false};
@@ -625,6 +635,9 @@ bool SeatQueue(ID3D12Device* self, const D3D12_COMMAND_QUEUE_DESC* desc, const I
     return SUCCEEDED(CreateThroughProxy(*desc, creator, native)) && *native;
 }
 
+// MFG Unlock (seat_dlssg.h, PresentQueues).
+thread_local PresentQueues* tPresentQueues = nullptr;
+
 // The game gets the native queue, as the interface it asked for. False (it asked for something a queue is not):
 // the seat's queue is given up and the creation goes the ordinary way.
 bool HandOver(ID3D12CommandQueue* native, REFIID riid, void** out) noexcept
@@ -640,6 +653,8 @@ template <int Index>
 HRESULT STDMETHODCALLTYPE HookCreateQueue(ID3D12Device* self, const D3D12_COMMAND_QUEUE_DESC* desc, REFIID riid, void** out)
 {
     ID3D12CommandQueue* native = nullptr;
+    if (out && PresentQueues::Create(self, desc, &native) && HandOver(native, riid, out)) return S_OK;
+    native = nullptr;
     if (SeatQueue(self, desc, nullptr, out, _ReturnAddress(), &native) && HandOver(native, riid, out)) return S_OK;
     return reinterpret_cast<CreateQueueFn>(gQueueHooks[Index].original)(self, desc, riid, out);
 }
@@ -649,6 +664,8 @@ HRESULT STDMETHODCALLTYPE HookCreateQueue1(ID3D12Device9* self, const D3D12_COMM
     void** out)
 {
     ID3D12CommandQueue* native = nullptr;
+    if (out && PresentQueues::Create(self, desc, &native) && HandOver(native, riid, out)) return S_OK;
+    native = nullptr;
     if (SeatQueue(self, desc, &creator, out, _ReturnAddress(), &native) && HandOver(native, riid, out)) return S_OK;
     return reinterpret_cast<CreateQueue1Fn>(gQueue1Hooks[Index].original)(self, desc, creator, riid, out);
 }
@@ -1176,9 +1193,147 @@ driver_cache::Plan ThePlan() noexcept
     } catch (...) { folder = {}; }
     const DriverCache& cache = TheDriverCache();
     driver_cache::Plan plan = driver_cache::Choose(folder, cache.offer, DriverFilesWanted(), cache.driver);
-    // The test switch hides downloaded models, so the updater would only find the one it hides (alpha.43).
-    if (NgxCacheOff()) plan.downloadDlss = false;
+    // The test switch hides downloaded models, so the updater would only find the one it hides (alpha.43), and NGX is
+    // not to be sent to them either.
+    if (NgxCacheOff()) plan.downloadDlss = plan.askDlss = plan.askDlssg = false;
     return plan;
+}
+
+// ---------------------------------------------------------------- the cached models, for NGX (V1.8.1)
+// NGX takes them only with the NVIDIA app's DLSS override on (model_override_policy.h). While one of these lives, that
+// setting reads "on" to the NGX core for the models the plan names; the reads are counted and logged at its end, since
+// they come from inside NGX's own start. The hook is the one the preset choices use, placed here before slInit. Outside
+// it, DLSS-G alone is answered for a game that starts NGX itself (AnswerModelOverride).
+struct OverrideReads
+{
+    std::atomic<uint32_t> reads{0}, answered{0};
+    std::atomic<int32_t> result{0};
+    std::atomic<uint32_t> value{0};
+};
+OverrideReads gDlssOverride, gDlssgOverride;
+std::atomic<uint32_t> gOverrideModels{0};
+// Outside the seat's start: whether DLSS-G is answered for a game's own NGX start (AnswerModelOverride).
+std::atomic<bool (*)() noexcept> gGameModel{nullptr};
+
+int32_t AnswerOverrideRead(uint32_t id, int32_t result, dlssg_preset::Setting* setting, bool writable,
+    HMODULE caller) noexcept
+{
+    const uint32_t model = model_override::ModelOf(id);
+    const bool starting = (gOverrideModels.load(std::memory_order_acquire) & model) != 0;
+    if ((!starting && model != model_override::kDlssg) || !setting || !writable || !caller) return result;
+    wchar_t path[1024]{};
+    const DWORD length = GetModuleFileNameW(caller, path, DWORD(std::size(path)));
+    if (!length || length >= std::size(path) || !model_override::NgxCore({path, length})) return result;
+    if (!starting) {
+        const auto game = gGameModel.load(std::memory_order_acquire);
+        if (!game || !game()) return result;
+    }
+    uint32_t value = 0;
+    model_override::DriverValue(id, result, *setting, value);
+    const bool answered = model_override::AnswerOn(id, result, *setting);
+    if (starting) {   // counted for the report at the end of the start
+        OverrideReads& seen = model == model_override::kDlss ? gDlssOverride : gDlssgOverride;
+        seen.result.store(result, std::memory_order_relaxed);
+        seen.value.store(value, std::memory_order_relaxed);
+        seen.reads.fetch_add(1, std::memory_order_relaxed);
+        if (answered) seen.answered.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        static std::atomic<bool> told{false};
+        if (!told.exchange(true))
+            Log(L"cached DLSS-G model: NGX read the NVIDIA app's DLSS override outside the seat's start, for the game's own "
+                L"DLSS: %ls (the driver: result %d, value %u); NVIDIA's settings are unchanged",
+                answered ? L"answered on" : L"left as it is", result, value);
+    }
+    return answered ? dlssg_preset::kOk : result;
+}
+
+// Both settings, one filter. False: no room in the hook's table.
+bool RegisterOverrideFilter() noexcept
+{
+    return dlssg_preset::SetSettingFilter(model_override::kDlssSetting, &AnswerOverrideRead)
+        && dlssg_preset::SetSettingFilter(model_override::kDlssgSetting, &AnswerOverrideRead);
+}
+
+// The read hook itself, before NGX reads. RTX 30/20: their own route answers the DLSS-G preset key, never this hook
+// (InstallDlssSrDrsHook says the same once the device has picked the family, which is after slInit).
+bool PlaceOverrideHook() noexcept
+{
+    const auto hardware = ampere_provider_arch::Read();
+    if (ampere_provider_arch::IsTranslatedRtx(hardware.singleGpuArchitecture, hardware.singleGpuImplementation))
+        dlssg_preset::SetNvapiFrameGenerationReads(false);
+    return dlssg_preset::Prepare();
+}
+
+class CachedModels
+{
+public:
+    explicit CachedModels(const driver_cache::Plan& plan) noexcept
+        : models_((plan.askDlss ? model_override::kDlss : 0u) | (plan.askDlssg ? model_override::kDlssg : 0u))
+    {
+        if (!models_) return;
+        const bool filtered = RegisterOverrideFilter();   // in place since startup; this says whether it found room
+        const bool hooked = PlaceOverrideHook();
+        if (!filtered || !hooked)
+            Log(L"cached models: the NVIDIA app's DLSS override cannot be answered for NGX (filter %d, hook %d, failure %u); "
+                L"NGX takes them only if it is on", filtered, hooked, dlssg_preset::ReadSnapshot(nullptr).failure);
+        readable_ = filtered && hooked;
+        gOverrideModels.store(models_, std::memory_order_release);
+    }
+    ~CachedModels()
+    {
+        if (!models_) return;
+        gOverrideModels.store(0, std::memory_order_release);
+        Report(L"DLSS-G", model_override::kDlssg, gDlssgOverride);
+        Report(L"DLSS", model_override::kDlss, gDlssOverride);
+    }
+    CachedModels(const CachedModels&) = delete;
+    CachedModels& operator=(const CachedModels&) = delete;
+    // The hook was in place, so NGX's reads were all counted.
+    bool Readable() const noexcept { return readable_; }
+
+private:
+    void Report(const wchar_t* name, uint32_t model, const OverrideReads& seen) const noexcept
+    {
+        if (!(models_ & model)) return;
+        Log(L"cached %ls model: NGX read the NVIDIA app's DLSS override %u times, answered on %u times (the driver's last "
+            L"answer: result %d, value %u); NVIDIA's settings are unchanged", name, seen.reads.load(std::memory_order_relaxed),
+            seen.answered.load(std::memory_order_relaxed), seen.result.load(std::memory_order_relaxed),
+            seen.value.load(std::memory_order_relaxed));
+    }
+    const uint32_t models_;
+    bool readable_ = false;
+};
+
+// ---------------------------------------------------------------- copies of the models, for older drivers (olddriver.1)
+// The folders NGX is sent to besides the seat's: DLSS-G's and DLSS's, "" for none. Written once, by the start.
+std::wstring gModelFolders[2];
+
+bool OfferCopy(size_t index, const std::wstring& source, const wchar_t* name) noexcept
+{
+    using model_copies::Copy;
+    try {
+        std::wstring folder = model_copies::Root();
+        if (folder.empty() || source.empty()) return false;
+        folder += index ? L"\\dlss" : L"\\dlssg";
+        const ULONGLONG begun = GetTickCount64();
+        DWORD error = 0;
+        const Copy copy = model_copies::Keep(source, folder, name, error);
+        Log(L"older driver: NGX gets %ls from %ls, %ls (error %lu, %llu ms, from %ls)", name, folder.c_str(),
+            copy == Copy::eCurrent ? L"there already" : copy == Copy::eMade ? L"copied now"
+                : copy == Copy::eOlder ? L"an earlier copy" : L"which could not be made", error,
+            static_cast<unsigned long long>(GetTickCount64() - begun), source.c_str());
+        if (copy == Copy::eFailed) return false;
+        gModelFolders[index] = std::move(folder);
+        return true;
+    } catch (...) { return false; }
+}
+
+// A model NGX loaded from its copy.
+bool InModelFolder(HMODULE library, size_t index) noexcept
+{
+    wchar_t path[1024]{};
+    const DWORD length = GetModuleFileNameW(library, path, DWORD(std::size(path)));
+    return length && length < std::size(path) && live_policy::DirectlyIn(path, gModelFolders[index].c_str());
 }
 
 // What is in the folder, and what the driver cache offers. The interposer checks its plug-ins' signatures itself, and
@@ -1355,8 +1510,8 @@ bool StartLocked(ID3D12Device* device, bool gameDevice) noexcept
     // nothing, newest first, the build for this GPU) ahead of anything in the folder; downloads stay allowed so NGX
     // keeps the cache current. With [SceneFeed] DriverFiles=0 no OTA flag is set and the folder is used as before.
     // No log file: warnings and errors come to the mod's log.
-    static const wchar_t* pluginPaths[1];
-    pluginPaths[0] = paths.folder;
+    static const wchar_t* pluginPaths[3];
+    uint32_t pathCount = 0;
     // DLSS Super Resolution last, and only counted in when its plug-in and model are there (the plan says where).
     static const sl::Feature features[] = { sl::kFeatureDLSS_G, sl::kFeatureReflex, sl::kFeaturePCL, sl::kFeatureDLSS };
     const driver_cache::Plan plan = ThePlan();
@@ -1379,11 +1534,19 @@ bool StartLocked(ID3D12Device* device, bool gameDevice) noexcept
         Log(L"TEST [SceneFeed] NgxCacheOff=1: __NGX_DISABLE_UPDATER=1 %ls for this process before slInit",
             set ? L"set" : L"could not be set");
     }
+    // olddriver.1: an older NGX core gets copies of the models the folder lacks. Streamline gives NGX all of these folders,
+    // but asks it what DLSS-G needs with the last one alone (or the first with plug-ins), so DLSS-G's goes last.
+    const DriverCache& cache = TheDriverCache();
+    const driver_cache::Copies copies = driver_cache::CopiesFor(plan, cache.driverVersion);
+    if (copies.dlss && OfferCopy(1, cache.dlssModel, kDlssFiles[1])) pluginPaths[pathCount++] = gModelFolders[1].c_str();
+    pluginPaths[pathCount++] = paths.folder;
+    if (copies.dlssg && OfferCopy(0, cache.dlssgModel.empty() ? cache.driverDlssg : cache.dlssgModel, kFiles[5]))
+        pluginPaths[pathCount++] = gModelFolders[0].c_str();
     sl::Preferences preferences{};
     preferences.showConsole = false;
     preferences.logLevel = sl::LogLevel::eDefault;
     preferences.pathsToPlugins = pluginPaths;
-    preferences.numPathsToPlugins = 1;
+    preferences.numPathsToPlugins = pathCount;
     preferences.pathToLogsAndData = nullptr;
     preferences.logMessageCallback = &OnStreamlineLog;
     preferences.flags = sl::PreferenceFlags::eDisableCLStateTracking | sl::PreferenceFlags::eUseManualHooking
@@ -1397,6 +1560,20 @@ bool StartLocked(ID3D12Device* device, bool gameDevice) noexcept
     preferences.engineVersion = kEngineVersion;
     preferences.projectId = kProjectId;
     preferences.renderAPI = sl::RenderAPI::eD3D12;
+    // NGX picks its models inside slInit and slSetD3DDevice: the cached ones are open to it until this start is over.
+    const CachedModels cachedModels(plan);
+    // startnote.1: DLSS-G refused. On an older driver for want of a model in the folder, which the menu then says.
+    const auto refused = [&](sl::Result why) noexcept {
+        const uint32_t driver = cache.driverVersion;
+        if ((why == sl::Result::eErrorFeatureNotSupported || why == sl::Result::eErrorNoSupportedAdapterFound)
+            && driver_cache::NeedsModelInFolder(!plan.askDlssg || !gModelFolders[0].empty(), cachedModels.Readable(),
+                gDlssgOverride.reads.load(std::memory_order_relaxed), driver)) {
+            Log(L"driver %u.%02u takes no downloaded DLSS-G model without an nvngx_dlssg.dll in the folder (%u.%02u does)",
+                driver / 100, driver % 100, driver_cache::kModelFromCacheDriver / 100, driver_cache::kModelFromCacheDriver % 100);
+            return Fail("driver_needs_model_0x%x", unsigned(why));
+        }
+        return Fail("dlssg_unsupported_0x%x", unsigned(why));
+    };
     sl::Result result = gApi.init(preferences, sl::kSDKVersion);
     if (result != sl::Result::eOk) {
         Log(L"slInit returned %hs", ResultName(result));
@@ -1408,7 +1585,7 @@ bool StartLocked(ID3D12Device* device, bool gameDevice) noexcept
     result = DlssgSupported(device);
     if (result != sl::Result::eOk) {
         Log(L"DLSS-G is not supported on the device's adapter: %hs", ResultName(result));
-        return Fail("dlssg_unsupported_0x%x", unsigned(result));
+        return refused(result);
     }
 
     result = gApi.setD3DDevice(device);
@@ -1423,7 +1600,7 @@ bool StartLocked(ID3D12Device* device, bool gameDevice) noexcept
     result = DlssgSupported(device);
     if (result != sl::Result::eOk) {
         Log(L"DLSS-G is not supported on the device: %hs", ResultName(result));
-        return Fail("dlssg_unsupported_0x%x", unsigned(result));
+        return refused(result);
     }
     gSupported.store(true, std::memory_order_relaxed);
 
@@ -1483,6 +1660,17 @@ bool StartLocked(ID3D12Device* device, bool gameDevice) noexcept
         return Fail("reflex_options_0x%x", unsigned(result));
     }
 
+    // pclping.1: the message a latency tool's ping comes in as. Without it only the tool's PC latency stays empty.
+    PFun_slPCLGetState* pclGetState = nullptr;
+    sl::PCLState pclState{};
+    pclState.statsWindowMessage = 0;
+    sl::Result pclResult = sl::Result::eOk;
+    if (FeatureFunction(sl::kFeaturePCL, "slPCLGetState", pclGetState, pclResult)) pclResult = pclGetState(pclState);
+    if (pclResult == sl::Result::eOk && pclState.statsWindowMessage)
+        single_overlay::WatchMessage(pclState.statsWindowMessage, &PingSeen);
+    else Log(L"slPCLGetState returned %hs, message %u: latency tools get no PC latency", ResultName(pclResult),
+        pclState.statsWindowMessage);
+
     StartDlss(device, library, dlssFiles, dlssMissing);
 
     gDevice = device;
@@ -1514,6 +1702,17 @@ void Marker(Frame& frame, sl::PCLMarker marker, const char* call) noexcept
     Note(call, gApi.pclSetMarker(marker, *frame.token));
 }
 
+// The ping marker, when this is the frame that picked the message up. The game has no Reflex to send it.
+void AnswerPing(Frame& frame) noexcept
+{
+    if (!frame.token || !gPing.Take(frame.index)) return;
+    Marker(frame, sl::PCLMarker::ePCLatencyPing, "slPCLSetMarker(ePCLatencyPing)");
+    static bool logged = false; // under Frame::mutex
+    if (logged) return;
+    logged = true;
+    Log(L"a latency tool is recording: its pings are answered from frame %u on", frame.index);
+}
+
 // The next frame: its token, the Reflex sleep when it follows a present, and its simulation start.
 void BeginFrame(Frame& frame, bool sleep) noexcept
 {
@@ -1529,6 +1728,8 @@ void BeginFrame(Frame& frame, bool sleep) noexcept
     if (!frame.token) return;
     if (sleep) Note("slReflexSleep", gApi.reflexSleep(*frame.token));
     Marker(frame, sl::PCLMarker::eSimulationStart, "slPCLSetMarker(eSimulationStart)");
+    gPing.FrameBegan(frame.index, GetCurrentThreadId());
+    AnswerPing(frame);
 }
 
 // Simulation end and render-submit start, once per frame. The first frame after a chain was created (or let go) has
@@ -1890,6 +2091,7 @@ void ResetFrames(Frame& frame) noexcept
     frame.tagsSet = false;
     frame.taggedRun = 0;
     gSubmitPending.store(true, std::memory_order_relaxed);
+    gPing.FrameClosed();
 }
 }
 
@@ -1905,9 +2107,10 @@ bool OwnsRuntime(HMODULE module, const wchar_t* name) noexcept
     if (!_wcsicmp(name, kFiles[0])) return module == gInterposer.load(std::memory_order_acquire);
     const bool model = !_wcsicmp(name, kFiles[5]);
     if (!model && _wcsicmp(name, kDlssFiles[1])) return false;
-    if (InFolder(module)) return true;
+    if (InFolder(module) || InModelFolder(module, model ? 0 : 1)) return true;
     // A model NGX chose during our start may be outside the folder. Require the exact observed module and
-    // the selected driver or cache file. A pre-existing model or an unrelated load still keeps the feed out.
+    // the selected driver or cache file. A pre-existing model or an unrelated load is not the seat's; live.cpp then
+    // asks whether it is the game's.
     if (!model || module != gModelAtStart || !DriverFilesWanted()) return false;
     wchar_t path[2048]{};
     const DWORD n = GetModuleFileNameW(module, path, DWORD(std::size(path)));
@@ -1937,6 +2140,25 @@ bool Available(const char*& why) noexcept
         return false;
     }
     return true;
+}
+
+bool ModelFromCache() noexcept
+{
+    if (single_overlay::native::InsideLoader()) return false;
+    const driver_cache::Plan plan = ThePlan();
+    return plan.usable && plan.askDlssg && TheDriverCache().offer.dlssgModel;
+}
+
+void PrepareModelOverride() noexcept
+{
+    if (single_overlay::native::InsideLoader()) return;
+    PlaceOverrideHook();
+}
+
+void AnswerModelOverride(bool (*game)() noexcept) noexcept
+{
+    gGameModel.store(game, std::memory_order_release);
+    RegisterOverrideFilter();
 }
 
 void WatchDevice(ID3D12Device* device, FirstQueue ask) noexcept
@@ -2030,6 +2252,67 @@ IUnknown* CreationQueue(IUnknown* queue) noexcept
     ID3D12CommandQueue* const proxy = ProxyOf(native);
     native->Release();
     return proxy ? static_cast<IUnknown*>(proxy) : queue;
+}
+
+PresentQueues::PresentQueues(IUnknown* gameQueue) noexcept : outer_(tPresentQueues)
+{
+    tPresentQueues = this;
+    ID3D12CommandQueue* queue = nullptr;
+    if (!gameQueue || !Started() || FAILED(gameQueue->QueryInterface(IID_PPV_ARGS(&queue))) || !queue) return;
+    ID3D12Device* device = nullptr;
+    const bool has = SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&device))) && device;
+    queue->Release();
+    if (!has) return;
+    // Only a wrapper over the seat's own device.
+    Microsoft::WRL::ComPtr<ID3D12Device> native;
+    bool hooked = false;
+    if (device != gDevice && single_overlay::native::Unwrap(device, native) && native.Get() == gDevice) {
+        try {
+            hooked = EnsureQueueHooks(gDevice);
+        } catch (...) {
+        }
+    }
+    if (hooked) device_ = device;
+    else device->Release();
+}
+
+PresentQueues::~PresentQueues()
+{
+    tPresentQueues = outer_;
+    for (size_t index = 0; index < count_; ++index) made_[index].wrapped->Release();   // the chain keeps its own
+    if (device_) device_->Release();
+}
+
+IUnknown* PresentQueues::Wrapped(IUnknown* queue) noexcept
+{
+    const PresentQueues* const self = tPresentQueues;
+    if (!self || !self->count_ || !queue) return queue;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> native;
+    if (!single_overlay::native::Unwrap(queue, native) || !native) return queue;
+    for (size_t index = 0; index < self->count_; ++index)
+        if (self->made_[index].native == native.Get()) return self->made_[index].wrapped;
+    return queue;
+}
+
+bool PresentQueues::Create(ID3D12Device* device, const D3D12_COMMAND_QUEUE_DESC* desc, ID3D12CommandQueue** native) noexcept
+{
+    PresentQueues* const self = tPresentQueues;
+    if (!self || !self->device_ || self->creating_ || device != gDevice || !desc || desc->Type != D3D12_COMMAND_LIST_TYPE_DIRECT
+        || self->count_ == std::size(self->made_))
+        return false;
+    ID3D12CommandQueue* wrapped = nullptr;
+    self->creating_ = true;   // the wrapper calls the hooked body
+    const HRESULT created = self->device_->CreateCommandQueue(desc, IID_PPV_ARGS(&wrapped));
+    self->creating_ = false;
+    if (FAILED(created) || !wrapped) return false;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> behind;
+    if (!single_overlay::native::Unwrap(wrapped, behind) || !behind || behind.Get() == wrapped) {
+        wrapped->Release();
+        return false;
+    }
+    self->made_[self->count_++] = {behind.Get(), wrapped};
+    *native = behind.Detach();
+    return true;
 }
 
 bool UpgradeFactory(IDXGIFactory2** factory) noexcept
@@ -2150,8 +2433,10 @@ void BeforePresent(ID3D12GraphicsCommandList* list, const live::FeedFrame* feed)
         const bool on = tagged && frame.taggedRun >= kFramesBeforeOn;
         SetGeneration(frame, on, on ? "tagged_frames" : inputs ? "tags_refused_or_too_few" : "no_inputs");
 
+        AnswerPing(frame);
         Marker(frame, sl::PCLMarker::eRenderSubmitEnd, "slPCLSetMarker(eRenderSubmitEnd)");
         Marker(frame, sl::PCLMarker::ePresentStart, "slPCLSetMarker(ePresentStart)");
+        gPing.FrameClosed();
         frame.presentOpen = true;
     } catch (...) {}
 }

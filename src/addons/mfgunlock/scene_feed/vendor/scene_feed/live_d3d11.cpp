@@ -53,6 +53,9 @@
 // an address that matches one of them is that object. No other pointer of the game's is kept past the call it came in.
 #include "scene_feed/live_d3d11.h"
 #include "scene_feed/census_policy.h"
+#include "scene_feed/creation_policy.h"
+#include "scene_feed/engine_motion.h"
+#include "scene_feed/cost.h"
 #include "scene_feed/live_policy.h"
 #include "scene_feed/scene_graph.h"
 #include "scene_feed/layer_policy.h"
@@ -103,6 +106,8 @@ constexpr uint32_t kMaxDiagnosisLines = 120;
 // SetGameEffects: textures drawn into in one frame that are remembered, images made from the motion vectors in one
 // frame, and the pixel-shader slots a full-screen draw is judged by.
 constexpr uint32_t kEffectTextures = 128, kEffectMade = 32, kEffectReads = 16;
+// SceneQuad: the pixel-shader slots a small draw is judged by, and the views whose answer is remembered for a frame.
+constexpr uint32_t kQuadReads = 16, kSeenViews = 64;
 // A compute pass's outputs looked at (GameEffectDispatch): its first unordered-access views.
 constexpr uint32_t kComputeWrites = 8;
 // The game's compute pass as its hook hands it in, for GameEffectDispatch to run where it takes the pass's place.
@@ -118,6 +123,9 @@ constexpr uint32_t kLogFirstFloats = 64, kLogChanging = 32;
 // from ever seeing 64 frames in a row: alpha.11 attempt 1, on WARP).
 constexpr uint32_t kConstantFloats = kDumpSlots * kDumpFloats, kConstantsInFlight = 8, kConstantsHistory = 256, kJitterFrames = 160;
 constexpr uint64_t kConstantsWaitAge = 5;
+// WatchTone (taatone.1): squares of the frame looked at, their edge in pixels, and frames measured at once.
+constexpr uint32_t kToneColumns = 8, kToneRows = 6, kToneEdge = 8, kToneSamples = 4;
+static_assert(kToneColumns * kToneRows == live_policy::kToneTiles);
 constexpr wchar_t kLogPrefix[] = L"SCENEFEED_LIVE d3d11 ";
 
 // Why something was left out. One bit each: logged the first time, and shown by Describe for the frame it happened in.
@@ -182,20 +190,26 @@ std::atomic<uint32_t> gSkippedDraws{0};
 std::atomic<uint32_t> gWindowDraws{0};
 // Full-screen-shaped draws drawn through the game's own viewport while the scene's were moved (HoldJitter).
 std::atomic<uint64_t> gHeldDraws{0};
+// Draws of the same shape that were the scene's own and moved with it, and of the held ones those that compare depth
+// and were held for the picture they read (State::SceneQuad).
+std::atomic<uint64_t> gSceneQuads{0}, gReadingQuads{0};
 // SetGameEffects. kEffectsWatch: full-screen draws are judged (State::GameEffectDraw) and what the frame draws into is
 // noted; kEffectsBlur, kEffectsTaa: that effect of the game's is left out.
 constexpr uint32_t kEffectsWatch = 1u << 0, kEffectsBlur = 1u << 1, kEffectsTaa = 1u << 2;
 // What became of a game effect's pass, each logged once (State::effectLogged_).
 constexpr uint32_t kEffectLoggedLeft = 1u << 0, kEffectLoggedRefused = 1u << 1, kEffectLoggedWaiting = 1u << 2,
-    kEffectLoggedKept = 1u << 3;
+    kEffectLoggedKept = 1u << 3, kEffectLoggedNoPlace = 1u << 4;
 std::atomic<uint32_t> gEffects{0};
 std::atomic<bool> gOutputBound{false};
 // SetTaaHandler, SetTaaEvent (alpha.29): where Unreal's anti-aliasing pass goes for DLSS to take its place.
 std::atomic<TaaHandler> gTaaHandler{nullptr};
 std::atomic<bool> gTaaEvent{false};
 std::atomic<bool> gRequireTrace{false};
-std::atomic<bool> gSeparateTaaOutput{false};
+std::atomic<bool> gSeparateTaaOutput{false}, gSeparateTaaScaled{false};
 std::atomic<bool> gWatchScale{false};
+std::atomic<engine_motion::Family> gMotionFamily{engine_motion::Family::eNone};   // SetMotionFamily
+std::atomic<CameraOffset> gCameraOffset{nullptr};
+std::atomic<uint64_t> gWholeScreen{0};   // SetWholeParts: the screen's width in the high half, its height in the low; 0 is off
 thread_local int tInside = 0;
 // globalfix.1 (NoteTaaMiss): why this thread's TAA handler did not take the pass, read right after it returns.
 thread_local const char* tTaaMiss = nullptr;
@@ -241,6 +255,13 @@ struct ViewStore
     uint64_t dropped = 0;           // mappings with no room among the pending ones
 };
 ViewStore gViews;
+uint64_t ViewCopies() noexcept
+{
+    AcquireSRWLockShared(&gViews.lock);
+    const uint64_t copies = gViews.writes;
+    ReleaseSRWLockShared(&gViews.lock);
+    return copies;
+}
 std::atomic<uint32_t> gViewSizes[kViewSlots]{};   // byte widths watched; 0 none
 std::atomic<bool> gViewWatch{false};              // any watched: the Map hook has work
 std::atomic<uint32_t> gViewMapped{0};             // pending mappings: the Unmap hook has work
@@ -256,9 +277,29 @@ constexpr uint32_t kCameraSearchFrames = 600;
 constexpr uint32_t kCameraReports = 4, kCameraDumps = 2;
 constexpr uint32_t kCameraDumpBuffers = 6, kCameraDumpFloats = 128;
 std::atomic<uint32_t> gCameraSizes[kCameraSizes]{};
+// passcamera.1: where in its buffer the camera found last sits (floats from the buffer's start; UINT32_MAX none). A write
+// that changes it there ends the run of draws that used it (CameraChanging).
+std::atomic<uint32_t> gCameraPlace{UINT32_MAX};
 std::atomic<bool> gCameraRead{false};
 std::atomic<bool> gCameraTrusted{true};   // gamecam.1, SetCameraTrusted: the camera's offset may go to DLSS
 std::atomic<uint32_t> gCameraEpoch{0};
+// slowspells.1: once the buffers the camera is in are known (live_policy::CameraOwners), they alone are copied; and the
+// frame number while a camera has not been found for long (live_policy::CameraTurn), 0 otherwise.
+std::atomic<const void*> gCameraOwners[live_policy::CameraOwners::kMost]{};
+std::atomic<bool> gCameraAlone{false};
+std::atomic<uint64_t> gCameraTurns{0};
+bool CameraOwner(const void* buffer) noexcept
+{
+    for (const std::atomic<const void*>& owner : gCameraOwners)
+        if (owner.load(std::memory_order_relaxed) == buffer) return true;
+    return false;
+}
+bool ViewSizesWatched() noexcept
+{
+    for (const std::atomic<uint32_t>& size : gViewSizes)
+        if (size.load(std::memory_order_relaxed)) return true;
+    return false;
+}
 bool CameraSizesWatched() noexcept
 {
     for (const std::atomic<uint32_t>& size : gCameraSizes)
@@ -268,6 +309,8 @@ bool CameraSizesWatched() noexcept
 void ForgetCameraSizes() noexcept
 {
     for (std::atomic<uint32_t>& size : gCameraSizes) size.store(0, std::memory_order_relaxed);
+    gCameraAlone.store(false, std::memory_order_release);
+    gCameraTurns.store(0, std::memory_order_relaxed);
 }
 void DescribeShownBody(ID3D11DeviceContext* context, int index, char* text, size_t count) noexcept;
 
@@ -384,10 +427,15 @@ struct Target
     DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;   // depth: the texture's format; velocity: the view's
     uint32_t rank = 0;                 // velocity: live_policy::VelocityRank
     uint32_t frameDraws = 0;           // draws while it was bound, this frame
+    uint32_t heldDraws = 0;            // depth: full-screen passes HoldViewports kept out of those, this frame
     uint32_t segmentDraws = 0;         // of them, since its content was last copied, cleared or discarded
     uint32_t segments = 0;             // write segments that ended this frame
     JitterUse jitter;                  // depth: how the draws of segmentDraws were rasterised
     live_policy::DepthDirection direction;   // depth: from the clear that began the current segment
+    // What the picker compares: the same number with an offset set and without one. Without the held draws a target
+    // lost them as soon as it was picked, another one won, lost its own, and the two took turns (Krypta FM: the scene's
+    // 1852 draws and its depth pass's 1711, every kDepthSwitchFrames).
+    uint32_t PickDraws() const noexcept { return frameDraws + heldDraws; }
 };
 
 // Everything judged against the output size; dropped as a whole when that size changes.
@@ -396,6 +444,11 @@ struct Tracking
     Target depth[kMaxTargets];
     Target velocity[kMaxTargets];
     live_policy::DepthPicker depthPicker, velocityPicker;
+    // indiefix.2: scene targets drawn in turns. mainDepth follows them from frame to frame while the picker holds on to
+    // the one it chose, whose key the capture goes on naming.
+    live_policy::DepthTurns depthTurns;
+    uint64_t depthTurn = 0;      // the next frame's target (0: no turns)
+    bool turning = false, turnsLogged = false;
     live_policy::SegmentCapture depthSegment{live_policy::kMinSceneDraws}, velocitySegment{1};
     int mainDepth = -1, mainVelocity = -1;
 
@@ -687,15 +740,42 @@ struct State
     Tracking tracking_;
     graph::Discovery graph_;
     uint64_t tracedFrame_ = 0;
+    uintptr_t presented_ = 0;                      // the image presented last (Displayed): compared, never used
+    const char* directKept_ = nullptr;          // why a direct anti-aliasing pass was left to the game, logged once each
     bool RecordPass(bool compute, const live_policy::EffectRead* reads, uint32_t rc,
         const live_policy::EffectWrite* writes, uint32_t wc) noexcept;
     void Displayed(ID3D11Texture2D* target) noexcept;
+    // gameprofile.3: the last passes of a frame, up to the presented image, in the log (TracePath). An engine whose
+    // anti-aliasing DLSS cannot take the place of shows here what it does between that pass and the screen: what each
+    // one reads and writes, at which size, and through which viewport.
+    struct PathPicture { graph::Id id = 0; uint32_t width = 0, height = 0, format = 0; };
+    struct PathView { size_t step = 0; float left = 0, top = 0, width = 0, height = 0; };
+    PathPicture pathPictures_[64]{};
+    PathView pathViews_[96]{};
+    uint32_t pathPictureCount_ = 0, pathViewCount_ = 0, pathLogs_ = 0;
+    uint64_t pathNext_ = 0, pathShape_ = 0;
+    bool pathOn_ = false;
+    void NotePath(bool compute, size_t before, const live_policy::EffectRead* reads, uint32_t rc,
+        const live_policy::EffectWrite* writes, uint32_t wc) noexcept;
+    void TracePath(ID3D11Texture2D* target) noexcept;
+    // RecordPass, for the log: small draws over a picture this frame, and the last that replaced one, with what they read.
+    struct Replaced
+    {
+        uintptr_t target = 0;
+        uint32_t reads = 0, width = 0, height = 0;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    };
+    Replaced replaced_[16];
+    uint32_t replacedNext_ = 0, drawnOver_ = 0, shortTraces_ = 0;
     DepthChannel primary_, secondary_;
     Shared sharedVelocity_, otherVelocity_;
     Shared beforeUi_;
     layers::Sequence overlay_;
     uintptr_t displayed_[8]{}, boundOutput_ = 0;
     uint32_t nextDisplay_ = 0;
+    // Why the picture before the interface was or was not kept: this frame's last reason so far, and the frame before's.
+    const char* splitWhy_ = "-";
+    const char* splitShown_ = "-";
     bool KnownOutput(const void* pointer) const noexcept
     {
         if (pointer) for (auto id : displayed_) if (id == reinterpret_cast<uintptr_t>(pointer)) return true;
@@ -709,11 +789,15 @@ struct State
             first->GetResource(&resource);
             if (KnownOutput(resource.Get())) {
                 if (single) boundOutput_ = reinterpret_cast<uintptr_t>(resource.Get());
-                else overlay_.Clear();
+                else {
+                    overlay_.Clear();
+                    splitWhy_ = "bound_as_the_scene";
+                }
             }
         }
         gOutputBound.store(boundOutput_ != 0,std::memory_order_relaxed);
     }
+    bool BesideScene(int depth) const noexcept;
     void OutputDraw(uint32_t count, uint32_t instances) noexcept;
     void OutputPresented(ID3D11Texture2D* target, Capture* present) noexcept;
     uint64_t probeDepth_ = 0, probeVelocity_ = 0;
@@ -737,6 +821,14 @@ struct State
     uint32_t movedMask_ = 0;                    // one bit per viewport the context holds moved (0: the game's own)
     uint64_t movedBy_ = 0;                      // the offset they were moved by (PackJitter)
     uint64_t heldBy_ = 0;                       // HoldViewports: the offset to put back after a full-screen draw
+    // ScenePicture's answers: the view by address only, good for `frame` and the scene's target `scene` (its key).
+    struct SeenView
+    {
+        const void* view = nullptr;
+        uint64_t frame = 0, scene = 0;
+        bool picture = false;
+    };
+    SeenView seenViews_[kSeenViews]{};
     bool swapping_ = false;                     // inside a SwapDeviceContextState: no call of ours on the context
 
     // Deferred contexts (d3d11list.1): a list's notes are being replayed (ListExecuting), and the targets, by index, the
@@ -765,8 +857,9 @@ struct State
     {
         bool open = false;
         // camera: where the camera finished the scene; upscaled: DLSS's image of it at the target's size; target: the
-        // back buffer. source: the game's own smaller screen texture, found at its first bind after the scene event
-        // (none while the camera's image already has the target's size).
+        // back buffer. source: the game's own smaller screen texture (live_policy::ScreenTexture knows it from the
+        // windows before), from its first bind after the scene event (none while the camera's image already has the
+        // target's size).
         ComPtr<ID3D11Texture2D> camera, upscaled, target, source;
         uint32_t sourceWidth = 0, sourceHeight = 0, targetWidth = 0, targetHeight = 0;
         float scaleX = 1.0f, scaleY = 1.0f;
@@ -779,9 +872,27 @@ struct State
         uint32_t cameraBinds = 0;
         // Ours on `upscaled`, one per view format the game read `camera` through, and the game's own views of
         // `camera` in the pixel-shader slots ours took (put back when the window closes).
+        // `screenReads`: ours on the interface texture, for the game's reads of `source` (its stretch, screenrole.1).
         ComPtr<ID3D11ShaderResourceView> reads[4];
+        ComPtr<ID3D11ShaderResourceView> screenReads[4];
         ComPtr<ID3D11ShaderResourceView> gameReads[32];
         uint32_t swappedReads = 0;                  // one bit per slot that holds ours now
+        // The textures of `source`'s size and family the game bound in this window (compared only, never dereferenced),
+        // with the binds of such textures before each one's first; for each pixel-shader slot, 1 + which of them it
+        // reads; and the one the first draw into the back buffer read (1 + index).
+        struct Sized
+        {
+            ID3D11Resource* texture = nullptr;
+            uint64_t serial = 0;
+            uint32_t bind = 0;
+        };
+        Sized sized[8];
+        uint32_t sizedCount = 0, sizedBinds = 0;
+        uint8_t readSlots[32]{};
+        uint32_t stretched = 0;
+        bool onTarget = false;                      // the game's draws go to the back buffer
+        uint32_t drawsFrom = 0;                     // gWindowDraws when that was last looked at (SettleStretch)
+        bool lost = false;                          // a read of `source` could not be given ours
         // A depth-stencil view of the game's at `source`'s size, its texture, and ours at `target`'s, for this window.
         // Another view of the same texture finds the same stand-in, and a clear through any view of it reaches ours.
         ComPtr<ID3D11DepthStencilView> gameDepths[2], ourDepths[2];
@@ -803,8 +914,12 @@ struct State
         uint32_t binds = 0, depths = 0, clears = 0, discards = 0, substitutions = 0;   // this window's, for Describe
     };
     Redirect redirect_;
+    // Which texture is the game's screen, from the windows before; the place said in the log last (1 + bind).
+    live_policy::ScreenTexture screen_;
+    uint32_t screenSaid_ = 0, screenLines_ = 0;
     // The interface texture: the target's size, its typeless family. The game's screen texture is drawn into it at
-    // that size, and it is copied over the target when the window closes. Kept across frames.
+    // that size, and the game's reads of that texture read it (its stretch over the target is texel for texel then).
+    // Kept across frames.
     ComPtr<ID3D11Texture2D> ui_;
     uint32_t uiWidth_ = 0, uiHeight_ = 0;
     DXGI_FORMAT uiFormat_ = DXGI_FORMAT_UNKNOWN;
@@ -835,7 +950,7 @@ struct State
     {
         uint32_t windows = 0, binds = 0, depths = 0, draws = 0, clears = 0, discards = 0, substitutions = 0, cameraBinds = 0;
         uint32_t failed = 0;          // a bind of the source could not be redirected: the window closed early
-        uint32_t copied = 0;          // the interface texture went over the target when the window closed
+        uint32_t stretched = 0;       // the game's stretch over the target read the interface texture
         const char* why = "";         // why it closed early
         uint32_t sourceWidth = 0, sourceHeight = 0, targetWidth = 0, targetHeight = 0;
     };
@@ -895,7 +1010,7 @@ struct State
         uint32_t readCount, const ComPtr<ID3D11Resource>* readTextures, const bool* readWhole,
         const live_policy::EffectWrite* writes, uint32_t writeCount, const ComPtr<ID3D11Resource>* writeTextures,
         const bool* writeWhole, RunPass run, void* call, uint32_t groupsX, uint32_t groupsY, TaaPending* pending,
-        shader_threads::Group threads = {}) noexcept;
+        shader_threads::Group threads = {}, int direct = -1) noexcept;
     // Per GameEffect, the outcomes already logged (kEffectLogged*): each one once, with what the pass reads.
     uint32_t effectLogged_[3]{};
     // TakeConstants: the game's temporal anti-aliasing pass's constants, every frame it runs. Copies in flight (frame 0:
@@ -937,6 +1052,26 @@ struct State
     uint64_t taaSeenFrame_ = 0;   // the frame its anti-aliasing pass was last found in (alpha.32, Capture::taaKept)
     float gameJitterX_ = 0.0f, gameJitterY_ = 0.0f;
     bool taaLeftLogged_ = false;
+    // taatone.1 (WatchTone): what the anti-aliasing pass writes into a float image of the 8-bit picture it reads. The
+    // squares of the picture are copied before the pass runs, those of its image a frame later, when the next pass
+    // reads it as its history: read back on the CPU once the GPU has them.
+    struct ToneWatch
+    {
+        struct Sample
+        {
+            ComPtr<ID3D11Texture2D> read, wrote;
+            uintptr_t output = 0;     // the image the pass wrote: compared, never used
+            uint64_t frame = 0;       // the pass's; 0: free
+            bool complete = false;    // both copies are on their way
+        };
+        Sample samples[kToneSamples];
+        DXGI_FORMAT from = DXGI_FORMAT_UNKNOWN, to = DXGI_FORMAT_UNKNOWN;
+        uint32_t width = 0, height = 0;
+        uint64_t nextFrame = 0;
+        live_policy::PassToneProof proof;
+        live_policy::PassTone logged = live_policy::PassTone::eUnknown;
+    };
+    ToneWatch tone_;
     // The game's view buffer at its anti-aliasing pass (ue4view.1, ReadView): the pass's slot it was found at and the
     // rows it was found in (kept while they hold), ViewStore::writes at the last look (a copy past it was written
     // since), and this frame's reading. Counts for DescribeView: passes read, of them with the game's camera; slots
@@ -971,6 +1106,8 @@ struct State
             live_policy::SceneCamera camera;
             uint32_t draws = 0;
             uint32_t bytes = 0;
+            const void* buffer = nullptr;   // the first it was found in this frame: compared, never dereferenced
+            uint32_t place = 0;          // floats from the buffer's start (camera.offset counts from the bind's offset)
         };
         uint32_t epoch = 0;
         uint64_t frame = 0;
@@ -1000,11 +1137,19 @@ struct State
         const void* searchedBuffer[8]{};
         uint64_t searchedWritten[8]{};
         uint32_t searchedNext = 0;
+        // slowspells.1: the buffers the camera is in; whether an eighth of the buffers is looked at a frame; the copies made
+        // before some buffers were not copied (one of those may not hold what its buffer does now, and is not read); and
+        // the lines said about it.
+        live_policy::CameraOwners owners;
+        bool turns = false;
+        uint64_t copiesBefore = 0;
+        uint32_t ownerLogs = 0;
     };
     CameraTally camera_;
     float cameraValues_[kViewFloats]{};
     void ReadSceneCamera(uint32_t draws) noexcept;
     void PickSceneCamera() noexcept;
+    void WatchCameraOwners() noexcept;
     bool CameraJitter(float& x, float& y) noexcept;
 
     // Never reset: frames, keys and generations stay unique across attaches.
@@ -1052,7 +1197,10 @@ struct State
     void RestoreViewports() noexcept;
     void ForgetViewports() noexcept;
     void SettleViewports() noexcept;
+    void TurnDepth() noexcept;
     bool HoldViewports() noexcept;
+    bool SceneQuad() noexcept;
+    bool ScenePicture(ID3D11ShaderResourceView* view, const Target& scene) noexcept;
     void ReleaseViewports() noexcept;
     bool ViewportsSet(UINT count, const D3D11_VIEWPORT* viewports) noexcept;
     void ViewportsRead(UINT room, D3D11_VIEWPORT* viewports) const noexcept;
@@ -1061,7 +1209,11 @@ struct State
     void CloseRedirect() noexcept;
     void FailRedirect(const char* why) noexcept;
     bool EnsureInterfaceTexture() noexcept;
-    ID3D11ShaderResourceView* UpscaledRead(ID3D11ShaderResourceView* game) noexcept;
+    ID3D11ShaderResourceView* StandInRead(ID3D11Texture2D* texture, ComPtr<ID3D11ShaderResourceView> (&views)[4],
+        ID3D11ShaderResourceView* game) noexcept;
+    uint32_t SizedTexture(ID3D11Resource* texture, bool bound) noexcept;
+    void SettleStretch() noexcept;
+    void ForgetWindowReads() noexcept;
     ID3D11RenderTargetView* CameraView(ID3D11RenderTargetView* game) noexcept;
     void TraceBind(char tag, uint32_t width, uint32_t height, DXGI_FORMAT format, bool redirected) noexcept;
     void TraceFlush() noexcept;
@@ -1096,7 +1248,7 @@ struct State
     void Snapshot() noexcept;
     bool CaptureFrame(Capture& out) noexcept;
     void EndFrame() noexcept;
-    bool OfferGameInput(const GameInput& in) noexcept;   // V1.8 game inputs
+    bool OfferGameInput(const GameInput& in, const char*& why) noexcept;   // V1.8 game inputs
     // The frame the game handed XeSS its depth and vectors in, and what it declared with them.
     uint64_t gameFrame_ = 0;
     GameInput game_{};
@@ -1106,6 +1258,10 @@ struct State
     bool GameEffectDraw(uint32_t asked, TaaPending* pending) noexcept;
     bool GameEffectDispatch(uint32_t asked, RunPass run, void* call, uint32_t groupsX, uint32_t groupsY,
         TaaPending* pending) noexcept;
+    void CopyTone(ComPtr<ID3D11Texture2D>& to, ID3D11Resource* from, DXGI_FORMAT format, uint32_t width, uint32_t height) noexcept;
+    void ReadTone() noexcept;
+    live_policy::PassTone WatchTone(uint32_t picture, const live_policy::EffectRead* reads, uint32_t readCount,
+        const ComPtr<ID3D11Resource>* readTextures, const bool* readWhole, const live_policy::EffectWrite& write) noexcept;
     void TakeConstants(bool compute) noexcept;
     void ReadConstants() noexcept;
     bool ConstantsInRow(uint64_t last, uint32_t frames) const noexcept;
@@ -1403,7 +1559,11 @@ live_policy::SceneRegion State::FrameRegion(uint32_t width, uint32_t height) con
     bool unique = best->draws >= live_policy::kMinSceneDraws;
     for (const RegionCount& other : regions_)
         if (&other != best && other.draws && other.draws >= (best->draws + 3) / 4) unique = false;
-    return live_policy::RegionOf(best->viewport.TopLeftX, best->viewport.TopLeftY, best->viewport.Width, best->viewport.Height,
+    // gameprofile.5: Creation Engine cuts its scene's viewport to a pixel less than the part it shows.
+    const bool cut = gMotionFamily.load(std::memory_order_acquire) == engine_motion::Family::eCreation;
+    const float w = cut ? creation_policy::WholePart(best->viewport.Width) : best->viewport.Width;
+    const float h = cut ? creation_policy::WholePart(best->viewport.Height) : best->viewport.Height;
+    return live_policy::RegionOf(best->viewport.TopLeftX, best->viewport.TopLeftY, w, h,
         width, height, unique);
 }
 
@@ -1419,16 +1579,16 @@ void State::Bind(UINT count, ID3D11RenderTargetView* const* views, ID3D11DepthSt
     if (t.lastValid && t.lastDsv == depth && !std::memcmp(t.lastRtv, now, sizeof(now))) return;
     FlushDraws();
     boundColour_ = now[0];
-    if (!replaying_) {
-        bool single = !depth;
-        for (uint32_t i = 1; i < std::size(now); ++i) if (now[i]) single = false;
-        OutputBind(now[0],single);
-    }
-
     int depthIndex = -1;
     bool writes = false;
     if (depth) depthIndex = DepthOf(depth, writes);
     t.boundDepthUntracked = depth && depthIndex < 0;
+    if (!replaying_) {
+        bool single = !depth || BesideScene(depthIndex);
+        for (uint32_t i = 1; i < std::size(now); ++i) if (now[i]) single = false;
+        OutputBind(now[0],single);
+    }
+
     int velocity[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
     uint32_t velocityCount = 0;
     for (ID3D11RenderTargetView* view : now)
@@ -1473,15 +1633,31 @@ void State::Bind(UINT count, ID3D11RenderTargetView* const* views, ID3D11DepthSt
     t.lastValid = true;
 }
 
-// The output merger's targets as the context itself reports them: after a call that replaced its whole state, and
-// once a frame (a flip-model Present unbinds the back buffer without a call the hooks see).
+// screenlayers.2: whether the depth target the back buffer is bound with (`depth`: its index, -1 one that is not followed)
+// is an interface's and not the scene's. Unity binds one there for its interface's masks: none of the 12 Unity games in
+// one report (22 Dec) had the picture before the interface kept, and Krypta FM's subtitles flickered in the
+// generated frames. Only where this frame's scene was drawn into a depth target of its own, another one: what a game
+// draws straight into the back buffer, over a flat background, may be its scene (a 2D game's characters).
+bool State::BesideScene(int depth) const noexcept
+{
+    const Tracking& t = tracking_;
+    return t.mainDepth >= 0 && depth != t.mainDepth && t.depth[t.mainDepth].texture
+        && t.depth[t.mainDepth].frameDraws >= live_policy::kMinSceneDraws;
+}
+
+// A draw of the game's into the back buffer: the finished picture, or its interface over it (layers::Sequence). Before
+// the interface's first draw the picture is copied.
 void State::OutputDraw(uint32_t count, uint32_t instances) noexcept
 {
     if (!boundOutput_ || redirect_.open || replaying_) { overlay_.Clear(); return; }
     UINT n = 1;
     D3D11_VIEWPORT viewport{};
     immediate_->RSGetViewports(&n, &viewport);
-    if (n != 1 || !layers::Full(viewport,outputWidth_,outputHeight_)) { overlay_.Clear(); return; }
+    if (n != 1 || !layers::Full(viewport,outputWidth_,outputHeight_)) {
+        overlay_.Clear();
+        splitWhy_ = "part_of_the_window";
+        return;
+    }
     ComPtr<ID3D11BlendState> blend;
     UINT mask = 0;
     immediate_->OMGetBlendState(&blend,nullptr,&mask);
@@ -1490,6 +1666,8 @@ void State::OutputDraw(uint32_t count, uint32_t instances) noexcept
         D3D11_BLEND_DESC desc{};
         blend->GetDesc(&desc);
         const auto& first = desc.RenderTarget[0];
+        // It writes no colour (an interface's mask, into the stencil): the picture stays as it is.
+        if (!(first.RenderTargetWriteMask & 7u)) return;
         if (desc.AlphaToCoverageEnable || (first.RenderTargetWriteMask & 7u) != 7u) kind = layers::Draw::Unknown;
         else if (first.BlendEnable) {
             const bool alpha = first.BlendOp == D3D11_BLEND_OP_ADD && first.DestBlend == D3D11_BLEND_INV_SRC_ALPHA
@@ -1498,11 +1676,13 @@ void State::OutputDraw(uint32_t count, uint32_t instances) noexcept
         }
     }
     if (!(mask & 1)) kind = layers::Draw::Unknown;
-    if (overlay_.Observe(boundOutput_,kind,count,instances) != layers::Step::Save) return;
+    const layers::Step step = overlay_.Observe(boundOutput_,kind,count,instances);
+    if (step == layers::Step::Cancel) splitWhy_ = overlay_.scene ? "no_interface_drawn" : "other_draws";
+    if (step != layers::Step::Save) return;
+    splitWhy_ = "not_copied";
     ComPtr<ID3D11RenderTargetView> actual;
-    ComPtr<ID3D11DepthStencilView> depth;
-    immediate_->OMGetRenderTargets(1,&actual,&depth);
-    if (!actual || depth || actual.Get() != boundColour_) return;
+    immediate_->OMGetRenderTargets(1,&actual,nullptr);
+    if (!actual || actual.Get() != boundColour_) return;
     ComPtr<ID3D11Resource> resource;
     actual->GetResource(&resource);
     ComPtr<ID3D11Texture2D> texture;
@@ -1525,6 +1705,8 @@ void State::OutputDraw(uint32_t count, uint32_t instances) noexcept
 void State::OutputPresented(ID3D11Texture2D* target, Capture* present) noexcept
 {
     const auto id = reinterpret_cast<uintptr_t>(target);
+    splitShown_ = overlay_.Complete(id) ? "yes" : splitWhy_;
+    splitWhy_ = "back_buffer_not_drawn";
     if (present) present->beforeUi = {};
     if (present && target && overlay_.Complete(id) && beforeUi_.texture)
         present->beforeUi = {beforeUi_.handle,beforeUi_.generation,beforeUi_.width,beforeUi_.height,beforeUi_.format};
@@ -1532,6 +1714,8 @@ void State::OutputPresented(ID3D11Texture2D* target, Capture* present) noexcept
     overlay_.Clear();
 }
 
+// The output merger's targets as the context itself reports them: after a call that replaced its whole state, and
+// once a frame (a flip-model Present unbinds the back buffer without a call the hooks see).
 void State::Resync() noexcept
 {
     ID3D11RenderTargetView* views[D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
@@ -1737,21 +1921,91 @@ void State::SettleViewports() noexcept
     if (gJitter.load(std::memory_order_seq_cst)) gJitterLive.store(true, std::memory_order_seq_cst);
 }
 
-// A draw shaped like a full-screen pass (census_policy::FullscreenDraw: a triangle or a quad, one instance) while the
-// context holds the scene's viewports moved: it goes through the game's own. Such a pass reads an image of the scene
-// through its texture coordinates (Subnautica runs four with the scene's depth bound, after its geometry); moved, it
-// would move the picture again by the offset, and the image DLSS reads would be moved by a multiple of the offset it
-// is told: a still picture shakes. A camera's projection jitter moves the geometry alone, which is what this keeps.
+// Whether a view shows a picture of the scene: colours, drawn by the game, the size of the scene's target. Answered from
+// a small table while the frame lasts: a scene can have hundreds of quads. A view that took a released one's address
+// within a frame gets the other's answer for that frame.
+bool State::ScenePicture(ID3D11ShaderResourceView* view, const Target& scene) noexcept
+{
+    SeenView& seen = seenViews_[(reinterpret_cast<uintptr_t>(view) >> 4) % std::size(seenViews_)];
+    if (seen.view == view && seen.frame == frame_ && seen.scene == scene.key) return seen.picture;
+    seen = SeenView{view, frame_, scene.key, false};
+    D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
+    view->GetDesc(&desc);
+    UINT mip = 0;
+    switch (desc.ViewDimension)
+    {
+    case D3D11_SRV_DIMENSION_TEXTURE2D: mip = desc.Texture2D.MostDetailedMip; break;
+    case D3D11_SRV_DIMENSION_TEXTURE2DARRAY: mip = desc.Texture2DArray.MostDetailedMip; break;
+    case D3D11_SRV_DIMENSION_TEXTURE2DMS: case D3D11_SRV_DIMENSION_TEXTURE2DMSARRAY: break;
+    default: return false;
+    }
+    ComPtr<ID3D11Resource> resource;
+    view->GetResource(&resource);
+    ComPtr<ID3D11Texture2D> texture;
+    if (!resource || FAILED(resource.As(&texture)) || !texture || mip >= 16) return false;
+    D3D11_TEXTURE2D_DESC size{};
+    texture->GetDesc(&size);
+    const auto near1 = [](uint32_t a, uint32_t b) { return a <= b + 1 && b <= a + 1; };
+    seen.picture = (size.BindFlags & (D3D11_BIND_RENDER_TARGET | D3D11_BIND_UNORDERED_ACCESS)) != 0
+        && census_policy::PictureFormat(size.Format)
+        && near1(size.Width >> mip, scene.width) && near1(size.Height >> mip, scene.height);
+    return seen.picture;
+}
+
+// A draw shaped like a full-screen pass, with the scene's depth bound: whether it is one of the scene's own quads
+// (census_policy::SceneQuad). Those move with the rest of the scene. Left where the game put them they stand still while
+// DLSS is told the picture moved, and shake (reported of Jalopy's road markings).
+// Not told apart: a quad drawn while a picture of the scene is bound, for its own shader (refraction) or left there by
+// an earlier draw. It is held as every such draw was before; quads_reading_picture in the log counts them.
+bool State::SceneQuad() noexcept
+{
+    const Tracking& t = tracking_;
+    if (t.boundDepth < 0) return false;
+    D3D11_DEPTH_STENCIL_DESC desc = CD3D11_DEPTH_STENCIL_DESC(D3D11_DEFAULT);   // what no state object stands for
+    ComPtr<ID3D11DepthStencilState> state;
+    immediate_->OMGetDepthStencilState(&state, nullptr);
+    if (state) state->GetDesc(&desc);
+    const D3D11_COMPARISON_FUNC func = desc.DepthFunc;
+    const bool compares = desc.DepthEnable && (func == D3D11_COMPARISON_LESS || func == D3D11_COMPARISON_LESS_EQUAL
+        || func == D3D11_COMPARISON_GREATER || func == D3D11_COMPARISON_GREATER_EQUAL || func == D3D11_COMPARISON_EQUAL);
+    if (!compares) return false;
+    ID3D11ShaderResourceView* views[kQuadReads]{};
+    immediate_->PSGetShaderResources(0, kQuadReads, views);
+    bool reads = false;
+    for (ID3D11ShaderResourceView* const view : views)
+    {
+        if (!view) continue;
+        reads = reads || ScenePicture(view, t.depth[t.boundDepth]);
+        view->Release();
+    }
+    if (reads) gReadingQuads.fetch_add(1, std::memory_order_relaxed);
+    return census_policy::SceneQuad(compares, reads);
+}
+
+// A draw shaped like a full-screen pass (census_policy::FullscreenDraw: a triangle or a quad, one instance) that is one
+// (SceneQuad), while the context holds the scene's viewports moved: it goes through the game's own. Such a pass reads
+// an image of the scene through its texture coordinates (Subnautica runs four with the scene's depth bound, after its
+// geometry); moved, it would move the picture again by the offset, and the image DLSS reads would be moved by a
+// multiple of the offset it is told: a still picture shakes. A camera's projection jitter moves the geometry alone,
+// which is what this keeps.
 // True: the draw goes on through the game's own viewports, and ReleaseViewports puts the moved ones back after it.
-// The draw is no part of the depth's draws, but the colour target it goes to is the frame's latest all the same
-// (LastColourTarget): Subnautica's last such pass writes the camera's finished image into a texture of its own, and
-// left out, the scene event took the texture before it on every frame with an offset, so DLSS read the wrong image and
-// the game's interface went into the camera's real one at the camera's size; that frame then missed the screen, its
-// next frame went without an offset and found the right texture, and the offset came and went with every frame.
+// The draw is no part of the depth's draws (the picker counts it all the same: PickDraws), but the colour target it
+// goes to is the frame's latest all the same (LastColourTarget): Subnautica's last such pass writes the camera's
+// finished image into a texture of its own, and left out, the scene event took the texture before it on every frame
+// with an offset, so DLSS read the wrong image and the game's interface went into the camera's real one at the camera's
+// size; that frame then missed the screen, its next frame went without an offset and found the right texture, and the
+// offset came and went with every frame.
 bool State::HoldViewports() noexcept
 {
     if (!movedMask_ || swapping_) return false;
+    if (SceneQuad())
+    {
+        gSceneQuads.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
     FlushDraws();   // the draws so far ran through the moved viewports
+    if (tracking_.frameOpen && tracking_.boundDepth >= 0 && tracking_.boundDepthWrites)
+        ++tracking_.depth[tracking_.boundDepth].heldDraws;
     if (boundColour_ && tracking_.frameOpen && drawnColour_.Get() != boundColour_) drawnColour_ = boundColour_;
     heldBy_ = movedBy_;
     immediate_->RSSetViewports(viewportCount_, viewports_);
@@ -1961,13 +2215,16 @@ void State::CloseRedirect() noexcept
     }
     UnscaleRasterizer();
     r.substituted = false;
-    // The interface texture over the back buffer: the game's own stretch of its smaller screen went there meanwhile.
-    if (!redirectFrame_.failed && r.binds && ui_ && !swapping_)
-    {
-        immediate_->CopyResource(r.target.Get(), ui_.Get());
-        redirectFrame_.copied = 1;
-    }
-    // The game's own views of the camera's image back in the slots ours still hold.
+    // The game's own stretch of its screen went to the back buffer, and read the interface texture in its place. What
+    // it read is the screen texture from the next window on. Nothing of ours is copied over the frame the game made:
+    // an interface texture that took an effect's scratch draws for the screen's covered it (Jalopy, 22 Dec).
+    SettleStretch();
+    const Redirect::Sized* const shown = r.stretched ? &r.sized[r.stretched - 1] : nullptr;
+    redirectFrame_.stretched = !redirectFrame_.failed && !r.lost && r.source && shown && shown->texture == r.source.Get() ? 1 : 0;
+    if ((redirectFrame_.failed && r.binds) || r.lost) screen_.Lost();
+    else if (!redirectFrame_.failed && (r.sourceWidth < r.targetWidth || r.sourceHeight < r.targetHeight))
+        screen_.Shown(shown ? shown->serial : 0, shown ? shown->bind : 0);
+    // The game's own views of the camera's image and of its screen back in the slots ours still hold.
     if (r.swappedReads && !swapping_)
     {
         ID3D11ShaderResourceView* held[32]{};
@@ -1977,6 +2234,7 @@ void State::CloseRedirect() noexcept
             if (!(r.swappedReads & (1u << slot))) continue;
             bool ours = false;
             for (const ComPtr<ID3D11ShaderResourceView>& made : r.reads) ours = ours || (made && made.Get() == held[slot]);
+            for (const ComPtr<ID3D11ShaderResourceView>& made : r.screenReads) ours = ours || (made && made.Get() == held[slot]);
             if (ours)
             {
                 ID3D11ShaderResourceView* const game = r.gameReads[slot].Get();
@@ -2031,21 +2289,22 @@ ID3D11RenderTargetView* State::RedirectView(ID3D11RenderTargetView* game) noexce
     return nullptr;
 }
 
-// A view of ours on DLSS's image in the format of the game's view of the camera's image (null: none can be made).
-ID3D11ShaderResourceView* State::UpscaledRead(ID3D11ShaderResourceView* game) noexcept
+// A view of ours on `texture` (DLSS's image, or the interface texture), one of `views`, in the format of the game's view
+// of the texture it stands in for (null: none can be made).
+ID3D11ShaderResourceView* State::StandInRead(ID3D11Texture2D* texture, ComPtr<ID3D11ShaderResourceView> (&views)[4],
+    ID3D11ShaderResourceView* game) noexcept
 {
-    Redirect& r = redirect_;
     D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
     game->GetDesc(&desc);
-    if (desc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D) return nullptr;
-    for (const ComPtr<ID3D11ShaderResourceView>& view : r.reads)
+    if (!texture || desc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D) return nullptr;
+    for (const ComPtr<ID3D11ShaderResourceView>& view : views)
     {
         if (!view) continue;
         D3D11_SHADER_RESOURCE_VIEW_DESC have{};
         view->GetDesc(&have);
         if (have.Format == desc.Format) return view.Get();
     }
-    for (ComPtr<ID3D11ShaderResourceView>& view : r.reads)
+    for (ComPtr<ID3D11ShaderResourceView>& view : views)
     {
         if (view) continue;
         D3D11_SHADER_RESOURCE_VIEW_DESC made{};
@@ -2053,7 +2312,7 @@ ID3D11ShaderResourceView* State::UpscaledRead(ID3D11ShaderResourceView* game) no
         made.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
         made.Texture2D.MostDetailedMip = 0;
         made.Texture2D.MipLevels = 1;
-        if (FAILED(device_->CreateShaderResourceView(r.upscaled.Get(), &made, &view)) || !view)
+        if (FAILED(device_->CreateShaderResourceView(texture, &made, &view)) || !view)
         {
             view.Reset();
             return nullptr;
@@ -2063,14 +2322,63 @@ ID3D11ShaderResourceView* State::UpscaledRead(ID3D11ShaderResourceView* game) no
     return nullptr;
 }
 
+uint64_t EffectSerial(ID3D11DeviceChild* resource, bool create) noexcept;   // below
+
+// 1 + where `texture` is among the textures of the screen's size this window bound (0: not one). `bound`: the game binds it
+// now, so it is noted if it is new, and the runtime takes it out of every slot it was read through.
+uint32_t State::SizedTexture(ID3D11Resource* texture, bool bound) noexcept
+{
+    Redirect& r = redirect_;
+    uint32_t at = 0;
+    for (uint32_t index = 0; index < r.sizedCount && !at; ++index)
+        if (r.sized[index].texture == texture) at = index + 1;
+    if (!bound) return at;
+    if (!at && r.sizedCount < std::size(r.sized))
+    {
+        r.sized[r.sizedCount] = {texture, EffectSerial(texture, true), r.sizedBinds};
+        at = ++r.sizedCount;
+    }
+    ++r.sizedBinds;
+    for (uint8_t& slot : r.readSlots)
+        if (at && slot == at) slot = 0;
+    return at;
+}
+
+// The draws since the last look, where they went to the back buffer: the first of them is the game's stretch of its
+// screen, and the texture of the screen's size its pixel shader read is the screen (the lowest slot's, where stale
+// views of others sit in the higher ones).
+void State::SettleStretch() noexcept
+{
+    Redirect& r = redirect_;
+    const uint32_t draws = gWindowDraws.load(std::memory_order_relaxed);
+    if (r.onTarget && !r.stretched && draws != r.drawsFrom)
+        for (const uint8_t slot : r.readSlots)
+            if (slot)
+            {
+                r.stretched = slot;
+                break;
+            }
+    r.drawsFrom = draws;
+}
+
+// The context's state was cleared or replaced: nothing the window noted is bound any more.
+void State::ForgetWindowReads() noexcept
+{
+    SettleStretch();
+    std::fill(std::begin(redirect_.readSlots), std::end(redirect_.readSlots), uint8_t{0});
+    redirect_.onTarget = false;
+}
+
 // The game's PSSetShaderResources while the window is open. True: `pass` goes on instead, with every view of the
 // camera's image replaced by ours of DLSS's image (the game's copy of its camera's image to its screen then copies
-// DLSS's, the right way up and in the game's own conversion).
+// DLSS's, the right way up and in the game's own conversion), and every view of the screen texture whose draws went to
+// the interface texture by ours of that (the game's stretch over the back buffer then copies it texel for texel).
 bool State::RedirectReads(UINT start, UINT count, ID3D11ShaderResourceView* const* views, ID3D11ShaderResourceView** pass) noexcept
 {
     Redirect& r = redirect_;
     if (!r.open || !views || start >= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT) return false;
     count = (std::min)(count, UINT(D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT) - start);
+    if (r.onTarget) SettleStretch();   // the draws so far read what the slots held until now
     bool swapped = false;
     for (UINT index = 0; index < count; ++index)
     {
@@ -2078,26 +2386,36 @@ bool State::RedirectReads(UINT start, UINT count, ID3D11ShaderResourceView* cons
         pass[index] = view;
         const UINT slot = start + index;
         const uint32_t bit = slot < 32 ? 1u << slot : 0u;
-        bool mine = false;
+        bool mine = false, mineScreen = false;
         for (const ComPtr<ID3D11ShaderResourceView>& made : r.reads) mine = mine || (made && made.Get() == view);
-        if (!view || mine)
+        for (const ComPtr<ID3D11ShaderResourceView>& made : r.screenReads) mineScreen = mineScreen || (made && made.Get() == view);
+        if (slot < std::size(r.readSlots))
+            r.readSlots[slot] = mineScreen ? uint8_t(SizedTexture(r.source.Get(), false)) : uint8_t{0};
+        if (!view || mine || mineScreen)
         {
-            if (!mine) r.swappedReads &= ~bit;
+            if (!mine && !mineScreen) r.swappedReads &= ~bit;
             continue;
         }
         ComPtr<ID3D11Resource> resource;
         view->GetResource(&resource);
-        if (resource.Get() != r.camera.Get())
+        const bool camera = resource.Get() == r.camera.Get(), screen = r.source && resource.Get() == r.source.Get();
+        if (!camera && slot < std::size(r.readSlots)) r.readSlots[slot] = uint8_t(SizedTexture(resource.Get(), false));
+        if (!camera && !screen)
         {
             r.swappedReads &= ~bit;
             continue;
         }
-        ID3D11ShaderResourceView* const ours = UpscaledRead(view);
-        if (!ours) continue;
+        ID3D11ShaderResourceView* const ours = camera ? StandInRead(r.upscaled.Get(), r.reads, view)
+            : StandInRead(ui_.Get(), r.screenReads, view);
+        if (!ours)
+        {
+            if (screen) r.lost = true;   // what the game drew there is in the interface texture alone
+            continue;
+        }
         pass[index] = ours;
         swapped = true;
-        ++r.substitutions;
-        if (traceOn_)
+        if (camera) ++r.substitutions;
+        if (camera && traceOn_)
         {
             if (traceCount_) ++trace_[traceCount_ - 1].reads;
             else ++traceReadsBefore_;
@@ -2200,6 +2518,8 @@ bool State::RedirectBind(UINT count, ID3D11RenderTargetView* const* views, ID3D1
     ID3D11RenderTargetView** passViews, ID3D11DepthStencilView*& passDepth) noexcept
 {
     Redirect& r = redirect_;
+    SettleStretch();
+    r.onTarget = false;
     // Remembered as the game asked for it, to be put back when the window closes.
     r.gameCount = (std::min)(count, UINT(D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT));
     for (UINT slot = 0; slot < D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT; ++slot)
@@ -2235,23 +2555,44 @@ bool State::RedirectBind(UINT count, ID3D11RenderTargetView* const* views, ID3D1
             onCamera = whole;
             tag = 'C';
         }
-        else if (resource && resource.Get() == r.target.Get()) tag = 'B';
-        else if (resource && r.source && resource.Get() == r.source.Get())
+        else if (resource && resource.Get() == r.target.Get())
         {
-            onSource = whole;
-            tag = 'S';
+            r.onTarget = true;
+            tag = 'B';
         }
-        else if (texture && !r.source && whole && (r.sourceWidth < r.targetWidth || r.sourceHeight < r.targetHeight)
-            && TypelessOf(viewDesc.Format) == r.family && seen.Width == r.sourceWidth && seen.Height == r.sourceHeight
-            && seen.SampleDesc.Count == 1)
+        else
         {
-            // The game's screen texture: the camera's size, the back buffer's family, bound first after the scene.
-            r.source = texture;
-            onSource = true;
-            tag = 'S';
+            // Of the textures of the camera's size and the back buffer's family, the game's screen texture is the one
+            // its stretch over the back buffer read in the windows before (screenrole.1). The others are its effects'.
+            const uint32_t sized = texture && whole && (r.sourceWidth < r.targetWidth || r.sourceHeight < r.targetHeight)
+                && TypelessOf(viewDesc.Format) == r.family && seen.Width == r.sourceWidth && seen.Height == r.sourceHeight
+                && seen.SampleDesc.Count == 1 ? SizedTexture(resource.Get(), true) : 0;
+            if (resource && r.source && resource.Get() == r.source.Get())
+            {
+                onSource = whole;
+                tag = 'S';
+            }
+            else if (sized && !r.source && screen_.Is(r.sized[sized - 1].serial, r.sized[sized - 1].bind))
+            {
+                r.source = texture;
+                onSource = true;
+                tag = 'S';
+                if (screenSaid_ != r.sized[sized - 1].bind + 1 && screenLines_ < kCameraReports)
+                {
+                    screenSaid_ = r.sized[sized - 1].bind + 1;
+                    ++screenLines_;
+                    LogLine(L"scene window: the game's screen texture is the one its stretch over the back buffer reads, bound "
+                        L"after %u other binds of textures of its size; what it draws there goes on at the back buffer's size",
+                        r.sized[sized - 1].bind);
+                }
+            }
         }
     }
-    else if (mineScreen) tag = 's';
+    else if (mineScreen)
+    {
+        SizedTexture(r.source.Get(), true);
+        tag = 's';
+    }
     else if (mineCamera) tag = 'c';
 
     const bool ours = mineScreen || mineCamera;
@@ -2263,6 +2604,7 @@ bool State::RedirectBind(UINT count, ID3D11RenderTargetView* const* views, ID3D1
     if (fits && depth) swappedDepth = RedirectDepthView(depth);
     fits = fits && swapped && (!depth || swappedDepth);
     TraceBind(tag, seen.Width, seen.Height, seenFormat, fits);
+    r.drawsFrom = gWindowDraws.load(std::memory_order_relaxed);   // a trace starts the count again
     if ((onSource || onCamera || ours) && !fits)
     {
         // What the game draws next would go where nothing of it is seen any more: the window closes here, and the
@@ -2897,7 +3239,35 @@ void State::Picked(bool depthKind, uint64_t key) noexcept
     char name[24]{};
     FormatText(target.format, name, sizeof(name));
     LogLine(L"%ls pick #%llu %hs %ux%u samples=%u draws=%u", depthKind ? L"depth" : L"velocity",
-        static_cast<unsigned long long>(target.key), name, target.width, target.height, target.samples, target.frameDraws);
+        static_cast<unsigned long long>(target.key), name, target.width, target.height, target.samples, target.PickDraws());
+}
+
+// Between two frames: the scene's target is the one whose turn comes, or the picker's again once there are no turns.
+// Nothing is learned anew: they are alike, and what was learned of the one goes for the other.
+void State::TurnDepth() noexcept
+{
+    Tracking& t = tracking_;
+    const uint64_t turn = t.depthTurn;
+    t.depthTurn = 0;
+    if ((!turn && !t.turning) || t.mainDepth < 0) {
+        t.turning = false;
+        return;
+    }
+    const uint64_t key = turn ? turn : t.depthPicker.Main();
+    int found = -1;
+    for (int index = 0; index < kMaxTargets && key; ++index)
+        if (t.depth[index].texture && t.depth[index].key == key) found = index;
+    const Target& now = t.depth[t.mainDepth];
+    t.turning = turn && found >= 0 && t.depth[found].width == now.width && t.depth[found].height == now.height
+        && t.depth[found].format == now.format && t.depth[found].samples == now.samples;
+    if (found < 0 || (turn && !t.turning) || found == t.mainDepth) return;
+    if (t.turning && !t.turnsLogged) {
+        t.turnsLogged = true;
+        LogLine(L"%u depth targets are drawn in turns, #%llu after #%llu: each frame's own is the scene's", t.depthTurns.Turns(),
+            static_cast<unsigned long long>(t.depth[found].key), static_cast<unsigned long long>(now.key));
+    }
+    t.mainDepth = found;
+    gListDepth.store(!t.depth[found].subresource ? t.depth[found].texture.Get() : nullptr, std::memory_order_release);
 }
 
 // The frame's statistics are complete: the pickers choose the targets the next copies are taken from.
@@ -2908,30 +3278,43 @@ void State::CloseStats() noexcept
     live_policy::DepthUse uses[kMaxTargets];
     size_t count = 0;
     for (const Target& target : t.depth)
-        if (target.texture && target.frameDraws) uses[count++] = live_policy::DepthUse{target.key, target.frameDraws};
+        if (target.texture && target.PickDraws()) uses[count++] = live_policy::DepthUse{target.key, target.PickDraws()};
     t.depthTargets = uint32_t(count);
+    const uint64_t preferred = graph_.Preferred(false,frame_);
+    t.depthTurn = t.depthTurns.Update(uses, count, preferred);
     const uint64_t depthBefore = t.depthPicker.Main();
-    const uint64_t depthNow = t.depthPicker.Update(uses, count, graph_.Preferred(false,frame_));
+    // depthturns.1: a frame drawn into the target whose turn it was, with the next one known too, is not the picker's
+    // business. With four or more in turns its own choice goes unused long enough for it to take another every third
+    // frame, and the capture names the scene's depth by that choice: the feed would start over with it each time.
+    const bool onTurn = t.turning && t.depthTurn && depthBefore && t.mainDepth >= 0;
+    const uint64_t depthNow = onTurn ? depthBefore : t.depthPicker.Update(uses, count, preferred);
     if (depthNow != depthBefore || (depthNow && t.mainDepth < 0)) Picked(true, depthNow);
 
     // The same rule for velocity candidates, best rank first and then most draws: the rank is the high part of
     // what the picker compares, so it holds on to its choice in the same way.
     count = 0;
+    const engine_motion::Family family = gMotionFamily.load(std::memory_order_acquire);
     for (const Target& target : t.velocity)
-        if (target.texture && target.frameDraws && !graph_.feedback.Rejected(target.key, frame_))
+        if (target.texture && target.frameDraws && !graph_.feedback.Rejected(target.key, frame_)
+            && !engine_motion::NeverVelocity(family, target.format))
             uses[count++] = live_policy::DepthUse{target.key, (target.rank << 24) | (std::min)(target.frameDraws, 0x00FFFFFFu)};
     t.velocityCandidates = uint32_t(count);
     const uint64_t velocityBefore = t.velocityPicker.Main();
     if (graph_.feedback.Rejected(velocityBefore, frame_)) t.velocityPicker.Forget(velocityBefore);
+    for (const Target& target : t.velocity)   // picked before the engine was known
+        if (target.texture && target.key == velocityBefore && engine_motion::NeverVelocity(family, target.format))
+            t.velocityPicker.Forget(velocityBefore);
     const uint64_t velocityNow = t.velocityPicker.Update(uses, count, graph_.Preferred(true,frame_));
     if (velocityNow != velocityBefore || (velocityNow && t.mainVelocity < 0)) Picked(false, velocityNow);
     graph::Candidate pool[kMaxTargets * 2]{};
     size_t size = 0;
+    // The one whose turn it was goes by the picker's key here too, or it would be offered as an alternative to itself.
     for (const auto& item : t.depth)
         if (item.texture && item.frameDraws && item.direction.known)
-            pool[size++] = {reinterpret_cast<uintptr_t>(item.texture.Get()),item.key,false,item.frameDraws,0};
+            pool[size++] = {reinterpret_cast<uintptr_t>(item.texture.Get()),
+                onTurn && &item == &t.depth[t.mainDepth] ? depthNow : item.key,false,item.PickDraws(),0};
     for (const auto& item : t.velocity)
-        if (item.texture && item.frameDraws)
+        if (item.texture && item.frameDraws && !engine_motion::NeverVelocity(family, item.format))
             pool[size++] = {reinterpret_cast<uintptr_t>(item.texture.Get()),item.key,true,item.frameDraws,item.rank};
     probeDepth_ = graph_.Alternative(pool,size,false,depthNow,frame_);
     probeVelocity_ = graph_.Alternative(pool,size,true,velocityNow,frame_);
@@ -3052,18 +3435,31 @@ bool State::CaptureFrame(Capture& out) noexcept
             if (depthMissedCaptures_ <= kDepthMissLogs || now - depthMissMs_ >= 2000)
             {
                 depthMissMs_ = now;
+                // depthmiss.1: whether the scene was drawn in shorter stretches this time, or into another target.
+                wchar_t others[160] = L"none";
+                size_t used = 0;
+                for (int i = 0; i < kMaxTargets && used < std::size(others) - 1; ++i) {
+                    const Target& other = t.depth[i];
+                    if (i == t.mainDepth || !other.texture || !other.frameDraws) continue;
+                    const int wrote = _snwprintf_s(others + used, std::size(others) - used, _TRUNCATE, L"%ls#%llu:%u/%u", used ? L" " : L"",
+                        static_cast<unsigned long long>(other.key), other.frameDraws, other.segments);
+                    if (wrote < 0) break;
+                    used += size_t(wrote);
+                }
                 LogLine(L"depth at capture not this frame's (frame %llu, copy of frame %llu; %llu captured, %llu missed): "
-                    L"frame_open=%d live_segment=%u frame_draws=%u frame_best=%u threshold=%u copied_at=%hs",
+                    L"frame_open=%d live_segment=%u frame_draws=%u frame_best=%u threshold=%u copied_at=%hs longest=%u of the %u a "
+                    L"scene takes, segments=%u, others (draws/segments) %ls",
                     static_cast<unsigned long long>(frame_), static_cast<unsigned long long>(primary_.copy.frame),
                     static_cast<unsigned long long>(depthFreshCaptures_), static_cast<unsigned long long>(depthMissedCaptures_),
                     openAtCapture, liveDepthDraws, frameDepthDraws, bestBefore, thresholdBefore,
-                    whyBefore ? whyBefore : "-");
+                    whyBefore ? whyBefore : "-", t.depthSegment.Largest(), live_policy::kMinSceneDraws,
+                    t.depth[t.mainDepth].segments, others);
             }
         }
     }
     out.reversedKnown = kept_.direction.known;
     out.reversed = kept_.direction.reversed;
-    out.depthKey = kept_.depthKey;
+    out.depthKey = t.turning && t.depthPicker.Main() ? t.depthPicker.Main() : kept_.depthKey;
     out.depthDraws = kept_.depthDraws;
     // What the draws into that depth really ran through. The offset stays (0, 0) when none of them was moved.
     out.jittered = kept_.depthJitter.moved != 0;
@@ -3139,36 +3535,43 @@ bool State::CaptureFrame(Capture& out) noexcept
 }
 
 // V1.8 game inputs: the game's XeSS call's depth and vectors as this frame's capture (live_d3d11.h OfferGameInput).
-bool State::OfferGameInput(const GameInput& in) noexcept
+bool State::OfferGameInput(const GameInput& in, const char*& why) noexcept
 {
-    if (!tracking_.frameOpen || !in.runtime || !in.depth || !in.motion || in.depth == in.motion) return false;
+    const auto refuse = [&](const char* reason) { why = reason; return false; };
+    if (!tracking_.frameOpen) return refuse("no_open_frame");
+    if (!in.runtime || !in.depth || !in.motion || in.depth == in.motion) return refuse("incomplete");
     ComPtr<ID3D11Texture2D> depth, motion;
     if (FAILED(in.depth->QueryInterface(IID_PPV_ARGS(&depth))) || !depth
         || FAILED(in.motion->QueryInterface(IID_PPV_ARGS(&motion))) || !motion)
-        return false;
+        return refuse("no_texture");
     const auto owned = [&](ID3D11Texture2D* texture) {
         ComPtr<ID3D11Device> device;
         texture->GetDevice(&device);
         if (device.Get() == device_.Get()) return true;
 #if !defined(MFG_SCENEFEED_TESTING)
-        ComPtr<ID3D11DeviceContext> context, native;
-        if (device) device->GetImmediateContext(&context);
-        if (context && single_overlay::native::Unwrap(context.Get(),native) && native.Get() == immediate_.Get()) return true;
+        // MFG Unlock: a texture answers with ReShade's device. The devices are compared, not their contexts: DirectX 11
+        // keeps a context's table outside any image, which Unwrap refuses.
+        ComPtr<ID3D11Device> native, ours;
+        if (!device || !single_overlay::native::Unwrap(device.Get(), native) || !native) return false;
+        if (native.Get() == device_.Get()) return true;
+        return single_overlay::native::Unwrap(device_.Get(), ours) && ours.Get() == native.Get();
 #endif
         return false;
     };
     if (!owned(depth.Get()) || !owned(motion.Get()))
-        return false;
+        return refuse("another_device");
     D3D11_TEXTURE2D_DESC depthDesc{}, motionDesc{};
     depth->GetDesc(&depthDesc);
     motion->GetDesc(&motionDesc);
+    if (in.colourDepth) depthDesc.Format = live_policy::HandedDepthFormat(depthDesc.Format);
     // Whole single-sampled textures of the call's sizes: the observer copies textures whole.
     if (depthDesc.ArraySize != 1 || motionDesc.ArraySize != 1
         || depthDesc.SampleDesc.Count != 1 || motionDesc.SampleDesc.Count != 1 || depthDesc.Width != in.depthWidth
         || depthDesc.Height != in.depthHeight || motionDesc.Width != in.motionWidth || motionDesc.Height != in.motionHeight)
-        return false;
+        return refuse("texture_size");
     const DXGI_FORMAT velocityView = live_policy::TypedVelocityFormat(motionDesc.Format);
-    if (live_policy::DepthCopyFormat(depthDesc.Format) == DXGI_FORMAT_UNKNOWN || velocityView == DXGI_FORMAT_UNKNOWN) return false;
+    if (live_policy::DepthCopyFormat(depthDesc.Format) == DXGI_FORMAT_UNKNOWN) return refuse("depth_format");
+    if (velocityView == DXGI_FORMAT_UNKNOWN) return refuse("vector_format");
     // The two copies must both belong to this call. A failure must not
     // inherit a generic capture or the preceding call's stamp.
     primary_.copy.frame = depthFreshFrame_ = velocityFreshFrame_ = 0;
@@ -3197,7 +3600,7 @@ bool State::OfferGameInput(const GameInput& in) noexcept
     if (primary_.copy.frame == frame_ && primary_.copy.key == source.key
         && velocityFreshFrame_ == frame_ && kept_.velocityKey == vectors.key) return true;
     primary_.copy.frame = velocityFreshFrame_ = gameFrame_ = 0;
-    return false;
+    return refuse("copy");
 }
 
 void State::EndFrame() noexcept
@@ -3236,7 +3639,7 @@ void State::EndFrame() noexcept
     for (int index = 0; index < kMaxTargets; ++index)
     {
         Target& depth = t.depth[index];
-        depth.frameDraws = depth.segmentDraws = depth.segments = 0;
+        depth.frameDraws = depth.heldDraws = depth.segmentDraws = depth.segments = 0;
         depth.jitter = JitterUse{};
         if (depth.texture && index != t.mainDepth && frame_ - depth.seenFrame > kForgetFrames)
         {
@@ -3267,7 +3670,10 @@ void State::EndFrame() noexcept
     graph_.trace.Reset();
     ReadConstants();
     ++frame_;
+    pathOn_ = frame_ >= pathNext_ && pathLogs_ < 24;
+    pathPictureCount_ = pathViewCount_ = 0;
     t.frameOpen = true;
+    TurnDepth();
     Resync();
     // The targets may have changed without a call the hooks see, the pickers may have chosen another scene depth,
     // and SetJitter may have been given the next frame's offset: what stays bound into that frame is drawn with it.
@@ -3323,15 +3729,18 @@ void State::DescribeRedirect(char* text, size_t count) const noexcept
         snprintf(text, count, "ui=none");
     else
         snprintf(text, count, "ui=%ux%u->%ux%u reads_swapped=%u camera_binds=%u screen_binds=%u depth=%u clears=%u discards=%u "
-            "copied=%u%s%s", redirect.sourceWidth, redirect.sourceHeight, redirect.targetWidth, redirect.targetHeight,
+            "stretched=%u%s%s", redirect.sourceWidth, redirect.sourceHeight, redirect.targetWidth, redirect.targetHeight,
             redirect.substitutions, redirect.cameraBinds, redirect.binds, redirect.depths, redirect.clears, redirect.discards,
-            redirect.copied,
+            redirect.stretched,
             redirect.failed ? " CLOSED_EARLY=" : "", redirect.failed ? redirect.why : "");
     // The game's motion blur and temporal anti-aliasing (SetGameEffects): found / left out, and refused copies if any.
     const auto blur = uint32_t(live_policy::GameEffect::eMotionBlur), taa = uint32_t(live_policy::GameEffect::eTemporalAa);
     const size_t used = strnlen(text, count);
     if (used + 1 < count)
-        snprintf(text + used, count - used, " fullscreen_unjittered=%llu game_blur=%llu/%llu game_taa=%llu/%llu%s", held,
+        snprintf(text + used, count - used, " fullscreen_unjittered=%llu scene_quads=%llu quads_reading_picture=%llu "
+            "game_blur=%llu/%llu game_taa=%llu/%llu%s", held,
+            static_cast<unsigned long long>(gSceneQuads.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(gReadingQuads.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(effectSeen_[blur]), static_cast<unsigned long long>(effectLeft_[blur]),
             static_cast<unsigned long long>(effectSeen_[taa]), static_cast<unsigned long long>(effectLeft_[taa]),
             effectRefused_[blur] || effectRefused_[taa] ? " GAME_EFFECT_COPY_REFUSED" : "");
@@ -3357,6 +3766,9 @@ void State::DescribeRedirect(char* text, size_t count) const noexcept
     if (effectSeen_[taa] && end + 1 < count)
         snprintf(text + end, count - end, " taa_constants=%llu/%llu/%llu", static_cast<unsigned long long>(constants_.read),
             static_cast<unsigned long long>(constants_.gaps), static_cast<unsigned long long>(constants_.waited));
+    // Whether the last frame's picture before the interface was kept (screenlayers.2), or the last thing against it.
+    const size_t split = strnlen(text, count);
+    if (split + 1 < count) snprintf(text + split, count - split, " before_interface=%s", splitShown_);
 }
 
 // Everything held for the attached context goes; the counters that keep keys and generations unique stay.
@@ -3368,6 +3780,7 @@ void State::Release() noexcept
     blit_ = {};
     scaleStats_ = {};
     overlay_.Clear();
+    splitWhy_ = splitShown_ = "-";
     boundOutput_ = nextDisplay_ = 0;
     std::memset(displayed_,0,sizeof(displayed_));
     gOutputBound.store(false,std::memory_order_relaxed);
@@ -3393,6 +3806,7 @@ void State::Release() noexcept
     // No call is made on the context here: viewports it still holds in moved form stay until the game sets its own, and
     // so do views of the redirect's (the next bind of the game's replaces them).
     redirect_ = Redirect{};
+    screen_ = live_policy::ScreenTexture{};
     gRedirectLive.store(false, std::memory_order_seq_cst);
     gSkipDraws.store(false, std::memory_order_seq_cst);
     for (RedirectDepth& entry : redirectDepth_) entry = RedirectDepth{};
@@ -3412,6 +3826,7 @@ void State::Release() noexcept
     constants_.logged = constants_.searchLogged = false;
     constants_.jitter = live_policy::GameJitterFind{};
     constants_.misses = 0;
+    tone_ = ToneWatch{};
     // The view buffer is looked for again on the next device; copies already made are no part of its frames. So is
     // Unity's camera (unityview.1).
     for (std::atomic<uint32_t>& size : gViewSizes) size.store(0, std::memory_order_relaxed);
@@ -3535,11 +3950,22 @@ void State::NoteDrawn() noexcept
     graph_.trace.Record(geometry);
 }
 
+bool PlainPixelTarget(ID3D11DeviceContext* context, uint32_t width, uint32_t height, bool fullscreen = false,
+    bool urp = false) noexcept;
+
 bool State::RecordPass(bool compute, const live_policy::EffectRead* reads, uint32_t rc,
     const live_policy::EffectWrite* writes, uint32_t wc) noexcept
 {
     if (!rc || !wc) return false;
     auto step = graph::Describe(compute, 0, reads, rc, writes, wc);
+    // unrealup.2: a draw this small is a full-screen pass or a piece of the interface. One that blends, or whose viewport
+    // is a part of the target, leaves what was there: taken for a replacement, the last piece of a game's interface was
+    // all the trace found behind the picture shown (Prey: in play, never in its menus).
+    if (!compute) {
+        step.preserves = !PlainPixelTarget(immediate_.Get(), writes[0].width, writes[0].height, true, true);
+        if (step.preserves) ++drawnOver_;
+        else replaced_[replacedNext_++ % std::size(replaced_)] = {writes[0].id, rc, reads[0].width, reads[0].height, reads[0].format};
+    }
     if (step.temporal) {
         if (compute) {
             ComPtr<ID3D11ComputeShader> shader;
@@ -3551,33 +3977,144 @@ bool State::RecordPass(bool compute, const live_policy::EffectRead* reads, uint3
             step.pipeline = reinterpret_cast<uintptr_t>(shader.Get());
         }
     }
+    const size_t before = graph_.trace.Size();
     graph_.trace.Record(step);
+    if (pathOn_) NotePath(compute, before, reads, rc, writes, wc);
     const auto& t = tracking_;
     return t.mainDepth >= 0 && t.mainVelocity >= 0 && t.depth[t.mainDepth].frameDraws
         && t.velocity[t.mainVelocity].frameDraws && !graph_.trace.Incomplete()
         && graph_.Accepts(step, t.depth[t.mainDepth].key, t.velocity[t.mainVelocity].key);
 }
 
+void State::NotePath(bool compute, size_t before, const live_policy::EffectRead* reads, uint32_t rc,
+    const live_policy::EffectWrite* writes, uint32_t wc) noexcept
+{
+    const auto note = [&](graph::Id id, uint32_t width, uint32_t height, DXGI_FORMAT format) {
+        for (uint32_t i = 0; i < pathPictureCount_; ++i) if (pathPictures_[i].id == id) return;
+        if (id && pathPictureCount_ < std::size(pathPictures_))
+            pathPictures_[pathPictureCount_++] = PathPicture{id, width, height, uint32_t(format)};
+    };
+    for (uint32_t i = 0; i < rc; ++i) note(reads[i].id, reads[i].width, reads[i].height, reads[i].format);
+    for (uint32_t i = 0; i < wc; ++i) note(writes[i].id, writes[i].width, writes[i].height, writes[i].format);
+    if (compute || graph_.trace.Size() == before) return;
+    D3D11_VIEWPORT view{};
+    UINT count = 1;
+    immediate_->RSGetViewports(&count, &view);
+    if (!count) return;
+    // The latest ones matter: the oldest place is written over.
+    pathViews_[pathViewCount_++ % std::size(pathViews_)] = PathView{before, view.TopLeftX, view.TopLeftY, view.Width, view.Height};
+}
+
+void State::TracePath(ID3D11Texture2D* target) noexcept
+{
+    constexpr size_t kPasses = 28;
+    constexpr uint32_t kMaxLogs = 24;
+    const auto& trace = graph_.trace;
+    const Tracking& t = tracking_;
+    pathOn_ = false;
+    if (t.mainDepth < 0 || t.depth[t.mainDepth].frameDraws < live_policy::kMinSceneDraws || trace.Incomplete() || !trace.Size()) {
+        pathNext_ = frame_ + 60;   // a menu or a loading screen: soon again
+        return;
+    }
+    pathNext_ = frame_ + 300;
+    const size_t first = trace.Size() > kPasses ? trace.Size() - kPasses : 0;
+    const auto viewOf = [&](size_t step) -> const PathView* {
+        const uint32_t kept = (std::min)(pathViewCount_, uint32_t(std::size(pathViews_)));
+        for (uint32_t i = 0; i < kept; ++i) if (pathViews_[i].step == step && pathViews_[i].width > 0) return &pathViews_[i];
+        return nullptr;
+    };
+    const auto pictureOf = [&](graph::Id id) -> const PathPicture* {
+        for (uint32_t i = 0; i < pathPictureCount_; ++i) if (pathPictures_[i].id == id) return &pathPictures_[i];
+        return nullptr;
+    };
+    // The same path as the last one written says nothing new.
+    uint64_t shape = 1469598103934665603ull;
+    for (size_t at = first; at < trace.Size(); ++at) {
+        const graph::Step& step = trace.At(at);
+        shape = graph::Mix(graph::Mix(graph::Mix(shape, uint64_t(step.kind)), step.reads), step.writes);
+        if (const PathView* view = viewOf(at)) shape = graph::Mix(graph::Mix(shape, uint64_t(view->width)), uint64_t(view->height));
+    }
+    if (shape == pathShape_ || pathLogs_ >= kMaxLogs) return;
+    pathShape_ = shape;
+    ++pathLogs_;
+    graph::Id names[96]{};
+    uint32_t nameCount = 0;
+    char line[600]{};
+    size_t used = 0;
+    const auto add = [&](const char* format, auto... values) {
+        if (used + 1 >= sizeof(line)) return;
+        const int wrote = snprintf(line + used, sizeof(line) - used, format, values...);
+        if (wrote > 0) used = (std::min)(sizeof(line) - 1, used + size_t(wrote));
+    };
+    const auto name = [&](graph::Id id) {
+        if (id == reinterpret_cast<graph::Id>(target)) { add(" SCREEN"); return; }
+        if (id == reinterpret_cast<graph::Id>(t.depth[t.mainDepth].texture.Get())) { add(" DEPTH"); return; }
+        if (t.mainVelocity >= 0 && id == reinterpret_cast<graph::Id>(t.velocity[t.mainVelocity].texture.Get())) { add(" VECTORS"); return; }
+        uint32_t at = 0;
+        while (at < nameCount && names[at] != id) ++at;
+        const bool fresh = at == nameCount;
+        if (fresh && nameCount < std::size(names)) names[nameCount++] = id;
+        add(" p%u", at + 1);
+        const PathPicture* const picture = fresh ? pictureOf(id) : nullptr;
+        if (picture) add("(%ux%u/%u)", picture->width, picture->height, picture->format);
+    };
+    static constexpr const char* kKinds[] = {"geometry", "draw", "compute", "copy", "resolve", "clear"};
+    const live_policy::SceneRegion region = FrameRegion(t.depth[t.mainDepth].width, t.depth[t.mainDepth].height);
+    LogLine(L"path to the screen %u: frame=%llu passes %zu to %zu of %zu, scene %ux%u%hs in %ux%u", pathLogs_,
+        static_cast<unsigned long long>(frame_), first + 1, trace.Size(), trace.Size(), region.width, region.height,
+        region.part ? " (part)" : "", t.depth[t.mainDepth].width, t.depth[t.mainDepth].height);
+    for (size_t at = first; at < trace.Size(); ++at) {
+        const graph::Step& step = trace.At(at);
+        used = 0;
+        line[0] = '\0';
+        for (uint32_t i = 0; i < step.reads; ++i) {
+            name(step.read[i]);
+            if (step.historical & (1u << i)) add("*");
+        }
+        add(" ->");
+        for (uint32_t i = 0; i < step.writes; ++i) name(step.write[i]);
+        if (const PathView* view = viewOf(at))
+            add(" | view %.0f,%.0f %.0fx%.0f", double(view->left), double(view->top), double(view->width), double(view->height));
+        LogLine(L"path %u.%zu %hs%hs%hs:%hs", pathLogs_, at + 1, kKinds[size_t(step.kind) % std::size(kKinds)],
+            step.temporal ? " temporal" : "", step.clipped ? " (more than shown)" : "", line);
+    }
+}
+
 void State::Displayed(ID3D11Texture2D* target) noexcept
 {
+    presented_ = reinterpret_cast<uintptr_t>(target);
     if (tracedFrame_ == frame_) return;
     FlushDraws();
+    if (pathOn_) TracePath(target);
     graph::Candidate candidates[kMaxTargets * 2]{};
     uint32_t count = 0;
     for (const Target& item : tracking_.depth)
         if (item.texture && item.frameDraws)
-            candidates[count++] = {reinterpret_cast<uintptr_t>(item.texture.Get()), item.key, false, item.frameDraws, 0};
+            candidates[count++] = {reinterpret_cast<uintptr_t>(item.texture.Get()), item.key, false, item.PickDraws(), 0};
+    const engine_motion::Family family = gMotionFamily.load(std::memory_order_acquire);
     for (const Target& item : tracking_.velocity)
-        if (item.texture && item.frameDraws)
+        if (item.texture && item.frameDraws && !engine_motion::NeverVelocity(family, item.format))
             candidates[count++] = {reinterpret_cast<uintptr_t>(item.texture.Get()), item.key, true, item.frameDraws, item.rank};
     const auto previous = graph_.Layout();
     graph_.Finish(reinterpret_cast<uintptr_t>(target), candidates, count, frame_);
     tracedFrame_ = frame_;
     if ((previous != graph_.Layout() && pickLogs_ < kMaxPickLogs) || frame_ % 600 == 1)
-        LogLine(L"scene graph D3D11: visited=%u temporal=%u incomplete=%d depth=%llu motion=%llu layout=%llx",
-            graph_.last.visited, graph_.last.temporal, int(graph_.last.incomplete),
-            static_cast<unsigned long long>(graph_.Depth()), static_cast<unsigned long long>(graph_.Motion()),
-            static_cast<unsigned long long>(graph_.Layout()));
+        LogLine(L"scene graph D3D11: visited=%u temporal=%u others=%u partial=%u over=%u incomplete=%d why=%hs depth=%llu of %u "
+            L"motion=%llu layout=%llx", graph_.last.visited, graph_.last.temporal, graph_.last.others, graph_.last.partial, drawnOver_,
+            int(graph_.last.incomplete), *graph_.lastWhy ? graph_.lastWhy : "-",
+            static_cast<unsigned long long>(tracking_.mainDepth >= 0 ? tracking_.depth[tracking_.mainDepth].key : 0), graph_.last.leadingCount,
+            static_cast<unsigned long long>(graph_.Motion()), static_cast<unsigned long long>(graph_.Layout()));
+    // A picture shown that leads nowhere near the scene drawn this frame: what replaced it last.
+    if (graph_.last.visited <= 2 && tracking_.mainVelocity >= 0 && tracking_.velocity[tracking_.mainVelocity].frameDraws && shortTraces_ < 4)
+        for (uint32_t back = 1; back <= std::size(replaced_) && back <= replacedNext_; ++back) {
+            const Replaced& last = replaced_[(replacedNext_ - back) % std::size(replaced_)];
+            if (last.target != reinterpret_cast<uintptr_t>(target)) continue;
+            ++shortTraces_;
+            LogLine(L"scene graph D3D11: the picture shown was replaced last by a draw that reads %u texture(s), the first %ux%u format %u, "
+                L"and leads back through %u pass(es)", last.reads, last.width, last.height, unsigned(last.format), graph_.last.visited);
+            break;
+        }
+    replacedNext_ = drawnOver_ = 0;
 }
 
 // A full-screen-shaped draw on the observed context while SetGameEffects watches: whether it is the game's motion blur
@@ -3701,8 +4238,7 @@ bool PlainDispatch(ID3D11DeviceContext* context, bool compute) noexcept
     return clean;
 }
 
-bool PlainPixelTarget(ID3D11DeviceContext* context, uint32_t width, uint32_t height, bool fullscreen = false,
-    bool urp = false) noexcept
+bool PlainPixelTarget(ID3D11DeviceContext* context, uint32_t width, uint32_t height, bool fullscreen, bool urp) noexcept
 {
     D3D11_VIEWPORT view{};
     UINT count = 1;
@@ -3768,6 +4304,43 @@ bool PlainPixelTarget(ID3D11DeviceContext* context, uint32_t width, uint32_t hei
     return PlainDispatch(context, false);
 }
 
+// gameprofile.4: why a direct pass cannot be replaced by a whole image, or null. It has to cover the scene's part from the
+// top left corner, and to write what it draws as it is.
+const char* DirectPassRefusal(ID3D11DeviceContext* context, int target, const live_policy::SceneRegion& region) noexcept
+{
+    D3D11_VIEWPORT view{};
+    UINT count = 1;
+    context->RSGetViewports(&count, &view);
+    // The engine rounds its part and its viewport on their own.
+    if (!count || view.TopLeftX != 0.0f || view.TopLeftY != 0.0f || std::fabs(view.Width - float(region.width)) > 2.0f
+        || std::fabs(view.Height - float(region.height)) > 2.0f || region.x || region.y) return "viewport";
+    ComPtr<ID3D11RasterizerState> raster;
+    context->RSGetState(&raster);
+    if (raster) {
+        D3D11_RASTERIZER_DESC desc{};
+        raster->GetDesc(&desc);
+        if (desc.FillMode != D3D11_FILL_SOLID) return "fill";
+        if (desc.ScissorEnable) {
+            D3D11_RECT rect{};
+            UINT rects = 1;
+            context->RSGetScissorRects(&rects, &rect);
+            if (!rects || rect.left > 0 || rect.top > 0 || float(rect.right) < view.Width - 2.0f || float(rect.bottom) < view.Height - 2.0f)
+                return "scissor";
+        }
+    }
+    ComPtr<ID3D11BlendState> blend;
+    UINT mask = 0;
+    context->OMGetBlendState(&blend, nullptr, &mask);
+    if (!(mask & 1u)) return "sample_mask";
+    if (blend) {
+        D3D11_BLEND_DESC desc{};
+        blend->GetDesc(&desc);
+        const auto& own = desc.RenderTarget[desc.IndependentBlendEnable ? target : 0];
+        if (own.BlendEnable || (own.RenderTargetWriteMask & 7u) != 7u) return "blend";
+    }
+    return nullptr;
+}
+
 bool State::GameEffectDraw(uint32_t asked, TaaPending* pending) noexcept
 {
     Tracking& t = tracking_;
@@ -3823,6 +4396,16 @@ bool State::GameEffectDraw(uint32_t asked, TaaPending* pending) noexcept
     const bool traced = gRequireTrace.load(std::memory_order_acquire);
     live_policy::EffectVerdict verdict = live_policy::JudgePixelEffect(reads, readCount, writes, writeCount,
         vectors.width, vectors.height, traced);
+    // gameprofile.4: an anti-aliasing pass that draws the screen itself.
+    int direct = -1;
+    if (traced && verdict.effect == live_policy::GameEffect::eNone && writeCount == 2 && presented_) {
+        const int at = writes[0].id == presented_ ? 0 : writes[1].id == presented_ ? 1 : -1;
+        const auto own = live_policy::JudgeDirectEffect(reads, readCount, writes, writeCount, at, vectors.width, vectors.height);
+        if (own.effect == live_policy::GameEffect::eTemporalAa) {
+            verdict = own;
+            direct = at;
+        }
+    }
     ++fullscreenJudged_;
     bool touchesVectors = false;
     for (uint32_t index = 0; index < readCount; ++index) touchesVectors = touchesVectors || reads[index].vectors || reads[index].made;
@@ -3836,7 +4419,18 @@ bool State::GameEffectDraw(uint32_t asked, TaaPending* pending) noexcept
             AddTexture(effects_.made, effects_.madeCount, kEffectMade, writeTextures[index].Get());
     if (!plain) verdict.effect = live_policy::GameEffect::eNone;
     if (verdict.effect == live_policy::GameEffect::eNone) return false;
-    if (verdict.effect == live_policy::GameEffect::eTemporalAa && traced) {
+    if (direct >= 0) {
+        const auto& shown = reads[verdict.picture];
+        const char* const why = DirectPassRefusal(immediate_.Get(), direct, FrameRegion(shown.width, shown.height));
+        if (why) {
+            taaSeenFrame_ = frame_;
+            if (directKept_ != why) {
+                directKept_ = why;
+                LogLine(L"the game's anti-aliasing draws the screen itself, and is left to the game (%hs)", why);
+            }
+            return false;
+        }
+    } else if (verdict.effect == live_policy::GameEffect::eTemporalAa && traced) {
         if (!verified || writeCount != 1 || !PlainPixelTarget(immediate_.Get(), writes[0].width, writes[0].height)) {
             taaSeenFrame_ = frame_;
             return false;
@@ -3852,7 +4446,7 @@ bool State::GameEffectDraw(uint32_t asked, TaaPending* pending) noexcept
             pending = nullptr;
     }
     return ApplyEffect(verdict, asked, reads, readCount, readTextures, readWhole, writes, writeCount, writeTextures, writeWhole,
-        nullptr, nullptr, 0, 0, pending);
+        nullptr, nullptr, 0, 0, pending, {}, direct);
 }
 
 // A compute pass about to run while SetGameEffects watches (Dispatch, DispatchIndirect; alpha.25). What it writes
@@ -3962,7 +4556,7 @@ bool State::GameEffectDispatch(uint32_t asked, RunPass run, void* call, uint32_t
 bool State::ApplyEffect(live_policy::EffectVerdict verdict, uint32_t asked, const live_policy::EffectRead* reads,
     uint32_t readCount, const ComPtr<ID3D11Resource>* readTextures, const bool* readWhole, const live_policy::EffectWrite* writes,
     uint32_t writeCount, const ComPtr<ID3D11Resource>* writeTextures, const bool* writeWhole, RunPass run, void* call,
-    uint32_t groupsX, uint32_t groupsY, TaaPending* pending, shader_threads::Group threads) noexcept
+    uint32_t groupsX, uint32_t groupsY, TaaPending* pending, shader_threads::Group threads, int direct) noexcept
 {
     const bool compute = run != nullptr;
     const uint32_t kind = uint32_t(verdict.effect);
@@ -3991,7 +4585,15 @@ bool State::ApplyEffect(live_policy::EffectVerdict verdict, uint32_t asked, cons
         // gamecam.1: the game's camera at this frame's depth draws, where neither told the offset.
         float cameraX = 0.0f, cameraY = 0.0f;
         const bool cameraJittered = !viewed && !predicted && CameraJitter(cameraX, cameraY);
-        if (viewed) {
+        // gameprofile.4: or the engine's own value, read where it keeps it: clip units, +Y up, of the scene's size here.
+        // The feed takes a generic engine's offset the other way round (GameJitterFor).
+        float clipX = 0.0f, clipY = 0.0f;
+        const CameraOffset offset = direct >= 0 ? gCameraOffset.load(std::memory_order_acquire) : nullptr;
+        const bool told = offset && offset(writes[direct].width, writes[direct].height, clipX, clipY);
+        if (told) {
+            jitterX = -clipX * float(viewRegion.width) * 0.5f;
+            jitterY = clipY * float(viewRegion.height) * 0.5f;
+        } else if (viewed) {
             jitterX = view_.view.pixelsX;
             jitterY = view_.view.pixelsY;
             if (predicted) CompareJitter(foundX, foundY);
@@ -4002,7 +4604,7 @@ bool State::ApplyEffect(live_policy::EffectVerdict verdict, uint32_t asked, cons
             jitterX = cameraX;
             jitterY = cameraY;
         }
-        if (ask && !viewed && !predicted && !cameraJittered) {
+        if (ask && !told && !viewed && !predicted && !cameraJittered) {
             ask = false;
             waiting = true;
         }
@@ -4018,16 +4620,29 @@ bool State::ApplyEffect(live_policy::EffectVerdict verdict, uint32_t asked, cons
     const live_policy::SceneRegion region = FrameRegion(picture.width, picture.height);
     bool anyTakes = false;
     for (uint32_t index = 0; index < writeCount; ++index) anyTakes = anyTakes || takes(index);
-    const bool copies = !region.part && readWhole[verdict.picture] && (compute ? anyTakes : takes(0));
+    const bool copies = direct < 0 && !region.part && readWhole[verdict.picture] && (compute ? anyTakes : takes(0));
+    // taatone.1: a float output of an 8-bit picture takes DLSS's image once what the pass writes there is known. Any
+    // engine whose pass is tied to the image shown (Unreal's own route has its formats).
+    const bool toned = direct < 0 && eventAsked && gRequireTrace.load(std::memory_order_acquire) && writeCount == 1 && writeWhole[0]
+        && readWhole[verdict.picture] && !region.part && live_policy::ToneOutput(picture.format, writes[0].format)
+        && writes[0].width == picture.width && writes[0].height == picture.height
+        && picture.width >= kToneColumns * kToneEdge && picture.height >= kToneRows * kToneEdge;
+    const live_policy::PassTone tone = toned
+        ? WatchTone(verdict.picture, reads, readCount, readTextures, readWhole, writes[0]) : live_policy::PassTone::eUnknown;
+    const bool toneKnown = tone == live_policy::PassTone::ePlain || tone == live_policy::PassTone::eDecoded;
     // DLSS at the pass: an output the pass writes whole in the picture's family, of the picture's size, or larger and of
     // the scene's shape (alpha.31: Unreal below 100 % renders into targets of the scene's size and upsamples into the
     // output's); a pass that writes more than the scene fills must cover all of its output.
-    int eventOutput = -1;
-    if (eventAsked && readWhole[verdict.picture])
+    // gameprofile.4: a direct pass's is the back buffer, whatever its format: the handler draws it.
+    int eventOutput = direct >= 0 && eventAsked && readWhole[verdict.picture] && writeWhole[direct] ? direct : -1;
+    if (direct < 0 && eventAsked && readWhole[verdict.picture])
         for (uint32_t index = 0; index < writeCount && eventOutput < 0; ++index)
         {
             const bool same = takes(index) && !region.part;
-            const bool larger = writeWhole[index] && CopyFamily(picture.format, writes[index].format)
+            // indiefix.2: Unreal Engine 5.4 on DirectX 11 upsamples a packed picture into a float image (MISERY).
+            const bool larger = writeWhole[index] && (CopyFamily(picture.format, writes[index].format)
+                    || (writeCount == 1 && gSeparateTaaScaled.load(std::memory_order_acquire)
+                        && SeparateTaaOutput(picture.format, writes[index].format)))
                 && live_policy::ShapedLike(writes[index].width, writes[index].height, region.width, region.height)
                 && (writes[index].width > region.width || writes[index].height > region.height)
                 // Pixel events already passed PlainPixelTarget, including its exact viewport check.
@@ -4036,15 +4651,16 @@ bool State::ApplyEffect(live_policy::EffectVerdict verdict, uint32_t asked, cons
             // copy. Do not offer this for an auxiliary output, partial draw,
             // unknown dispatch coverage or a handler without separate textures.
             const bool separate = writeCount == 1 && writeWhole[index] && !region.part
-                && gSeparateTaaOutput.load(std::memory_order_acquire)
-                && SeparateTaaOutput(picture.format, writes[index].format)
+                && (toneKnown || gSeparateTaaOutput.load(std::memory_order_acquire))
+                && (SeparateTaaOutput(picture.format, writes[index].format) || toneKnown)
                 && writes[index].width == picture.width && writes[index].height == picture.height
                 && (!compute || (live_policy::CoversImage(groupsX, groupsY, writes[index].width, writes[index].height, threads)
                     && PlainDispatch(immediate_.Get(), true)));
             if (same || larger || separate) eventOutput = int(index);
         }
     // Asked for by the event alone, the pass stays where DLSS cannot take its place.
-    if (ask && eventOutput < 0 && !askedHere) ask = false;
+    const bool noPlace = ask && eventOutput < 0 && !askedHere;
+    if (noPlace) ask = false;
     bool leftOut = false, event = false;
     if (ask && eventOutput >= 0)
     {
@@ -4068,11 +4684,18 @@ bool State::ApplyEffect(live_policy::EffectVerdict verdict, uint32_t asked, cons
             pass.height = region.height;
             pass.x = region.x;
             pass.y = region.y;
-            pass.format = picture.format;
+            pass.format = live_policy::TypedColour(picture.format);
             pass.output = outputTexture.Get();
             pass.outputWidth = writes[eventOutput].width;
             pass.outputHeight = writes[eventOutput].height;
             pass.outputFormat = writes[eventOutput].format;
+            pass.direct = direct >= 0;
+            // The history beside it is not drawn while the pass is replaced. It is still what the next frame's pass reads as
+            // one, which is how that pass is known.
+            if (direct >= 0)
+                for (uint32_t index = 0; index < writeCount; ++index)
+                    TouchTexture(effects_.drawn, effects_.drawnCount, kEffectTextures, writeTextures[index].Get());
+            pass.decodedOutput = tone == live_policy::PassTone::eDecoded;
             pending->ready = true;
             event = true;
             ++effectLeft_[kind];
@@ -4120,7 +4743,8 @@ bool State::ApplyEffect(live_policy::EffectVerdict verdict, uint32_t asked, cons
     else if (!event && ask)
         ++effectRefused_[kind];
     // Each outcome once (the first pass found may not be the one left out every frame after it), with what it reads.
-    const uint32_t outcome = leftOut ? kEffectLoggedLeft : ask ? kEffectLoggedRefused : waiting ? kEffectLoggedWaiting : kEffectLoggedKept;
+    const uint32_t outcome = leftOut ? kEffectLoggedLeft : ask ? kEffectLoggedRefused : noPlace ? kEffectLoggedNoPlace
+        : waiting ? kEffectLoggedWaiting : kEffectLoggedKept;
     if (!(effectLogged_[kind] & outcome))
     {
         effectLogged_[kind] |= outcome;
@@ -4136,6 +4760,8 @@ bool State::ApplyEffect(live_policy::EffectVerdict verdict, uint32_t asked, cons
                 : "left out (the picture it reads copied to its targets)")
             : ask ? (region.part ? "KEPT: the scene fills only part of its picture, and DLSS cannot take its place at the pass"
                 : compute ? "KEPT: no copy can take its picture to any of its outputs" : "KEPT: no copy can take its picture to its first target")
+            : noPlace ? (toned ? "kept until it is known what it writes there"
+                : "KEPT: DLSS's image cannot go where it writes (that format or size)")
             : blur ? "kept (GameMotionBlur=1)"
             : waiting ? "kept until its camera offset is found in its constants" : "kept (GameTaa=1, or DLSS not running)");
         // What it reads, so the pass can be told from the game's others (vectors: the picked velocity texture; made:
@@ -4161,6 +4787,164 @@ bool State::ApplyEffect(live_policy::EffectVerdict verdict, uint32_t asked, cons
 // The game's temporal anti-aliasing pass, every frame it runs: its pixel shader's first constant buffers copied to
 // buffers we can read (ReadConstants reads them two frames later or more). Its camera offset is among them
 // (live_policy::FindGameJitter); the first 16 frames are logged once as they are.
+// taatone.1. The squares of `from` (in its first mip) into a staging texture of theirs, made when it is needed.
+void State::CopyTone(ComPtr<ID3D11Texture2D>& to, ID3D11Resource* from, DXGI_FORMAT format, uint32_t width, uint32_t height) noexcept
+{
+    if (!to)
+    {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = kToneColumns * kToneEdge;
+        desc.Height = kToneRows * kToneEdge;
+        desc.MipLevels = 1;
+        desc.ArraySize = 1;
+        desc.Format = format;
+        desc.SampleDesc.Count = 1;
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        if (FAILED(device_->CreateTexture2D(&desc, nullptr, &to)) || !to) return;
+    }
+    // As CopyWhole: a predicated copy may not happen.
+    ID3D11Predicate* predicate = nullptr;
+    BOOL predicateValue = FALSE;
+    immediate_->GetPredication(&predicate, &predicateValue);
+    if (predicate) immediate_->SetPredication(nullptr, FALSE);
+    for (uint32_t row = 0; row < kToneRows; ++row)
+        for (uint32_t column = 0; column < kToneColumns; ++column)
+        {
+            // The middle of the square's share of the frame.
+            const UINT left = (2 * column + 1) * width / (2 * kToneColumns) - kToneEdge / 2;
+            const UINT top = (2 * row + 1) * height / (2 * kToneRows) - kToneEdge / 2;
+            const D3D11_BOX box{left, top, 0, left + kToneEdge, top + kToneEdge, 1};
+            immediate_->CopySubresourceRegion(to.Get(), 0, column * kToneEdge, row * kToneEdge, 0, from, 0, &box);
+        }
+    if (predicate)
+    {
+        immediate_->SetPredication(predicate, predicateValue);
+        predicate->Release();
+    }
+}
+
+// The samples the GPU is through with, oldest first; one it is not through with waits for a later frame.
+void State::ReadTone() noexcept
+{
+    static const std::array<float, 256> decode = [] {
+        std::array<float, 256> table{};
+        for (uint32_t value = 0; value < 256; ++value) table[value] = live_policy::SrgbDecode(float(value) / 255.0f);
+        return table;
+    }();
+    for (;;)
+    {
+        ToneWatch::Sample* sample = nullptr;
+        for (ToneWatch::Sample& entry : tone_.samples)
+            if (entry.frame && entry.complete && (!sample || entry.frame < sample->frame)) sample = &entry;
+        if (!sample) return;
+        D3D11_MAPPED_SUBRESOURCE read{}, wrote{};
+        HRESULT hr = immediate_->Map(sample->wrote.Get(), 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &wrote);
+        if (hr == DXGI_ERROR_WAS_STILL_DRAWING) return;
+        if (SUCCEEDED(hr))
+        {
+            // Copied a frame before the other, so done as well.
+            hr = immediate_->Map(sample->read.Get(), 0, D3D11_MAP_READ, 0, &read);
+            if (SUCCEEDED(hr))
+            {
+                live_policy::ToneTile tiles[live_policy::kToneTiles];
+                for (uint32_t y = 0; y < kToneRows * kToneEdge; ++y)
+                {
+                    const auto* const stored = static_cast<const uint8_t*>(read.pData) + size_t(y) * read.RowPitch;
+                    const auto* const floats = static_cast<const uint8_t*>(wrote.pData) + size_t(y) * wrote.RowPitch;
+                    for (uint32_t x = 0; x < kToneColumns * kToneEdge; ++x)
+                    {
+                        live_policy::ToneTile& tile = tiles[y / kToneEdge * kToneColumns + x / kToneEdge];
+                        for (uint32_t channel = 0; channel < 3; ++channel)   // red and blue may be swapped: the mean is the same
+                        {
+                            const uint8_t value = stored[x * 4 + channel];
+                            uint16_t half = 0;
+                            std::memcpy(&half, floats + size_t(x) * 8 + channel * 2, sizeof(half));
+                            tile.plain += float(value) / 255.0f;
+                            tile.decoded += decode[value];
+                            tile.written += census_policy::HalfToFloat(half);
+                        }
+                    }
+                }
+                constexpr float kShare = 1.0f / float(kToneEdge * kToneEdge * 3);
+                for (live_policy::ToneTile& tile : tiles)
+                {
+                    tile.plain *= kShare;
+                    tile.decoded *= kShare;
+                    tile.written *= kShare;
+                }
+                tone_.proof.Add(live_policy::ReadPassTone(tiles, live_policy::kToneTiles));
+                immediate_->Unmap(sample->read.Get(), 0);
+            }
+            immediate_->Unmap(sample->wrote.Get(), 0);
+        }
+        sample->frame = 0;
+        sample->complete = false;
+    }
+}
+
+// The game's anti-aliasing pass about to run, with a picture and an output live_policy::ToneOutput names: what it is
+// known to write there. Until that is settled the pass has to run as the game made it, and each call measures.
+live_policy::PassTone State::WatchTone(uint32_t picture, const live_policy::EffectRead* reads, uint32_t readCount,
+    const ComPtr<ID3D11Resource>* readTextures, const bool* readWhole, const live_policy::EffectWrite& write) noexcept
+{
+    ToneWatch& w = tone_;
+    const live_policy::EffectRead& seen = reads[picture];
+    if (w.from != seen.format || w.to != write.format || w.width != seen.width || w.height != seen.height)
+    {
+        w = ToneWatch{};
+        w.from = seen.format;
+        w.to = write.format;
+        w.width = seen.width;
+        w.height = seen.height;
+    }
+    if (w.proof.Known()) return w.proof.Tone();
+    ReadTone();
+    const live_policy::PassTone tone = w.proof.Tone();
+    if (tone != w.logged)
+    {
+        w.logged = tone;
+        const live_policy::ToneRead& last = w.proof.Last();
+        if (tone != live_policy::PassTone::eUnknown)
+            LogLine(L"game temporal_aa output: the picture's values, %hs (format %u into format %u; distance from as stored %.2f, "
+                L"from out of sRGB %.2f, 1 being the two apart; %u of %u squares): %hs", live_policy::PassToneName(tone),
+                unsigned(w.from), unsigned(w.to), double(last.plain), double(last.decoded), last.tiles, live_policy::kToneTiles,
+                w.proof.Known() ? "DLSS's image goes there the same way" : "the game's pass stays");
+    }
+    if (w.proof.Known())
+    {
+        for (ToneWatch::Sample& sample : w.samples) sample = ToneWatch::Sample{};
+        return tone;
+    }
+    // The last frame's pass: its image is the history this one reads. Where it is not, that sample tells nothing.
+    for (ToneWatch::Sample& sample : w.samples)
+    {
+        if (!sample.frame || sample.complete || sample.frame == frame_) continue;
+        for (uint32_t index = 0; index < readCount && sample.frame + 1 == frame_ && !sample.complete; ++index)
+        {
+            if (index == picture || !readWhole[index] || reads[index].id != sample.output || reads[index].format != w.to
+                || reads[index].width != w.width || reads[index].height != w.height) continue;
+            CopyTone(sample.wrote, readTextures[index].Get(), w.to, w.width, w.height);
+            sample.complete = sample.wrote != nullptr;
+        }
+        if (!sample.complete) sample.frame = 0;
+    }
+    if (frame_ < w.nextFrame) return tone;
+    for (ToneWatch::Sample& sample : w.samples)
+    {
+        if (sample.frame) continue;
+        const bool blue = live_policy::CopyGroup(w.from) == DXGI_FORMAT_B8G8R8A8_TYPELESS;
+        CopyTone(sample.read, readTextures[picture].Get(), blue ? DXGI_FORMAT_B8G8R8A8_UNORM : DXGI_FORMAT_R8G8B8A8_UNORM, w.width,
+            w.height);
+        if (!sample.read) break;
+        sample.output = write.id;
+        sample.frame = frame_;
+        w.nextFrame = frame_ + w.proof.FramesToNext();
+        break;
+    }
+    return tone;
+}
+
 void State::TakeConstants(bool compute) noexcept
 {
     TaaConstants& c = constants_;
@@ -4418,7 +5202,7 @@ bool State::ReadView(bool compute, uint32_t width, uint32_t height) noexcept
         {
             D3D11_BUFFER_DESC desc{};
             buffers[slot]->GetDesc(&desc);
-            bytes = desc.ByteWidth;
+            if (desc.ByteWidth >= live_policy::kUnrealViewBytes) bytes = desc.ByteWidth;
         }
         gViewSizes[slot].store(bytes, std::memory_order_relaxed);
         watch = watch || bytes != 0;
@@ -4547,6 +5331,8 @@ void State::ReadSceneCamera(uint32_t draws) noexcept
     if (u.epoch != epoch) {
         u = CameraTally{};
         u.epoch = epoch;
+        ForgetCameraSizes();   // and which buffers are copied: the search before may have ended with a few, or a share
+        u.copiesBefore = ViewCopies();
     }
     const Tracking& t = tracking_;
     if (t.mainDepth < 0) return;
@@ -4588,6 +5374,8 @@ void State::ReadSceneCamera(uint32_t draws) noexcept
     for (UINT slot = 0; slot < kSlots; ++slot)
     {
         if (!bytes[slot] || (u.knownBytes && bytes[slot] != u.knownBytes)) continue;
+        // slowspells.1: a buffer that is not copied any more may have an old copy.
+        if (u.owners.Alone() && !u.owners.Has(reinterpret_cast<uintptr_t>(buffers[slot]))) continue;
         uint32_t floats = 0;
         uint64_t written = 0;
         bool searched = false;
@@ -4595,6 +5383,7 @@ void State::ReadSceneCamera(uint32_t draws) noexcept
         for (const ViewEntry& candidate : gViews.entries)
         {
             if (candidate.buffer != buffers[slot]) continue;
+            if (candidate.written <= u.copiesBefore) break;
             written = candidate.written;
             for (uint32_t index = 0; index < std::size(u.searchedBuffer); ++index)
                 searched = searched || (u.searchedBuffer[index] == candidate.buffer && u.searchedWritten[index] == written);
@@ -4646,8 +5435,10 @@ void State::ReadSceneCamera(uint32_t draws) noexcept
                 }
             if (!same && u.seenCount < std::size(u.seen)) {
                 u.seen[u.seenCount].camera = cameras[which];
+                u.seen[u.seenCount].place = first[slot] * 4 + cameras[which].offset;
                 u.seen[u.seenCount].draws = draws;
                 u.seen[u.seenCount].bytes = bytes[slot];
+                u.seen[u.seenCount].buffer = buffers[slot];
                 ++u.seenCount;
             }
         }
@@ -4673,13 +5464,24 @@ void State::PickSceneCamera() noexcept
     CameraTally& u = camera_;
     if (u.epoch != gCameraEpoch.load(std::memory_order_acquire) || u.pickedFrame == frame_) return;
     u.pickedFrame = frame_;
+    if (u.turns) {
+        // The next frame's share of the buffers.
+        gCameraTurns.store(frame_ + 1, std::memory_order_relaxed);
+        u.copiesBefore = ViewCopies();
+    }
     if (u.frame != frame_ || !u.seenCount)
     {
-        if (u.lookedFrame != frame_ || ++u.searchFrames < kCameraSearchFrames) return;
-        // A camera found before and lost: every size is watched and read again.
+        if (u.lookedFrame != frame_) return;
+        if (u.owners.Frame(0)) WatchCameraOwners();
+        if (++u.searchFrames < kCameraSearchFrames) return;
+        // A camera found before and lost: every size is watched and read again. slowspells.1: an eighth of the buffers a
+        // frame, so that a game whose camera is never found does not pay for every write it makes.
         u.knownBytes = 0;
         u.known = live_policy::SceneCamera{};
+        u.owners = live_policy::CameraOwners{};
         ForgetCameraSizes();
+        u.turns = true;
+        u.copiesBefore = ViewCopies();
         if (u.reports >= kCameraReports) {
             u.searchFrames = 0;
             return;
@@ -4727,9 +5529,14 @@ void State::PickSceneCamera() noexcept
     if (best->bytes != u.knownBytes) {
         ForgetCameraSizes();
         gCameraSizes[0].store(best->bytes, std::memory_order_relaxed);
+        u.owners = live_policy::CameraOwners{};
     }
+    u.turns = false;
+    gCameraTurns.store(0, std::memory_order_relaxed);
     u.known = best->camera;
     u.knownBytes = best->bytes;
+    if (u.owners.Frame(reinterpret_cast<uintptr_t>(best->buffer))) WatchCameraOwners();
+    gCameraPlace.store(best->place, std::memory_order_relaxed);
     if (u.last.found && u.lastFrame + 1 == frame_)
     {
         if (live_policy::CameraClipToPrevClip(u.last, best->camera, u.camera))
@@ -4753,6 +5560,24 @@ void State::PickSceneCamera() noexcept
     u.jitter[u.jitterAt % 8][1] = best->camera.jitterY;
     ++u.jitterAt;
     if (u.jitterCount < 8) ++u.jitterCount;
+}
+
+// slowspells.1: u.owners.Alone() has changed: the buffers the camera is in alone are copied, or every one of its size again,
+// and then what was copied before says nothing about a buffer written since.
+void State::WatchCameraOwners() noexcept
+{
+    CameraTally& u = camera_;
+    const bool alone = u.owners.Alone();
+    for (uint32_t index = 0; index < live_policy::CameraOwners::kMost; ++index)
+        gCameraOwners[index].store(reinterpret_cast<const void*>(u.owners.Owner(index)), std::memory_order_relaxed);
+    gCameraAlone.store(alone, std::memory_order_release);
+    if (!alone) u.copiesBefore = ViewCopies();
+    if (u.ownerLogs >= kCameraReports * 2) return;
+    ++u.ownerLogs;
+    if (alone) LogLine(L"scene camera: found in %u buffer(s) of %u bytes, which alone are copied from here on", u.owners.Count(),
+        u.knownBytes);
+    else LogLine(L"scene camera: not in the buffers it was in any more after %u frames; every buffer of %u bytes is copied again",
+        u.owners.Held(), u.knownBytes);
 }
 
 // gamecam.1, at the game's anti-aliasing pass where neither Unreal's view buffer nor the pass's constants told the
@@ -5723,7 +6548,7 @@ inline bool SkipDraw(const void* context) noexcept
 }
 
 // State::HoldViewports for a draw of `vertices` x `instances` on the observed context; false for every other draw (one
-// atomic load while no offset is set).
+// atomic load while no offset is set) and for the scene's own quads.
 bool HoldJitter(const void* context, uint32_t vertices, uint32_t instances) noexcept;
 void ReleaseJitter() noexcept;
 // State::GameEffectDraw for a draw of `vertices` x `instances` on the observed context; false for every other draw (one
@@ -5742,15 +6567,22 @@ inline bool ViewContext(const void* context) noexcept
 // for the Unmap hook to copy.
 void ViewMapped(ID3D11Resource* resource, const void* data) noexcept
 {
+    // slowspells.1: most of what a game writes ends here, once the camera's buffers are known.
+    const bool alone = gCameraAlone.load(std::memory_order_acquire);
+    const bool owner = alone && CameraOwner(resource);
+    if (alone && !owner && !ViewSizesWatched()) return;
     D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
     resource->GetType(&dimension);
     if (dimension != D3D11_RESOURCE_DIMENSION_BUFFER) return;
     D3D11_BUFFER_DESC desc{};
     static_cast<ID3D11Buffer*>(resource)->GetDesc(&desc);
     if (!(desc.BindFlags & D3D11_BIND_CONSTANT_BUFFER) || desc.ByteWidth < 64) return;
-    bool watched = false;
+    bool watched = owner;
     for (const std::atomic<uint32_t>& size : gViewSizes) watched = watched || size.load(std::memory_order_relaxed) == desc.ByteWidth;
-    for (const std::atomic<uint32_t>& size : gCameraSizes) watched = watched || size.load(std::memory_order_relaxed) == desc.ByteWidth;
+    const uint64_t turns = gCameraTurns.load(std::memory_order_relaxed);
+    if (!alone && (!turns || live_policy::CameraTurn(reinterpret_cast<uintptr_t>(resource), turns)))
+        for (const std::atomic<uint32_t>& size : gCameraSizes)
+            watched = watched || size.load(std::memory_order_relaxed) == desc.ByteWidth;
     if (!watched) return;
     AcquireSRWLockExclusive(&gViews.lock);
     ViewStore::Pending* slot = nullptr;
@@ -5805,10 +6637,68 @@ inline bool Watching(const void* context, const std::atomic<const void*>& observ
     return false;
 }
 
+// SetWholeParts: the game's viewports (scissors) with the scene's part made whole in `whole`, or as they are. A game that
+// asks for them back is told the whole ones, and setting those again changes nothing.
+inline uint64_t WholeScreen(const void* context) noexcept
+{
+    const uint64_t screen = gWholeScreen.load(std::memory_order_acquire);
+    return screen && !tInside && gAttached.load(std::memory_order_acquire) && context == gImmediate.load(std::memory_order_relaxed)
+        ? screen : 0;
+}
+const D3D11_VIEWPORT* WholeViewports(uint64_t screen, UINT count, const D3D11_VIEWPORT* viewports,
+    D3D11_VIEWPORT (&whole)[kMaxViewports]) noexcept
+{
+    if (!viewports || !count || count > kMaxViewports) return viewports;
+    bool any = false;
+    for (UINT index = 0; index < count; ++index) {
+        whole[index] = viewports[index];
+        any |= creation_policy::WholeView(viewports[index].TopLeftX, viewports[index].TopLeftY, viewports[index].Width,
+            viewports[index].Height, uint32_t(screen >> 32), uint32_t(screen), whole[index].Width, whole[index].Height);
+    }
+    return any ? whole : viewports;
+}
+const D3D11_RECT* WholeScissors(uint64_t screen, UINT count, const D3D11_RECT* rects, D3D11_RECT (&whole)[kMaxViewports]) noexcept
+{
+    if (!rects || !count || count > kMaxViewports) return rects;
+    bool any = false;
+    for (UINT index = 0; index < count; ++index) {
+        whole[index] = rects[index];
+        float width = 0.0f, height = 0.0f;
+        if (!creation_policy::WholeView(float(rects[index].left), float(rects[index].top), float(rects[index].right),
+                float(rects[index].bottom), uint32_t(screen >> 32), uint32_t(screen), width, height))
+            continue;
+        whole[index].right = LONG(width);
+        whole[index].bottom = LONG(height);
+        any = true;
+    }
+    return any ? whole : rects;
+}
+
+// The Unmap hook, before the write it ends is copied (passcamera.1): where it changes the scene's camera in its buffer, the
+// draws so far ran with the one it had, and are counted with that. A pass is not one camera's alone: a first-person
+// game draws the hands into the scene's targets with a lens of their own (Unity's Render Objects with a camera override),
+// and only the last camera of a pass was seen before, however few draws it had.
+void CameraChanging(ID3D11Resource* resource) noexcept
+{
+    const uint32_t place = gCameraPlace.load(std::memory_order_relaxed);
+    if (place >= kViewFloats || !gPendingDraws.load(std::memory_order_relaxed) || !gCameraRead.load(std::memory_order_relaxed)) return;
+    bool changes = false;
+    AcquireSRWLockShared(&gViews.lock);
+    for (const ViewStore::Pending& pending : gViews.pending)
+        for (const ViewEntry& entry : gViews.entries)
+            if (pending.buffer == resource && entry.buffer == resource && pending.floats >= place + 16 && entry.floats >= place + 16)
+                changes = std::memcmp(entry.values + place, static_cast<const float*>(pending.data) + place, 16 * sizeof(float)) != 0;
+    ReleaseSRWLockShared(&gViews.lock);
+    if (!changes) return;
+    Locked lock;
+    if (State* const state = Live()) state->FlushDraws();
+}
+
 // True: `passViews` and `passDepth` go on in place of the game's (OpenRedirect's window).
 bool OnTargets(UINT count, ID3D11RenderTargetView* const* views, ID3D11DepthStencilView* depth, ID3D11RenderTargetView** passViews,
     ID3D11DepthStencilView*& passDepth) noexcept
 {
+    const cost::Timer timer(cost::kTargets);
     Locked lock;
     State* const state = Live();
     if (!state) return false;
@@ -5832,6 +6722,7 @@ void OnCleared() noexcept
     if (gJitterLive.load(std::memory_order_acquire) || state->redirect_.open) state->ForgetViewports();
     if (state->redirect_.open)
     {
+        state->ForgetWindowReads();
         state->redirect_.substituted = false;
         gSkipDraws.store(false, std::memory_order_relaxed);
     }
@@ -5860,6 +6751,7 @@ bool LeaveOutEffect(const void* context, uint32_t vertices, uint32_t instances) 
     const uint32_t asked = gEffects.load(std::memory_order_acquire);
     if (!asked || tInside || !census_policy::FullscreenDraw(vertices, instances) || context != gImmediate.load(std::memory_order_relaxed))
         return false;
+    const cost::Timer timer(cost::kPasses);
     TaaPending pending;
     bool replaced = false;
     {
@@ -5889,6 +6781,7 @@ bool ReplaceDispatch(const void* context, RunPass run, void* call, uint32_t grou
 {
     const uint32_t asked = gEffects.load(std::memory_order_acquire);
     if (!asked || tInside || context != gImmediate.load(std::memory_order_relaxed)) return false;
+    const cost::Timer timer(cost::kPasses);
     TaaPending pending;
     bool replaced = false;
     {
@@ -6078,6 +6971,7 @@ void OnStateReplaced(bool viewportsReplaced, bool listEnded, const ListCapture* 
     // with restoring gives back what was there, ours included.
     if (state->redirect_.open && viewportsReplaced)
     {
+        state->ForgetWindowReads();
         state->redirect_.substituted = false;
         gSkipDraws.store(false, std::memory_order_relaxed);
         state->ForgetViewports();
@@ -6484,8 +7378,10 @@ template<int Body> struct HookMap
             result = Original<MapFn, kMap, Body>()(c, resource, subresource, type, flags, mapped);
         }
         if (type == D3D11_MAP_WRITE_DISCARD && gViewWatch.load(std::memory_order_relaxed) && SUCCEEDED(result) && resource
-            && !subresource && mapped && mapped->pData && ViewContext(c))
+            && !subresource && mapped && mapped->pData && ViewContext(c)) {
+            const cost::Timer timer(cost::kBuffers);
             ViewMapped(resource, mapped->pData);
+        }
         return result;
     }
 };
@@ -6493,7 +7389,11 @@ template<int Body> struct HookUnmap
 {
     static void STDMETHODCALLTYPE Run(C* c, ID3D11Resource* resource, UINT subresource)
     {
-        if (gViewMapped.load(std::memory_order_relaxed) && resource && !subresource && ViewContext(c)) ViewUnmapping(resource);
+        if (gViewMapped.load(std::memory_order_relaxed) && resource && !subresource && ViewContext(c)) {
+            const cost::Timer timer(cost::kBuffers);
+            CameraChanging(resource);
+            ViewUnmapping(resource);
+        }
         Passing passing;
         Original<UnmapFn, kUnmap, Body>()(c, resource, subresource);
     }
@@ -6618,6 +7518,9 @@ template<int Body> struct HookRSSetViewports
 {
     static void STDMETHODCALLTYPE Run(C* c, UINT count, const D3D11_VIEWPORT* viewports)
     {
+        // First, so that everything here takes the whole part for the game's own viewport (SetWholeParts).
+        D3D11_VIEWPORT whole[kMaxViewports];
+        if (const uint64_t screen = WholeScreen(c)) viewports = WholeViewports(screen, count, viewports, whole);
         // With no offset set and no redirect open the flags are the whole hook. Otherwise the call may go on from
         // OnViewports in moved or scaled form.
         if ((gJitterLive.load(std::memory_order_acquire) || gRedirectLive.load(std::memory_order_acquire)) && Watching(c, gImmediate)
@@ -6679,6 +7582,8 @@ template<int Body> struct HookRSSetScissorRects
 {
     static void STDMETHODCALLTYPE Run(C* c, UINT count, const D3D11_RECT* rects)
     {
+        D3D11_RECT whole[kMaxViewports];
+        if (const uint64_t screen = WholeScreen(c)) rects = WholeScissors(screen, count, rects, whole);
         // With no redirect open the flag is the whole hook.
         if (gRedirectLive.load(std::memory_order_acquire) && Watching(c, gImmediate) && OnScissors(count, rects)) return;
         Passing passing;
@@ -7230,6 +8135,7 @@ void DetachHeld() noexcept
 {
     gWatchScale.store(false, std::memory_order_release);
     gSeparateTaaOutput.store(false, std::memory_order_release);
+    gSeparateTaaScaled.store(false, std::memory_order_release);
     gAttached.store(false, std::memory_order_release);
     // mipbias.1: the game's samplers go on as they are until the feed sets a bias again. Twins stay with their samplers.
     gMipBiasCenti.store(0, std::memory_order_release);
@@ -7420,12 +8326,17 @@ bool CaptureFrame(Capture& out) noexcept
     return state->CaptureFrame(out);
 }
 
-bool OfferGameInput(const GameInput& in) noexcept
+bool OfferGameInput(const GameInput& in, const char** why) noexcept
 {
-    if (!gAttached.load(std::memory_order_acquire)) return false;
-    Locked lock;
-    State* const state = Live();
-    return state && state->OfferGameInput(in);
+    const char* reason = "not_attached";
+    bool taken = false;
+    if (gAttached.load(std::memory_order_acquire)) {
+        Locked lock;
+        State* const state = Live();
+        taken = state && state->OfferGameInput(in, reason);
+    }
+    if (why) *why = taken ? "" : reason;
+    return taken;
 }
 
 void EndFrame() noexcept
@@ -7543,13 +8454,28 @@ void NoteTaaMiss(const char* why) noexcept
     tTaaMiss = why;
 }
 
-void SetTaaEvent(bool on, bool requireTrace, bool separateOutput) noexcept
+void SetTaaEvent(bool on, bool requireTrace, bool separateOutput, bool separateScaled) noexcept
 {
     // A disabled event must not re-enable the older copy-only TAA path for
     // generic engines while a different scene provider owns the frame.
     gRequireTrace.store(requireTrace, std::memory_order_release);
     gSeparateTaaOutput.store(on && separateOutput, std::memory_order_release);
+    gSeparateTaaScaled.store(on && separateScaled, std::memory_order_release);
     gTaaEvent.store(on, std::memory_order_release);
+}
+
+void SetMotionFamily(uint32_t family) noexcept
+{
+    gMotionFamily.store(engine_motion::Family(family), std::memory_order_release);
+}
+
+void SetCameraOffset(CameraOffset source) noexcept { gCameraOffset.store(source, std::memory_order_release); }
+
+void SetWholeParts(uint32_t width, uint32_t height) noexcept
+{
+    const uint64_t screen = width && height ? uint64_t(width) << 32 | height : 0;
+    if (gWholeScreen.exchange(screen, std::memory_order_acq_rel) != screen && screen)
+        LogLine(L"the scene's viewports are drawn whole from now on when they are a pixel short of a part of %ux%u", width, height);
 }
 
 void SetScaleDraw(ScaleHandler handler, uint32_t width, uint32_t height, bool urp) noexcept
@@ -7644,11 +8570,11 @@ void DescribeCamera(char* text, size_t count) noexcept
     if (!state) return;
     const auto& u = state->camera_;
     snprintf(text, count,
-        "scene_camera switch=%d bytes=%u offset=%u packing=%s looks=%llu reads=%llu frames=%llu cameras=%llu several=%llu "
+        "scene_camera switch=%d bytes=%u offset=%u packing=%s alone=%d looks=%llu reads=%llu frames=%llu cameras=%llu several=%llu "
         "refused=%llu no_copy=%llu no_camera=%llu past_offset=%llu ties=%llu moves=%llu taa_jitter=%llu searching=%u reports=%u "
         "dumps=%u jitter=(%.3f, %.3f) fov=%.2f pixels=%.3f",
         gCameraRead.load(std::memory_order_relaxed) ? 1 : 0, u.knownBytes, u.known.offset, u.known.columns ? "columns" : "rows",
-        static_cast<unsigned long long>(u.looks), static_cast<unsigned long long>(u.reads),
+        u.owners.Alone() ? 1 : 0, static_cast<unsigned long long>(u.looks), static_cast<unsigned long long>(u.reads),
         static_cast<unsigned long long>(u.frames), static_cast<unsigned long long>(u.cameras),
         static_cast<unsigned long long>(u.several), static_cast<unsigned long long>(u.refused),
         static_cast<unsigned long long>(u.noCopy), static_cast<unsigned long long>(u.noCamera),
@@ -7688,7 +8614,7 @@ RedirectOutcome LastRedirect() noexcept
         out.binds = frame.binds;
         out.cameraBinds = frame.cameraBinds;
         out.substitutions = frame.substitutions;
-        out.copied = frame.copied != 0;
+        out.stretched = frame.stretched != 0;
         out.why = frame.why ? frame.why : "";
     }
     return out;
@@ -7738,6 +8664,12 @@ bool RecycleEffectIdentity(ID3D11Resource* resource) noexcept
     Locked lock;
     return resource && EffectSerial(resource, false) != 0
         && SUCCEEDED(resource->SetPrivateData(kEffectIdentity, 0, nullptr));
+}
+
+void ForgetTone() noexcept
+{
+    Locked lock;
+    if (State* const state = Live()) state->tone_ = State::ToneWatch{};
 }
 
 void Reset() noexcept

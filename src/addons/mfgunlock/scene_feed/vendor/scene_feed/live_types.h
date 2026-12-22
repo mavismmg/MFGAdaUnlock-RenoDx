@@ -66,6 +66,9 @@ struct SceneCapture
     uint32_t gameJitterPeriod = 0;
     // The game's anti-aliasing pass was found and ran on this frame (live11::Capture::taaKept): no DLSS on top of it.
     bool taaKept = false;
+    // unrealup.1, DirectX 12: the pass as the game recorded it, kept or left out: the part of its picture the scene
+    // fills, and its output. 0: none found.
+    uint32_t taaWidth = 0, taaHeight = 0, taaOutputWidth = 0, taaOutputHeight = 0;
     // The game's own ClipToPrevClip for this frame, in FeedFrame::camera's form (ue4view.1: Unreal Engine's view
     // buffer, live11::Capture::camera). The composer's fill and the generator take it in place of the fit.
     // unityview.1: `gameCameraStored`: made from the camera at the scene's depth draws (live11::Capture::cameraStored;
@@ -104,6 +107,12 @@ struct SceneColor
     // render textures upside down there and turns the picture over when it copies one to the screen). The composer
     // then also writes its outputs the presented image's way up, for the generator (FeedFrame::screenDepth).
     bool upsideDown = false;
+    // gameprofile.4: display values in a float format: the pass that reads the picture writes it to an 8-bit back buffer
+    // without another tone curve. DLSS is not told it is HDR.
+    bool display = false;
+    // taatone.1: DLSS's image goes into its target out of sRGB: a float image of a game's that holds its 8-bit picture
+    // that way (live11::ColourPass::decodedOutput). The picture itself is as stored.
+    bool decodeOutput = false;
     // Active subrectangle inside a padded allocation. The composer and upscaler both consume this region.
     bool partial = false;
     uint32_t left = 0, top = 0;

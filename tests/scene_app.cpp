@@ -19,8 +19,15 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <string>
+
+#include <nvsdk_ngx.h>
+#include <nvsdk_ngx_defs.h>
+#include <nvsdk_ngx_params.h>
 
 #include "assume_focus.hpp"
+#include "crash_note.hpp"
 
 using Microsoft::WRL::ComPtr;
 using namespace DirectX;
@@ -33,30 +40,6 @@ namespace {
 }
 void Check(HRESULT hr, const char* what) {
   if (FAILED(hr)) Fail(what, hr);
-}
-// Where a crash was, in the output: the script's log then says whose code it is.
-LONG CALLBACK Crashed(EXCEPTION_POINTERS* info) {
-  if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION) return EXCEPTION_CONTINUE_SEARCH;
-  static LONG once = 0;
-  if (InterlockedIncrement(&once) > 3) return EXCEPTION_CONTINUE_SEARCH;
-  void* stack[24]{};
-  const USHORT count = RtlCaptureStackBackTrace(0, 24, stack, nullptr);
-  char text[4096];
-  int used = std::snprintf(text, sizeof(text), "scene_app: access violation at %p:", info->ExceptionRecord->ExceptionAddress);
-  for (USHORT i = 0; i < count && used < 3800; ++i) {
-    HMODULE module = nullptr;
-    char name[MAX_PATH] = "?";
-    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           static_cast<LPCSTR>(stack[i]), &module))
-      GetModuleFileNameA(module, name, MAX_PATH);
-    const char* base = std::strrchr(name, '\\');
-    used += std::snprintf(text + used, sizeof(text) - used, " %s+0x%llx", base ? base + 1 : name,
-                          static_cast<unsigned long long>(static_cast<char*>(stack[i]) - reinterpret_cast<char*>(module)));
-  }
-  text[used++] = '\n';
-  DWORD written = 0;
-  WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), text, DWORD(used), &written, nullptr);
-  return EXCEPTION_CONTINUE_SEARCH;
 }
 constexpr char kShader[] = R"(
 cbuffer Frame : register(b0) { row_major float4x4 vp; row_major float4x4 prev; float4 size; };
@@ -128,7 +111,94 @@ DXGI_SWAP_CHAIN_DESC1 ChainDesc(UINT w, UINT h) {
   return d;
 }
 
+std::filesystem::path FindNgxCore() {
+  wchar_t path[MAX_PATH]{};
+  DWORD size = sizeof(path);
+  if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\NVIDIA Corporation\\Global\\NGXCore", L"FullPath", RRF_RT_REG_SZ,
+                   nullptr, path, &size) == ERROR_SUCCESS) {
+    const auto candidate = std::filesystem::path(path) / L"_nvngx.dll";
+    if (std::filesystem::exists(candidate)) return candidate;
+  }
+  std::filesystem::path newest;
+  std::filesystem::file_time_type newest_time{};
+  std::error_code ec;
+  for (const auto& entry :
+       std::filesystem::directory_iterator(L"C:\\Windows\\System32\\DriverStore\\FileRepository", ec)) {
+    if (entry.path().filename().wstring().rfind(L"nv_dispi.inf_amd64_", 0) != 0) continue;
+    const auto candidate = entry.path() / L"_nvngx.dll";
+    if (!std::filesystem::exists(candidate)) continue;
+    const auto time = std::filesystem::last_write_time(candidate, ec);
+    if (newest.empty() || time > newest_time) newest = candidate, newest_time = time;
+  }
+  return newest;
+}
+
+
+// A DirectX 11 game's own DLSS (Rise of the Tomb Raider): it starts and ends NGX while Streamline already runs, for the
+// options menu, and later starts it again and calls DLSS every frame.
+struct Ngx11 {
+  HMODULE core = nullptr;
+  NVSDK_NGX_Parameter* parameters = nullptr;
+  NVSDK_NGX_Handle* handle = nullptr;
+  template <class F> F Entry(const char* name) {
+    const auto found = reinterpret_cast<F>(GetProcAddress(core, name));
+    if (!found) Fail(name, 0, 77);
+    return found;
+  }
+  static void Good(NVSDK_NGX_Result result, const char* what) { if (NVSDK_NGX_FAILED(result)) Fail(what, long(result)); }
+  void Start(ID3D11Device* device) {
+    if (!core) core = LoadLibraryW(FindNgxCore().c_str());
+    if (!core) Fail("_nvngx.dll", GetLastError(), 77);
+    wchar_t exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    const std::wstring folder = std::filesystem::path(exe).parent_path().wstring();
+    const wchar_t* paths[]{folder.c_str()};
+    NVSDK_NGX_FeatureCommonInfo info{};
+    info.PathListInfo = {paths, 1};
+    using Init = NVSDK_NGX_Result(NVSDK_CONV*)(const char*, NVSDK_NGX_EngineType, const char*, const wchar_t*, ID3D11Device*, NVSDK_NGX_Version, const NVSDK_NGX_FeatureCommonInfo*);
+    Good(Entry<Init>("NVSDK_NGX_D3D11_Init_ProjectID")("6f1b7a3e-1d2c-4e5f-9a8b-0c1d2e3f4a5b", NVSDK_NGX_ENGINE_TYPE_CUSTOM, "1.0",
+                                                      folder.c_str(), device, NVSDK_NGX_Version_API, &info), "NGX 11 init");
+    Good(Entry<NVSDK_NGX_Result(NVSDK_CONV*)(NVSDK_NGX_Parameter**)>("NVSDK_NGX_D3D11_GetCapabilityParameters")(&parameters), "NGX 11 parameters");
+    int available = 0;
+    parameters->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &available);
+    if (!available) Fail("DLSS SR not available", 0, 77);
+  }
+  void End(ID3D11Device* device) {
+    (void)device;
+    Good(Entry<NVSDK_NGX_Result(NVSDK_CONV*)()>("NVSDK_NGX_D3D11_Shutdown")(), "NGX 11 shutdown");
+    parameters = nullptr;
+  }
+  void Create(ID3D11DeviceContext* context, UINT width, UINT height) {
+    parameters->Set(NVSDK_NGX_Parameter_Width, width);
+    parameters->Set(NVSDK_NGX_Parameter_Height, height);
+    parameters->Set(NVSDK_NGX_Parameter_OutWidth, width);
+    parameters->Set(NVSDK_NGX_Parameter_OutHeight, height);
+    parameters->Set(NVSDK_NGX_Parameter_PerfQualityValue, int(NVSDK_NGX_PerfQuality_Value_DLAA));
+    parameters->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, int(NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure));
+    using CreateFn = NVSDK_NGX_Result(NVSDK_CONV*)(ID3D11DeviceContext*, NVSDK_NGX_Feature, NVSDK_NGX_Parameter*, NVSDK_NGX_Handle**);
+    Good(Entry<CreateFn>("NVSDK_NGX_D3D11_CreateFeature")(context, NVSDK_NGX_Feature_SuperSampling, parameters, &handle), "NGX 11 create");
+  }
+  void Evaluate(ID3D11DeviceContext* context, ID3D11Resource* color, ID3D11Resource* depth, ID3D11Resource* motion, ID3D11Resource* output, UINT width, UINT height) {
+    parameters->Set(NVSDK_NGX_Parameter_Color, color);
+    parameters->Set(NVSDK_NGX_Parameter_Depth, depth);
+    parameters->Set(NVSDK_NGX_Parameter_MotionVectors, motion);
+    parameters->Set(NVSDK_NGX_Parameter_Output, output);
+    parameters->Set(NVSDK_NGX_Parameter_Jitter_Offset_X, 0.0f);
+    parameters->Set(NVSDK_NGX_Parameter_Jitter_Offset_Y, 0.0f);
+    parameters->Set(NVSDK_NGX_Parameter_MV_Scale_X, float(width));  // the scene's vectors are in parts of the picture
+    parameters->Set(NVSDK_NGX_Parameter_MV_Scale_Y, float(height));
+    parameters->Set(NVSDK_NGX_Parameter_Reset, 0);
+    parameters->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, width);
+    parameters->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, height);
+    using EvaluateFn = NVSDK_NGX_Result(NVSDK_CONV*)(ID3D11DeviceContext*, const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter*, void*);
+    Good(Entry<EvaluateFn>("NVSDK_NGX_D3D11_EvaluateFeature")(context, handle, parameters, nullptr), "NGX 11 evaluate");
+  }
+};
+
 struct App11 final : App {
+  bool dlss = false, probe = false;  // the game's own DLSS; only the start and end of NGX before it
+  Ngx11 ngx;
+  ComPtr<ID3D11Texture2D> color_tex, motion_tex, depth_tex, output_tex;
   ComPtr<ID3D11Device> device;
   ComPtr<ID3D11DeviceContext> context;
   ComPtr<IDXGISwapChain1> chain;
@@ -159,6 +229,14 @@ struct App11 final : App {
     Check(device->CreateRenderTargetView(color.Get(), nullptr, &color_rtv), "color rtv");
     Check(device->CreateRenderTargetView(motion.Get(), nullptr, &motion_rtv), "motion rtv");
     Check(device->CreateShaderResourceView(color.Get(), nullptr, &color_srv), "color srv");
+    if (!dlss) return;
+    color_tex = color; motion_tex = motion; depth_tex = depth;
+    d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    d.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+    Check(device->CreateTexture2D(&d, nullptr, &output_tex), "output");
+    color_srv.Reset();
+    Check(device->CreateShaderResourceView(output_tex.Get(), nullptr, &color_srv), "output srv");
+    ngx.Create(context.Get(), width, height);
   }
   void Start() override {
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
@@ -172,6 +250,14 @@ struct App11 final : App {
     Check(adapter->GetParent(IID_PPV_ARGS(&factory)), "GetParent");
     const auto desc = ChainDesc(width, height);
     Check(factory->CreateSwapChainForHwnd(device.Get(), window, &desc, nullptr, nullptr, &chain), "swap chain 11");
+    if (dlss || probe) {
+      ComPtr<ID3D11Device> first;  // of its own, gone before the game's DLSS starts
+      Check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &level, 1, D3D11_SDK_VERSION, &first, nullptr, nullptr), "first device");
+      ngx.Start(first.Get());
+      ngx.End(first.Get());
+      first.Reset();
+      if (dlss) ngx.Start(device.Get());
+    }
     const auto a = Compile("SceneVs", "vs_5_0"), b = Compile("ScenePs", "ps_5_0"), c = Compile("FullVs", "vs_5_0"),
                d = Compile("PostPs", "ps_5_0");
     Check(device->CreateVertexShader(a->GetBufferPointer(), a->GetBufferSize(), nullptr, &scene_vs), "vs");
@@ -213,6 +299,14 @@ struct App11 final : App {
     for (UINT i = 0; i < kDraws; ++i) {
       context->VSSetConstantBuffers(1, 1, per_draw[i].GetAddressOf());
       context->DrawInstanced(36, kPerDraw, 0, 0);
+    }
+    if (dlss) {
+      context->OMSetRenderTargets(0, nullptr, nullptr);
+      ngx.Evaluate(context.Get(), color_tex.Get(), depth_tex.Get(), motion_tex.Get(), output_tex.Get(), width, height);
+      context->RSSetViewports(1, &view);
+      context->RSSetState(raster.Get());
+      context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+      context->PSSetConstantBuffers(0, 1, constants.GetAddressOf());
     }
     context->OMSetRenderTargets(1, back.GetAddressOf(), nullptr);
     context->VSSetShader(full_vs.Get(), nullptr, 0);
@@ -431,10 +525,12 @@ int main(int argc, char** argv) {
   if (argc < 2) Fail("usage: scene_app <11|12> [seconds] [--velocity] [--resize]");
   const int api = std::atoi(argv[1]);
   double seconds = 10;
-  bool velocity = false, resize = false, orderly = true;
+  bool velocity = false, resize = false, orderly = true, dlss11 = false, ngx11 = false;
   for (int i = 2; i < argc; ++i) {
     if (!std::strcmp(argv[i], "--velocity")) velocity = true;
     else if (!std::strcmp(argv[i], "--resize")) resize = true;
+    else if (!std::strcmp(argv[i], "--dlss11")) dlss11 = velocity = true;  // DirectX 11: the game's own DLSS, in every frame
+    else if (!std::strcmp(argv[i], "--ngx11")) ngx11 = true;               // DirectX 11: it only starts and ends NGX
     else if (!std::strcmp(argv[i], "--abrupt")) orderly = false;  // ends without letting go of anything
     else seconds = std::atof(argv[i]);
   }
@@ -446,11 +542,13 @@ int main(int argc, char** argv) {
   RegisterClassW(&c);
   static App11 app11;
   static App12 app12;
+  app11.dlss = dlss11;
+  app11.probe = ngx11;
   App& app = api == 11 ? static_cast<App&>(app11) : app12;
   app.velocity = velocity;
   RECT rect{0, 0, LONG(app.width), LONG(app.height)};
   AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE);
-  app.window = CreateWindowExW(0, c.lpszClassName, L"scene_app", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 60, 60, rect.right - rect.left,
+  app.window = CreateWindowExW(WS_EX_TOPMOST, c.lpszClassName, L"scene_app", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 60 + int(GetCurrentProcessId() % 16) * 40, 60 + int(GetCurrentProcessId() % 7) * 40, rect.right - rect.left,
                                rect.bottom - rect.top, nullptr, nullptr, c.hInstance, nullptr);
   SetForegroundWindow(app.window);
   assume_focus::Install(app.window);

@@ -500,6 +500,7 @@ static HRESULT STDMETHODCALLTYPE LegacyFactoryHook(IDXGIFactory* factory,IUnknow
   if(FAILED(hr)) return hr;
   return replacement.CopyTo(out);
 }
+void InstallForScene() noexcept { Install(); }  // 1.13.1: before a Vulkan game's chain
 bool Install() {
   if(single_overlay::native::InsideLoader() || StreamlineStopping()) return false;
   DiscoverStreamline();

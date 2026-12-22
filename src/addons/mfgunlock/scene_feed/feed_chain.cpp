@@ -495,7 +495,11 @@ bool CreateSeatChain(IDXGIFactory2* factory, IUnknown* queue, HWND window, const
   const uint64_t changes = callbacks().format_changes ? callbacks().format_changes() : 0;
   ComPtr<IDXGISwapChain1> created;
   t_creating = true;
-  const HRESULT hr = streamline->CreateSwapChainForHwnd(seat::CreationQueue(queue), window, &chain_desc, fullscreen, output, &created);
+  HRESULT hr;
+  {
+    const seat::PresentQueues present_queues(queue);
+    hr = streamline->CreateSwapChainForHwnd(seat::CreationQueue(queue), window, &chain_desc, fullscreen, output, &created);
+  }
   t_creating = false;
   if (FAILED(hr) || !created) return refuse("create", hr);
   if (callbacks().format_changes && callbacks().format_changes() != changes) {
@@ -550,7 +554,7 @@ HRESULT STDMETHODCALLTYPE CreateForHwnd(IDXGIFactory2* self, IUnknown* device, H
   if (window != nullptr && desc != nullptr && chain != nullptr && !Passes(_ReturnAddress(), device) &&
       Take(self, device, window, *desc, fullscreen, output, chain))
     return S_OK;
-  return g_real_hwnd(self, device, window, desc, fullscreen, output, chain);
+  return g_real_hwnd(self, seat::PresentQueues::Wrapped(device), window, desc, fullscreen, output, chain);
 }
 HRESULT STDMETHODCALLTYPE CreateLegacy(IDXGIFactory* self, IUnknown* device, DXGI_SWAP_CHAIN_DESC* desc, IDXGISwapChain** chain) {
   if (desc != nullptr && desc->OutputWindow != nullptr && chain != nullptr && !Passes(_ReturnAddress(), device)) {
@@ -576,7 +580,7 @@ HRESULT STDMETHODCALLTYPE CreateLegacy(IDXGIFactory* self, IUnknown* device, DXG
       return S_OK;
     }
   }
-  return g_real_legacy(self, device, desc, chain);
+  return g_real_legacy(self, seat::PresentQueues::Wrapped(device), desc, chain);
 }
 // ReShade's module, under whatever name it was installed.
 HMODULE ReShadeModule() noexcept {

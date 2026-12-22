@@ -30,6 +30,7 @@ std::atomic_bool g_xemfg_chain{false};
 std::atomic_bool g_subscribed{false};  // a game with DLSS: its FSR and XeSS calls go to sl_host or the XeMFG adapter
 
 bool AskedFor() noexcept { return g_callbacks.wanted != nullptr && g_callbacks.wanted(); }
+std::atomic_bool g_dlss_in_12{false};    // a game with DLSS made its DirectX 12 device: the other routes have it
 bool Xemfg() noexcept { return g_callbacks.xemfg != nullptr && g_callbacks.xemfg(); }
 bool InsideLoader() noexcept { return single_overlay::native::InsideLoader(); }
 
@@ -87,6 +88,7 @@ bool SubscriberWants() noexcept { return AskedFor(); }
 DWORD WINAPI Watcher(void*) {
   for (;;) {
     inputs::Discover();
+    if (g_callbacks.discover_ngx != nullptr) g_callbacks.discover_ngx();
     Sleep(2000);
   }
 }
@@ -101,14 +103,17 @@ void StartWatcher() noexcept {
 // The feed is off because the game has DLSS: only its FSR and XeSS calls are read, for the part of the addon that
 // serves such a game.
 void SubscribeForDlssGame() noexcept {
-  if (std::strncmp(live::Refusal(), "game_inputs", 11) != 0 || !live::Config().gameInputs) return;
+  if (!live::GameHasDlss() || !live::Config().gameInputs) return;
   if (!g_subscribed.exchange(true)) inputs::SetFeedHandler(&OnDlssGameCall, &SubscriberWants);
   inputs::Discover();
   StartWatcher();
 }
 }  // namespace
 
-void Initialize(const Callbacks& callbacks) noexcept { g_callbacks = callbacks; }
+void Initialize(const Callbacks& callbacks) noexcept {
+  g_callbacks = callbacks;
+  live::AnswerModelOverride();  // stores pointers only: DllMain calls this
+}
 const Callbacks& callbacks() noexcept { return g_callbacks; }
 std::wstring SettingsFile() {
   wchar_t path[2048]{};
@@ -119,13 +124,26 @@ std::wstring SettingsFile() {
   return file + L"MFGAdaUnlock.ini";
 }
 
-bool Wanted() noexcept { return AskedFor() && !InsideLoader() && live::Wanted(); }
-const char* Refusal() noexcept { return !AskedFor() ? "switched_off" : InsideLoader() ? "loader_lock" : live::Refusal(); }
+// A game with DLSS of its own is the feed's in DirectX 11 only.
+bool DlssElsewhere() noexcept {
+  return live::GameHasDlss() && (g_dlss_in_12 || (single_overlay::graphics_api::Seen() & single_overlay::graphics_api::kD3D11) == 0);
+}
+bool Wanted() noexcept { return AskedFor() && !InsideLoader() && live::Wanted() && !DlssElsewhere(); }
+const char* Refusal() noexcept {
+  if (!AskedFor()) return "switched_off";
+  if (InsideLoader()) return "loader_lock";
+  return live::Wanted() && DlssElsewhere() ? "game_inputs_on_disk" : live::Refusal();
+}
+void OnNgxEvaluate11(void* context, const void* parameters) noexcept {
+  if (!Wanted()) return;
+  inputs::OnDlssEvaluate11(static_cast<ID3D11DeviceContext*>(context), static_cast<const NVSDK_NGX_Parameter*>(parameters));
+}
 
 void OnDevice12(ID3D12Device* device) noexcept {
   if (device == nullptr || single_overlay::gInsideOverlay || !AskedFor() || InsideLoader()) return;
   single_overlay::graphics_api::Note(single_overlay::graphics_api::kD3D12);
-  if (!live::Wanted()) {
+  if (live::GameHasDlss() && !SeatChainUp() && !g_xemfg_chain) g_dlss_in_12 = true;
+  if (!Wanted()) {
     SubscribeForDlssGame();
     return;
   }
@@ -135,11 +153,13 @@ void OnDevice12(ID3D12Device* device) noexcept {
   live::OnDeviceD3D12(native.Get());
   StartWatcher();
 }
+bool DlssgStarted() noexcept { return ::scene_feed::seat_dlssg::Started(); }
 void OnDevice11() noexcept {
   if (single_overlay::gInsideOverlay || !AskedFor() || InsideLoader()) return;
   single_overlay::graphics_api::Note(single_overlay::graphics_api::kD3D11);
-  if (!live::Wanted()) return;
+  if (!Wanted()) return;
   if (!Xemfg()) InstallFactoryHooks();
+  if (live::GameHasDlss()) live::BeforeNgxD3D11Init();  // the game starts NGX next, and NGX keeps the first model it loads
   StartWatcher();
 }
 
@@ -193,8 +213,15 @@ Status Read() noexcept {
   Status out;
   out.wanted = Wanted();
   out.refusal = Refusal();
+  const live::Status status = AskedFor() && !InsideLoader() ? live::Snapshot() : live::Status{};
+  out.refusal_file = status.refusalFile;
   if (!out.wanted) return out;
-  const live::Status status = live::Snapshot();
+  out.start_why = status.dlssgStartWhy;
+  out.vulkan = status.vulkan;
+  out.depth_empty = status.depthEmpty;
+  out.speed_fps = status.gameSpeedFps;
+  out.speed_held = status.gameSpeedFps != 0 && status.gameSpeedSwitch && status.gameSpeedMod[0] == '\0';
+  out.speed_mod = status.gameSpeedMod;
   out.dlssg_seat = SeatChainUp() && status.seat == policy::Seat::eDlssg;
   out.xemfg_seat = g_xemfg_chain && status.seat == policy::Seat::eXemfg;
   out.bridged = status.bridged;
@@ -234,7 +261,7 @@ std::string Describe() {
   if (!AskedFor()) return "off";
   const Status s = Read();
   if (!s.wanted) {
-    std::string text = std::string("not used: ") + s.refusal;
+    std::string text = std::string("not used: ") + s.refusal + (*s.refusal_file ? std::string(" (") + s.refusal_file + ")" : std::string());
     if (g_subscribed) {
       const auto game = inputs::Snapshot();
       text += "; the game's FSR/XeSS calls read for the game's DLSS route: " +
@@ -246,7 +273,10 @@ std::string Describe() {
   static constexpr const char* kMotion[] = {"none", "game", "game's upscaler", "picture camera", "zero"};
   const auto size = [](uint32_t w, uint32_t h) { return std::to_string(w) + "x" + std::to_string(h); };
   std::string text = s.dlssg_seat ? "DLSS-G seat" : s.xemfg_seat ? "XeMFG seat" : std::string("no generator (") + s.seat_why + ")";
-  if (s.bridged) text += ", DirectX 11 through DirectX 12";
+  if (s.bridged) text += s.vulkan ? ", Vulkan through DirectX 12" : ", DirectX 11 through DirectX 12";
+  if (*s.start_why) text += std::string(" (start failed at ") + s.start_why + ")";
+  if (s.depth_empty) text += ", the game draws no depth (2D)";
+  if (s.speed_fps != 0) text += ", game speed right up to " + std::to_string(s.speed_fps) + " FPS (" + (s.speed_held ? "held" : *s.speed_mod ? s.speed_mod : "not held") + ")";
   text += std::string("; inputs ") + (*s.inputs ? s.inputs : "found while the game draws") + ", depth " + (s.depth ? "yes" : "no") +
           ", vectors " + kMotion[s.motion] + (s.decoding[0] ? std::string(" (") + s.decoding + ")" : "") + ", " +
           size(s.width, s.height) + ", frames fed " + std::to_string(s.frames);

@@ -21,7 +21,8 @@
 
 namespace scene_feed::live11
 {
-struct TaaPass;   // live_d3d11.h
+struct ColourPass;   // live_d3d11.h
+struct TaaPass;      // live_d3d11.h
 }
 
 namespace scene_feed::bridge
@@ -66,6 +67,10 @@ bool Capture(live::SceneCapture& out) noexcept;
 // same size or no bridge is active. Valid inside the presentation chain's Present, like Capture.
 bool Color(live::SceneColor& out) noexcept;
 
+// gameprofile.4: the game's anti-aliasing passes that draw the screen themselves (live11::ColourPass::direct) and were
+// filled in by DLSS, or stretched where it did not run, since the process started.
+uint64_t DirectPasses() noexcept;
+
 // One line for the feed's periodic log entry (sizes, formats, copy path, what the DirectX 11 observer saw).
 void Describe(char* text, size_t count) noexcept;
 
@@ -99,4 +104,10 @@ const char* SceneWhy() noexcept;
 // the live chain's anti-aliasing event (alpha.29's, for Unreal's pass): its picture is the scene, its output where
 // DLSS's image goes. True: DLSS's image is in the output (XeSS need not run).
 bool GameUpscale(const live11::TaaPass& pass) noexcept;
+// urpdirect.1: the draw with which Unity's Universal pipeline stretches its scaled camera image over a target of the back
+// buffer's size, about to run on the game's render thread (live11::ScaleHandler). The scene event's work, with that image
+// as the scene. True: `*read` is a view of DLSS's image, for that one draw to read in the camera image's place; the game's
+// own shader and everything it draws afterwards stay. False: nothing changed. The chain's lock is taken here and the
+// feed's inside it, as at a present: never call it with the feed's held.
+bool ScaleEvent(const live11::ColourPass& pass, ID3D11ShaderResourceView** read) noexcept;
 }

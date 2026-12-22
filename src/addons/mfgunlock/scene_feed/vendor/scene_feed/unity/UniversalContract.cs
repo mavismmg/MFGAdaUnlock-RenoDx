@@ -1,14 +1,17 @@
 // Only the compile and test reference for Unity.RenderPipelines.Universal.Runtime.
 using System.Collections.Generic;
+using UnityEngine.Rendering.RenderGraphModule;
 namespace UnityEngine.Rendering.Universal
 {
     public struct RenderingData {}
     public enum CameraRenderType { Base, Overlay }
+    public enum AntialiasingMode { None, FastApproximateAntialiasing, SubpixelMorphologicalAntiAliasing, TemporalAntiAliasing }
     public enum ScriptableRenderPassInput { Motion = 8 }
     public enum RenderPassEvent { BeforeRenderingPostProcessing = 550 }
     public class UniversalAdditionalCameraData : Behaviour
     {
         public CameraRenderType renderType { get; set; }
+        public AntialiasingMode antialiasing { get; set; }
         public ScriptableRenderer scriptableRenderer { get; set; }
     }
     public abstract class ScriptableRendererFeature : ScriptableObject
@@ -22,6 +25,9 @@ namespace UnityEngine.Rendering.Universal
         public RenderPassEvent renderPassEvent { get; set; }
         public void ConfigureInput(ScriptableRenderPassInput mask) { input = mask; }
         public abstract void Execute(ScriptableRenderContext context, ref RenderingData data);
+        // Unity 6 only. Its own version writes a warning to the player's log, every frame.
+        public int unrecorded;
+        public virtual void RecordRenderGraph(RenderGraph graph, ContextContainer frame) { ++unrecorded; }
     }
     public abstract class ScriptableRenderer
     {
@@ -33,7 +39,9 @@ namespace UnityEngine.Rendering.Universal
         public void Draw()
         {
             RenderingData data = new RenderingData();
+            int first = queue.Count;
             foreach (var feature in rendererFeatures) feature.AddRenderPasses(this, ref data);
+            for (int i = first; i < queue.Count; ++i) queue[i].RecordRenderGraph(null, null);
         }
     }
     public class MotionVectorRenderPass

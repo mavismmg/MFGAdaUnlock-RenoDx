@@ -1296,7 +1296,7 @@ enum class Str : unsigned {
   kFeedDlssDesc_e16,
   kFeedDlssMode_e17,
   kFeedDlssModeDesc_e18,
-  kFeedModeGame_e19,
+  kFeedGameSpeed_e19,
   kDlaa_e31,
   kFeedModeQuality_e20,
   kFeedModeBalanced_e21,
@@ -1308,6 +1308,9 @@ enum class Str : unsigned {
   kFeedDlssFiles_e27,
   kFeedRoute_e28,
   kFeedRouteDesc_e29,
+  kFeedGameSpeedDesc_e32,
+  kFeedFlat_e33,
+  kFeedOwnFiles_e34,
   kCount
 };
 }  // namespace mfgunlock::i18n

@@ -152,6 +152,39 @@ inline Write PlanWrite(const Found& found, uint32_t width, uint32_t height) noex
     return out;
 }
 
+// fromsoftres.5: the engine compares its two structs and does nothing while they are equal. An ask for the pair they
+// hold, while the game renders at another size (the player's pair was put back under a smaller picture, or the buffers
+// did not follow an earlier ask), needs a difference first: the current struct gets the game's size.
+inline bool NeedsDifference(const Found& found, uint32_t width, uint32_t height, uint32_t gameWidth, uint32_t gameHeight) noexcept
+{
+    if (!found.found || found.wanted == SIZE_MAX || found.block.mode < 0 || found.block.mode > 2) return false;
+    return found.block.width[found.block.mode] == int32_t(width) && found.block.height[found.block.mode] == int32_t(height)
+        && PlausibleSize(int32_t(gameWidth), int32_t(gameHeight)) && (gameWidth != width || gameHeight != height);
+}
+
+// fromsoftres.5: the player's own resolution for the screen mode, put back into both structs after an ask was applied.
+// The engine saves its current struct when the player leaves its options menu (eldenring.exe 2.7.2.0: 0x140E94540), so an
+// ask left there became the player's setting (Elden Ring, 22 Dec 2026: 2560x1440 in GraphicsConfig.xml). Equal structs
+// change nothing in the engine, which goes on rendering at the size asked. Only where both hold exactly that ask.
+struct PutBack
+{
+    bool write = false;
+    size_t currentAt = 0, wantedAt = 0;   // the mode's pair in each struct
+};
+inline PutBack PlanPutBack(const Found& found, const ScreenBlock& current, const ScreenBlock& wanted, int32_t mode,
+    int32_t askedWidth, int32_t askedHeight, int32_t playerWidth, int32_t playerHeight) noexcept
+{
+    PutBack out;
+    if (!found.found || found.wanted == SIZE_MAX || mode < 1 || mode > 2 || !PlausibleSize(playerWidth, playerHeight)) return out;
+    if (current.mode != mode || !SameBlock(current, wanted)) return out;
+    if (current.width[mode] != askedWidth || current.height[mode] != askedHeight) return out;
+    if (askedWidth == playerWidth && askedHeight == playerHeight) return out;
+    out.write = true;
+    out.currentAt = found.current + size_t(mode) * 8;
+    out.wantedAt = found.wanted + size_t(mode) * 8;
+    return out;
+}
+
 inline const char* ScreenModeName(int32_t mode) noexcept
 {
     return mode == 0 ? "window" : mode == 1 ? "full_screen" : mode == 2 ? "borderless" : "unknown";

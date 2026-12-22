@@ -1,5 +1,5 @@
 // SceneFeed live, DirectX 11 bridge (live_bridge.h): the swap chain a DirectX 11 game holds while a DirectX 12 chain
-// on its window presents its frames.
+// on its window presents its frames. This is the DirectX 11 front; the DirectX 12 half is Back (bridge_back.h, V1.8.1).
 //
 // Per present, on the game's presenting thread:
 //   DirectX 11   the observer finishes its copies; back buffer -> shared colour; Signal(shared fence, n); Flush
@@ -19,17 +19,13 @@
 // a linear sampler instead of copying it. Whoever upscales the game's image writes over that (bridge::Color). The
 // game sees its own size everywhere.
 #include "scene_feed/live_bridge.h"
-#include "d3d12_fence.h"
+#include "scene_feed/bridge_back.h"
 #include "scene_feed/live_d3d11.h"
 #include "scene_feed/live_host.h"
-#include "scene_feed/seat_dlssg.h"
-#include "single_module.h"
 #include "ui_host.h"
-#include "overlay_native.h"
-#include "overlay_platform.h"
+#include "scene_feed_dxbc/stretch.h"
 #include <d3d11_4.h>
 #include <d3d12.h>
-#include "scene_feed_dxbc/stretch.h"
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 #include <array>
@@ -54,18 +50,14 @@ namespace
 {
 using live_policy::Seat;
 
-// Lists in flight on the bridge queue, which is also how many frames the game may run ahead of the GPU: DirectX 11's
-// own default maximum frame latency, which nothing enforces while the hidden chain is not presented.
-constexpr uint32_t kLists = 3;
-// The longest a present waits for the oldest list before it gives the frame up.
-constexpr DWORD kListWaitMs = 2000;
-// The longest a resize or the final release waits for the queue before it lets go of what the queue used.
-constexpr DWORD kIdleWaitMs = 2000;
-constexpr UINT kPresentBuffers = 3;
 // The reference count during the destructor: a call that arrives then must not start a second one.
 constexpr ULONG kTeardownRefs = 0x40000000;
 constexpr wchar_t kHiddenClass[] = L"RTXMFGSceneFeedBridgeHidden";
-constexpr UINT kGameUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT | DXGI_USAGE_BACK_BUFFER;
+// What a game may ask of its back buffer. That buffer is the hidden chain's, made with the game's own description, so
+// each use is a real one; the image leaves it by a copy. Unordered access: Frostbite writes its back buffer from
+// compute shaders (Mirror's Edge Catalyst, usage 0x430).
+constexpr UINT kGameUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT | DXGI_USAGE_BACK_BUFFER
+    | DXGI_USAGE_UNORDERED_ACCESS;
 // Not for a chain on a window nobody sees: there is no display mode to switch, and a waitable chain throttles on
 // presents the hidden chain never makes.
 constexpr UINT kHiddenDropped = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH | DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
@@ -73,71 +65,18 @@ constexpr LONG_PTR kFrameStyle = WS_CAPTION | WS_THICKFRAME;
 constexpr LONG_PTR kFrameExStyle = WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE;
 // How often a present looks at the window's client area (Request::outputAtWindow).
 constexpr ULONGLONG kWindowCheckMs = 250;
-void LogV(const wchar_t* format, va_list arguments) noexcept
-{
-    wchar_t line[1000] = L"SCENEFEED_LIVE bridge ";
-    const size_t used = wcslen(line);
-    _vsnwprintf_s(line + used, std::size(line) - used, _TRUNCATE, format, arguments);
-    single_module::Log(line);
-}
-void Log(const wchar_t* format, ...) noexcept
-{
-    va_list arguments;
-    va_start(arguments, format);
-    LogV(format, arguments);
-    va_end(arguments);
-}
 
-// Failures of a running bridge: each is logged the first time it happens in the process, never per frame.
-enum Reason : uint32_t
-{
-    eBackBuffer = 1u << 0,
-    eSignal = 1u << 1,
-    eQueueWait = 1u << 2,
-    eListBusy = 1u << 3,
-    eRecord = 1u << 4,
-    ePresentBuffer = 1u << 5,
-    eRemoved = 1u << 6,
-    eOpenDepth = 1u << 7,
-    eOpenVelocity = 1u << 8,
-    eResizeFormat = 1u << 9,
-    eResizeColour = 1u << 10,
-    eResizeInner = 1u << 11,
-    eMismatch = 1u << 12,
-    eStretch = 1u << 13,
-    eSceneTextures = 1u << 14,
-    eSceneSync = 1u << 15,
-    eHdr10 = 1u << 16,
-};
-std::atomic<uint32_t> gLogged{0};
-bool First(uint32_t reason) noexcept { return !(gLogged.fetch_or(reason, std::memory_order_acq_rel) & reason); }
 std::atomic<uint32_t> gRefusalsLogged{0};
 
 // ---------------------------------------------------------------- process-wide state
-// One bridge per process: claimed for the whole of Create and until the chain's last reference has gone.
-std::atomic<bool> gClaimed{false};
-// What the feed asks for. Published before the presentation chain is created (the feed attaches from inside that
-// call) and withdrawn after that chain was released.
-std::atomic<bool> gActive{false};
-std::atomic<ID3D12Device*> gDevice{nullptr};
-// MFG Unlock: ReShade's wrapper of the device the private Streamline was started on (kept for the process with it).
-ID3D12Device* gWrappedDevice = nullptr;
-std::atomic<ID3D12CommandQueue*> gQueue{nullptr};
-
 class Chain;
-// The chain whose presentation chain is presenting on this thread: the feed asks for the capture from inside that
-// call, while this thread holds the chain's lock.
-thread_local Chain* tPresenting = nullptr;
-// The chain whose scene event is calling the feed's handler on this thread (SceneEvent): the feed asks for the
-// capture from inside it, as it does inside a present.
-thread_local Chain* tScene = nullptr;
 // The chain the game renders with, for SceneEvent, which arrives on the game's render thread with nothing of the
 // bridge's in hand. Published once the chain can carry a frame and withdrawn first thing in its destructor; a scene
 // event takes a reference only while the chain is not on its way out (Chain::TryAddRef).
 SRWLOCK gLiveLock = SRWLOCK_INIT;
 Chain* gLive = nullptr;
 std::atomic<SceneHandler> gSceneHandler{nullptr};
-// The observer's TAA handler (live11::SetTaaHandler, alpha.29): the live chain's TaaEvent, as SceneEvent finds it.
+// The observer's TAA handler (live11::SetTaaHandler, alpha.29): the live chain's PassEvent, as SceneEvent finds it.
 bool OnTaaPass(const live11::TaaPass& pass) noexcept;
 // For DescribeScene.
 std::atomic<uint64_t> gSceneEvents{0}, gSceneShown{0};
@@ -188,27 +127,6 @@ void SetSummary(const Summary& summary) noexcept
 }
 
 // ---------------------------------------------------------------- small helpers
-bool SupportedFormat(DXGI_FORMAT format) noexcept
-{
-    switch (format) {
-    case DXGI_FORMAT_R8G8B8A8_UNORM: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-    case DXGI_FORMAT_B8G8R8A8_UNORM: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-    case DXGI_FORMAT_R10G10B10A2_UNORM: case DXGI_FORMAT_R16G16B16A16_FLOAT:
-        return true;
-    default:
-        return false;
-    }
-}
-// The format the shared colour texture and the presentation chain use. An sRGB back buffer's bytes are already
-// encoded for the display, so they are carried as they are.
-DXGI_FORMAT UnormTwin(DXGI_FORMAT format) noexcept
-{
-    switch (format) {
-    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM;
-    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8A8_UNORM;
-    default: return format;
-    }
-}
 bool FlipEffect(DXGI_SWAP_EFFECT effect) noexcept
 {
     return effect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL || effect == DXGI_SWAP_EFFECT_FLIP_DISCARD;
@@ -222,19 +140,6 @@ const char* SwapName(DXGI_SWAP_EFFECT effect) noexcept
     case DXGI_SWAP_EFFECT_FLIP_DISCARD: return "flip_discard";
     default: return "other";
     }
-}
-bool SameLuid(const LUID& left, const LUID& right) noexcept
-{
-    return left.LowPart == right.LowPart && left.HighPart == right.HighPart;
-}
-// What a zero width or height means to a swap chain: the window's client area (8 when that is empty, as for a
-// minimised window).
-void ClientSize(HWND window, UINT& width, UINT& height) noexcept
-{
-    RECT client{};
-    GetClientRect(window, &client);
-    width = client.right > client.left ? UINT(client.right - client.left) : 8u;
-    height = client.bottom > client.top ? UINT(client.bottom - client.top) : 8u;
 }
 // [SceneFeed] HiddenPresent=1: the hidden chain presents too (to nothing anyone sees), for a game whose rendering
 // depends on its swap chain's buffers really rotating.
@@ -287,7 +192,7 @@ struct Unpredicated
 };
 
 // ---------------------------------------------------------------- the chain the game holds
-class Chain final : public IDXGISwapChain4
+class Chain final : public IDXGISwapChain4, private Back
 {
 public:
     Chain() noexcept { InitializeCriticalSection(&lock_); }
@@ -296,19 +201,6 @@ public:
     // was reached.
     bool Init(const Request& request, const char*& why);
     HRESULT Failure() const noexcept { return failure_; }
-    const live::SceneCapture& Scene() const noexcept { return scene_; }
-    // The shared colour as the bridge's DirectX 12 device sees it, while the presentation chain is larger than it.
-    bool Colour(live::SceneColor& out) const noexcept
-    {
-        out = live::SceneColor{};
-        if (!scaled_ || !colour12_) return false;
-        out.texture = colour12_.Get();
-        out.state = D3D12_RESOURCE_STATE_COMMON;
-        out.width = gameDesc_.Width;
-        out.height = gameDesc_.Height;
-        out.format = twin_;
-        return true;
-    }
 
     // ---- IUnknown
     ULONG STDMETHODCALLTYPE AddRef() override { return refs_.fetch_add(1, std::memory_order_relaxed) + 1; }
@@ -321,7 +213,11 @@ public:
         return false;
     }
     void SceneEvent() noexcept;
-    bool TaaEvent(const live11::TaaPass& pass) noexcept;
+    // `read`: Unity's scaling draw, handed DLSS's image to read; null: an anti-aliasing pass, its output written over.
+    bool PassEvent(const live11::ColourPass& pass, ID3D11ShaderResourceView** read) noexcept;
+    // gameprofile.4: the pass's picture over the whole of its output, filtered and no more: for a frame DLSS does not run
+    // on, where the game would leave the picture in a corner. False: the picture is as large as the screen, or it failed.
+    bool StretchOver(const live11::ColourPass& pass) noexcept;
     ULONG STDMETHODCALLTYPE Release() override
     {
         const ULONG left = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
@@ -660,27 +556,6 @@ private:
         Lock lock;
         explicit Call(Chain* chain) noexcept : lease(chain), lock(chain) {}
     };
-    // One recording of the bridge queue; its allocator is reset once the queue's own fence passed `done`.
-    struct List
-    {
-        ComPtr<ID3D12CommandAllocator> allocator;
-        ComPtr<ID3D12GraphicsCommandList> list;
-        uint64_t done = 0;
-    };
-    // An observer texture as the bridge's device sees it. A handle without a resource could not be opened and is
-    // not tried again until the observer makes the texture anew.
-    struct Opened
-    {
-        ComPtr<ID3D12Resource> resource;
-        HANDLE handle = nullptr;
-        uint64_t generation = 0;
-    };
-    // Released once the queue's own fence passed `after`.
-    struct Retired
-    {
-        ComPtr<ID3D12Resource> resource;
-        uint64_t after = 0;
-    };
     // What a fullscreen switch does to the game's window, decided under the lock and applied outside it.
     struct WindowChange
     {
@@ -691,55 +566,6 @@ private:
 
     ~Chain();
 
-    // ---- the queue's own fence
-    // A failed signal reserves a point. Retry it before resetting any allocator.
-    uint64_t Mark() noexcept
-    {
-        const uint64_t value = ++ownValue_;
-        signalPending_ = FAILED(queue_->Signal(ownFence_.Get(), value));
-        return value;
-    }
-    bool WaitOwn(uint64_t value, DWORD milliseconds) noexcept
-    {
-        return d3d12_fence::Wait(ownFence_.Get(), value, ownEvent_, milliseconds);
-    }
-    // A timeout cannot substitute for DirectX 11 actually writing the shared texture.
-    bool Drain() noexcept
-    {
-        if (!queue_ || !ownFence_ || !ownEvent_) return true;
-        const uint64_t value = Mark();
-        return !signalPending_ && WaitOwn(value, kIdleWaitMs);
-    }
-    void CollectRetired() noexcept
-    {
-        if (retired_.empty()) return;
-        const uint64_t completed = ownFence_->GetCompletedValue();
-        if (completed == UINT64_MAX) return;
-        std::erase_if(retired_, [completed](const Retired& entry) { return entry.after <= completed; });
-    }
-    // The feed's lists of the last present may still read the texture: it goes once the queue has passed this point.
-    void Retire(Opened& slot) noexcept
-    {
-        if (slot.resource) {
-            const uint64_t after = Mark();
-            try { retired_.push_back(Retired{slot.resource, after}); }
-            catch (...) { (void)slot.resource.Detach(); }   // kept for the process rather than released early
-        }
-        slot = Opened{};
-    }
-    // The queue's next recording, open: its previous work has run.
-    List* NextList() noexcept
-    {
-        if (signalPending_) {
-            if (FAILED(queue_->Signal(ownFence_.Get(), ownValue_))) return nullptr;
-            signalPending_ = false;
-        }
-        List& entry = lists_[nextList_];
-        if (!WaitOwn(entry.done, kListWaitMs)) return nullptr;
-        if (FAILED(entry.allocator->Reset()) || FAILED(entry.list->Reset(entry.allocator.Get(), nullptr))) return nullptr;
-        nextList_ = (nextList_ + 1) % kLists;
-        return &entry;
-    }
 
     // ---- textures
     // The texture both devices see, made on DirectX 11 and opened on DirectX 12, and for a multisampled sRGB back
@@ -816,8 +642,11 @@ private:
     // image's copy, and DLSS's image at the back buffer's size in the image's format (the game reads it in the
     // camera's place, or it is copied over a back buffer of that format). The DirectX 12 side of one replaced goes
     // once the queue has passed what may still read it.
-    bool EnsureSceneTextures(uint32_t width, uint32_t height, DXGI_FORMAT format) noexcept
+    // `upscaled`: the format of the image DLSS's goes into, where it is not the picture's: a direct pass's back buffer, or
+    // floats an 8-bit picture is written into (taatone.1).
+    bool EnsureSceneTextures(uint32_t width, uint32_t height, DXGI_FORMAT format, DXGI_FORMAT upscaled = DXGI_FORMAT_UNKNOWN) noexcept
     {
+        if (upscaled == DXGI_FORMAT_UNKNOWN) upscaled = format;
         HRESULT hr = S_OK;
         if (!scene11_ || sceneWidth_ != width || sceneHeight_ != height || sceneFormat_ != format) {
             Opened old{scene12_, nullptr, 0};
@@ -832,14 +661,15 @@ private:
                 sceneFormat_ = format;
             }
         }
-        if (SUCCEEDED(hr) && (!upscaled11_ || upscaledFormat_ != format)) {
+        if (SUCCEEDED(hr) && (!upscaled11_ || upscaledFormat_ != upscaled)) {
             Opened old{upscaled12_, nullptr, 0};
             Retire(old);
             upscaled12_.Reset();
+            ReleaseScaleRead();
             upscaled11_.Reset();
             upscaledFormat_ = DXGI_FORMAT_UNKNOWN;
-            hr = CreateShared(gameDesc_.Width, gameDesc_.Height, format, upscaled11_, upscaled12_);
-            if (SUCCEEDED(hr)) upscaledFormat_ = format;
+            hr = CreateShared(gameDesc_.Width, gameDesc_.Height, upscaled, upscaled11_, upscaled12_);
+            if (SUCCEEDED(hr)) upscaledFormat_ = upscaled;
         }
         if (SUCCEEDED(hr)) return true;
         if (First(eSceneTextures))
@@ -856,267 +686,46 @@ private:
         scene12_.Reset();
         upscaled12_.Reset();
         scene11_.Reset();
+        ReleaseScaleRead();
         upscaled11_.Reset();
         sceneWidth_ = sceneHeight_ = 0;
         sceneFormat_ = upscaledFormat_ = DXGI_FORMAT_UNKNOWN;
     }
-
-    // The presentation chain is what the copy needs: the size decided for it, the shared texture's format.
-    bool InnerMatches() noexcept
+    // urpdirect.1: DLSS's image as the game's scaling draw reads its own, in `format`, the format of the game's view. An
+    // sRGB view decodes what it reads and the shared texture is linear UNORM, so that one is read from a typeless copy.
+    bool EnsureScaleRead(DXGI_FORMAT format) noexcept
     {
-        DXGI_SWAP_CHAIN_DESC1 presented{};
-        if (FAILED(inner_->GetDesc1(&presented))) return false;
-        innerFormat_ = presented.Format;
-        return presented.Width == outputWidth_ && presented.Height == outputHeight_ && presented.Format == presentFormat_;
-    }
-
-    // ---- the presentation chain's size
-    // Request::outputAtWindow's rule for the game's buffers and the window as they are now: the client area when it
-    // is at least the game's back buffer both ways and larger one way, otherwise the game's size.
-    void WantedOutput(UINT& width, UINT& height) const noexcept
-    {
-        width = gameDesc_.Width;
-        height = gameDesc_.Height;
-        if (!outputAtWindow_) return;
-        // A minimised window has no client area: the size the chain has stands in for it until the window is back.
-        UINT clientWidth = outputWidth_, clientHeight = outputHeight_;
-        if (!IsIconic(window_)) ClientSize(window_, clientWidth, clientHeight);
-        if (clientWidth >= width && clientHeight >= height && (clientWidth > width || clientHeight > height)) {
-            width = clientWidth;
-            height = clientHeight;
+        if (scaleRead_ && scaleFormat_ == format) return true;
+        ReleaseScaleRead();
+        ComPtr<ID3D11Texture2D> srgb;
+        if (UnormTwin(format) != format) {
+            D3D11_TEXTURE2D_DESC desc{};
+            upscaled11_->GetDesc(&desc);
+            desc.Format = format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ? DXGI_FORMAT_R8G8B8A8_TYPELESS : DXGI_FORMAT_B8G8R8A8_TYPELESS;
+            desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+            desc.MiscFlags = 0;
+            if (FAILED(device11_->CreateTexture2D(&desc, nullptr, &srgb))) return false;
         }
-    }
-    // Called with nothing of the bridge's still running: the stretch's pipeline may be replaced here. The chain is
-    // only ever larger than the game's back buffer while the stretch exists to fill it.
-    void DecideOutput() noexcept
-    {
-        PrepareStretch();
-        UINT width = 0, height = 0;
-        WantedOutput(width, height);
-        outputWidth_ = width;
-        outputHeight_ = height;
-        scaled_ = width != gameDesc_.Width || height != gameDesc_.Height;
-    }
-    // " out=WxH" for a log line while the presentation chain is larger than the game's back buffer.
-    void OutputText(wchar_t* text, size_t count) const noexcept
-    {
-        text[0] = L'\0';
-        if (scaled_) _snwprintf_s(text, count, _TRUNCATE, L" out=%ux%u", outputWidth_, outputHeight_);
-    }
-
-    // ---- the stretch
-    void ReleaseStretch() noexcept
-    {
-        stretchPipeline_.Reset();
-        stretchFormat_ = DXGI_FORMAT_UNKNOWN;
-        stretchEncode_ = false;
-        stretchTargets_.Reset();
-        stretchViews_.Reset();
-        stretchRoot_.Reset();
-    }
-    // The stretch's objects, made once, and its pipeline for the shared texture's format (made again when a resize
-    // changed that). On failure, report the step and its HRESULT.
-    bool CreateStretch(const char*& why, HRESULT& hr) noexcept
-    {
-        const auto failed = [&](const char* step, HRESULT result) {
-            why = step;
-            hr = result;
-            return false;
-        };
-        if (!stretchRoot_) {
-            const HMODULE d3d12 = single_module::LoadSystemModule(L"d3d12.dll");
-            using SerializeFn = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
-            const auto serialize = d3d12 ? reinterpret_cast<SerializeFn>(GetProcAddress(d3d12, "D3D12SerializeRootSignature")) : nullptr;
-            if (!serialize) return failed("root_serializer_unavailable", E_NOINTERFACE);
-            ComPtr<ID3DBlob> blob, messages;
-
-            // A table with the image for the pixel shader, and its sampler. No input layout: the triangle comes
-            // from the vertex index.
-            D3D12_DESCRIPTOR_RANGE range{};
-            range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
-            range.NumDescriptors = 1;
-            D3D12_ROOT_PARAMETER parameter{};
-            parameter.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-            parameter.DescriptorTable = {1, &range};
-            parameter.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-            D3D12_STATIC_SAMPLER_DESC sampler{};
-            sampler.Filter = D3D12_FILTER_MIN_MAG_LINEAR_MIP_POINT;
-            sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-            sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-            sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-            sampler.MaxAnisotropy = 1;
-            sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
-            sampler.MaxLOD = D3D12_FLOAT32_MAX;
-            sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-            D3D12_ROOT_SIGNATURE_DESC rootDesc{};
-            rootDesc.NumParameters = 1;
-            rootDesc.pParameters = &parameter;
-            rootDesc.NumStaticSamplers = 1;
-            rootDesc.pStaticSamplers = &sampler;
-            ComPtr<ID3D12RootSignature> root;
-            HRESULT result = serialize(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &messages);
-            if (SUCCEEDED(result) && !blob) result = E_FAIL;
-            if (SUCCEEDED(result))
-                result = device12_->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root));
-            if (FAILED(result) || !root) return failed("root_signature", result);
-
-            // One view of each kind per list (Stretch).
-            ComPtr<ID3D12DescriptorHeap> views, targets;
-            D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
-            heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-            heapDesc.NumDescriptors = kLists;
-            heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-            result = device12_->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&views));
-            if (FAILED(result) || !views) return failed("view_heap", result);
-            heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-            heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
-            result = device12_->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&targets));
-            if (FAILED(result) || !targets) return failed("target_heap", result);
-
-            stretchRoot_ = root;
-            stretchViews_ = views;
-            stretchTargets_ = targets;
-            viewStep_ = device12_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            targetStep_ = device12_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-        }
-        if (stretchPipeline_ && stretchFormat_ == presentFormat_ && stretchEncode_ == hdr10_) return true;
-
-        // Nothing is blended, culled or tested: every pixel of the target takes the value sampled for it (converted to
-        // HDR10 while Request::hdr10 is in use).
-        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
-        desc.pRootSignature = stretchRoot_.Get();
-        desc.VS = dxbc::StretchVS;
-        desc.PS = hdr10_ ? dxbc::EncodePS : dxbc::StretchPS;
-        D3D12_RENDER_TARGET_BLEND_DESC& blend = desc.BlendState.RenderTarget[0];
-        blend.SrcBlend = blend.SrcBlendAlpha = D3D12_BLEND_ONE;
-        blend.DestBlend = blend.DestBlendAlpha = D3D12_BLEND_ZERO;
-        blend.BlendOp = blend.BlendOpAlpha = D3D12_BLEND_OP_ADD;
-        blend.LogicOp = D3D12_LOGIC_OP_NOOP;
-        blend.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
-        desc.SampleMask = D3D12_DEFAULT_SAMPLE_MASK;
-        desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
-        desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-        desc.RasterizerState.DepthClipEnable = TRUE;
-        const D3D12_DEPTH_STENCILOP_DESC keep{D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
-            D3D12_COMPARISON_FUNC_ALWAYS};
-        desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
-        desc.DepthStencilState.FrontFace = keep;
-        desc.DepthStencilState.BackFace = keep;
-        desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-        desc.NumRenderTargets = 1;
-        desc.RTVFormats[0] = presentFormat_;
-        desc.SampleDesc.Count = 1;
-        ComPtr<ID3D12PipelineState> pipeline;
-        const HRESULT result = device12_->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&pipeline));
-        if (FAILED(result) || !pipeline) return failed("pipeline", result);
-        stretchPipeline_ = pipeline;
-        stretchFormat_ = presentFormat_;
-        stretchEncode_ = hdr10_;
+        D3D11_SHADER_RESOURCE_VIEW_DESC read{};
+        read.Format = format;
+        read.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        read.Texture2D.MipLevels = 1;
+        ComPtr<ID3D11ShaderResourceView> view;
+        if (FAILED(device11_->CreateShaderResourceView(srgb ? srgb.Get() : upscaled11_.Get(), &read, &view))) return false;
+        scaleSrgb_ = srgb;
+        scaleRead_ = view;
+        scaleFormat_ = format;
         return true;
     }
-    // Request::hdr10 for the shared texture's format now: converting while it is FP16.
-    void DecideFormat() noexcept
+    void ReleaseScaleRead() noexcept
     {
-        hdr10_ = hdr10Asked_ && twin_ == DXGI_FORMAT_R16G16B16A16_FLOAT;
-        presentFormat_ = hdr10_ ? DXGI_FORMAT_R10G10B10A2_UNORM : twin_;
+        scaleRead_.Reset();
+        scaleSrgb_.Reset();
+        scaleFormat_ = DXGI_FORMAT_UNKNOWN;
     }
-    // Request::outputAtWindow and Request::hdr10 stand or fall with the stretch: when it cannot be made the
-    // presentation chain has the game's size and format for the rest of this chain's life, as if neither had been
-    // asked for.
-    void PrepareStretch() noexcept
-    {
-        if (!outputAtWindow_ && !hdr10_) return;
-        const char* step = "";
-        HRESULT hr = S_OK;
-        if (CreateStretch(step, hr)) return;
-        const bool converting = hdr10_;
-        outputAtWindow_ = false;
-        hdr10Asked_ = hdr10_ = false;
-        presentFormat_ = twin_;
-        ReleaseStretch();
-        if (First(eStretch))
-            Log(L"the presentation chain keeps the game's %ls: the %ls could not be made, step=%hs result=0x%08X",
-                converting ? L"size and format" : L"size", converting ? L"HDR10 conversion" : L"stretch to the window's size",
-                step, unsigned(hr));
-    }
-    // While converting: the presentation chain's colour space is HDR10, set through the menu's layer (its interface is
-    // drawn in that space too). False: the chain does not take it here (the display is not in HDR), and the caller
-    // goes back to presenting FP16.
-    bool SetInnerHdr10() noexcept
-    {
-        constexpr DXGI_COLOR_SPACE_TYPE kHdr10 = DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
-        UINT support = 0;
-        const HRESULT checked = inner3_->CheckColorSpaceSupport(kHdr10, &support);
-        const HRESULT set = SUCCEEDED(checked) && (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)
-            ? inner3_->SetColorSpace1(kHdr10) : E_FAIL;
-        if (SUCCEEDED(set)) return true;
-        if (First(eHdr10))
-            Log(L"HDR10 is not taken by the presentation chain (check 0x%08X support 0x%X, set 0x%08X): FP16 is presented as FP16, "
-                L"so DLSS-G generates no frames on this chain", unsigned(checked), support, unsigned(set));
-        return false;
-    }
-    // The colour space the game set, on the presentation chain once it carries the game's format again.
-    void PutGameSpace() noexcept
-    {
-        if (!gameSpaceSet_) return;
-        UINT support = 0;
-        if (SUCCEEDED(inner3_->CheckColorSpaceSupport(gameSpace_, &support)) && (support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT))
-            inner3_->SetColorSpace1(gameSpace_);
-    }
-    // After the presentation chain was made or resized: HDR10 while converting, and when that is refused the chain goes
-    // back to the shared texture's format (the feed follows the resize as it follows any other).
-    void SettleColour() noexcept
-    {
-        if (!hdr10_) {
-            PutGameSpace();
-            return;
-        }
-        if (SetInnerHdr10()) return;
-        hdr10Asked_ = hdr10_ = false;
-        presentFormat_ = twin_;
-        if (scaled_ || outputAtWindow_) PrepareStretch();
-        if (SUCCEEDED(inner_->ResizeBuffers(0, outputWidth_, outputHeight_, presentFormat_, innerFlags_))) {
-            copyReady_ = copyReady_ && InnerMatches();
-            PutGameSpace();
-        } else copyReady_ = false;
-    }
-    // The shared colour drawn over the whole of `target`, which is in RENDER_TARGET here. Each list has views of
-    // its own: the list that wrote them last has run (NextList), so nothing still reads them. The shared colour is
-    // promoted from COMMON for the draw and decays back when its list ends, as a copy source does.
-    void Stretch(ID3D12GraphicsCommandList* list, uint32_t slot, ID3D12Resource* target) noexcept
-    {
-        D3D12_CPU_DESCRIPTOR_HANDLE view = stretchViews_->GetCPUDescriptorHandleForHeapStart();
-        view.ptr += static_cast<SIZE_T>(slot) * viewStep_;
-        D3D12_GPU_DESCRIPTOR_HANDLE table = stretchViews_->GetGPUDescriptorHandleForHeapStart();
-        table.ptr += static_cast<UINT64>(slot) * viewStep_;
-        D3D12_CPU_DESCRIPTOR_HANDLE output = stretchTargets_->GetCPUDescriptorHandleForHeapStart();
-        output.ptr += static_cast<SIZE_T>(slot) * targetStep_;
-        D3D12_SHADER_RESOURCE_VIEW_DESC viewDesc{};
-        viewDesc.Format = twin_;
-        viewDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-        viewDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        viewDesc.Texture2D.MipLevels = 1;
-        device12_->CreateShaderResourceView(colour12_.Get(), &viewDesc, view);
-        D3D12_RENDER_TARGET_VIEW_DESC outputDesc{};
-        outputDesc.Format = presentFormat_;
-        outputDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-        device12_->CreateRenderTargetView(target, &outputDesc, output);
 
-        // The buffer's own size, whatever was asked of the chain: no part of it is left as it was.
-        const D3D12_RESOURCE_DESC size = target->GetDesc();
-        const D3D12_VIEWPORT viewport{0.0f, 0.0f, static_cast<float>(size.Width), static_cast<float>(size.Height), 0.0f, 1.0f};
-        const D3D12_RECT scissor{0, 0, static_cast<LONG>(size.Width), static_cast<LONG>(size.Height)};
-        ID3D12DescriptorHeap* const heaps[] = {stretchViews_.Get()};
-        list->SetDescriptorHeaps(1, heaps);
-        list->SetGraphicsRootSignature(stretchRoot_.Get());
-        list->SetGraphicsRootDescriptorTable(0, table);
-        list->SetPipelineState(stretchPipeline_.Get());
-        list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        list->RSSetViewports(1, &viewport);
-        list->RSSetScissorRects(1, &scissor);
-        list->OMSetRenderTargets(1, &output, FALSE, nullptr);
-        list->DrawInstanced(3, 1, 0, 0);
-    }
+
+
 
     void Publish() noexcept
     {
@@ -1138,7 +747,7 @@ private:
     // ---- a frame
     // What a present answers when the frame could not be carried across: a removed device's reason (the game then
     // makes its devices and its chain again), otherwise success for a frame that is not shown.
-    HRESULT Lost() noexcept
+    HRESULT Lost() noexcept override
     {
         HRESULT removed = device11_->GetDeviceRemovedReason();
         if (removed == S_OK) removed = device12_->GetDeviceRemovedReason();
@@ -1149,28 +758,17 @@ private:
     // present's answer.
     bool CopyAcross(HRESULT& result) noexcept
     {
-        result = S_OK;
-        if (!copyReady_) { result = Lost(); return false; }   // said when it was lost
-        List* const entry = NextList();
-        if (!entry) {
-            if (First(eListBusy)) Log(L"frames are being left out: the bridge queue's earlier work did not finish within %u ms", unsigned(kListWaitMs));
-            result = Lost();
-            return false;
-        }
-        ID3D12GraphicsCommandList* const list = entry->list.Get();
-        // From here every path closes the list.
-        const auto abandon = [&](uint32_t reason, const wchar_t* step, HRESULT hr) {
-            list->Close();
-            if (First(reason)) Log(L"frames are being left out: %ls failed 0x%08X", step, unsigned(hr));
-            result = Lost();
-            return false;
-        };
+        List* const entry = BeginCarry(result);
+        if (!entry) return false;
+        const auto abandon = [&](uint32_t reason, const wchar_t* step, HRESULT hr) { return Abandon(*entry, reason, step, hr, result); };
 
         // DirectX 11: the image into the texture both devices see, then the fence value the queue waits for.
         ComPtr<ID3D11Texture2D> back;
         HRESULT hr = hiddenChain_->GetBuffer(0, IID_PPV_ARGS(&back));
         if (FAILED(hr) || !back) return abandon(eBackBuffer, L"the hidden chain's GetBuffer", hr);
         if (observer_) live11::PresentedTexture(back.Get(),&capture_);
+        // urpdirect.1: DLSS's image went into a target of the game's that did not reach the screen this time.
+        if (capture_.scaleLost) gSceneWhy.store("unity_scale_not_presented", std::memory_order_relaxed);
         {
             const Unpredicated unpredicated(context_.Get());
             if (gameDesc_.SampleDesc.Count <= 1) context_->CopyResource(colour11_.Get(), back.Get());
@@ -1185,53 +783,7 @@ private:
         if (FAILED(hr)) return abandon(eSignal, L"the shared fence's signal on DirectX 11", hr);
         sharedValue_ = value;
         context_->Flush();
-        hr = queue_->Wait(sharedFence12_.Get(), value);
-        if (FAILED(hr)) return abandon(eQueueWait, L"the bridge queue's wait for the shared fence", hr);
-
-        // DirectX 12: the presentation chain's buffer is fetched per frame and let go before the present.
-        ComPtr<ID3D12Resource> target;
-        hr = inner3_->GetBuffer(inner3_->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&target));
-        if (FAILED(hr) || !target) return abandon(ePresentBuffer, L"the presentation chain's GetBuffer", hr);
-        D3D12_RESOURCE_BARRIER barrier{};
-        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barrier.Transition.pResource = target.Get();
-        barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
-        const bool draw = scaled_ || hdr10_;
-        barrier.Transition.StateAfter = draw ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_COPY_DEST;
-        list->ResourceBarrier(1, &barrier);
-        // A larger presentation chain has the image drawn over the whole of its buffer, and so has one that converts it
-        // to HDR10; one of the game's size and format takes it texel for texel.
-        if (draw) Stretch(list, static_cast<uint32_t>(entry - lists_.data()), target.Get());
-        else list->CopyResource(target.Get(), colour12_.Get());
-        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-        list->ResourceBarrier(1, &barrier);
-        hr = list->Close();
-        if (FAILED(hr)) {
-            if (First(eRecord)) Log(L"frames are being left out: the bridge's list could not be closed 0x%08X", unsigned(hr));
-            result = Lost();
-            return false;
-        }
-        ID3D12CommandList* const lists[] = {list};
-        queue_->ExecuteCommandLists(1, lists);
-        entry->done = Mark();
-        return true;
-    }
-    ID3D12Resource* Open(Opened& slot, const live11::SharedTexture& shared, uint32_t reason, const wchar_t* name) noexcept
-    {
-        if (!shared.handle) { Retire(slot); return nullptr; }
-        if (slot.handle == shared.handle && slot.generation == shared.generation) return slot.resource.Get();
-        Retire(slot);
-        slot.handle = shared.handle;
-        slot.generation = shared.generation;
-        const HRESULT hr = device12_->OpenSharedHandle(shared.handle, IID_PPV_ARGS(&slot.resource));
-        if (FAILED(hr)) {
-            slot.resource.Reset();
-            if (First(reason))
-                Log(L"the observer's %ls texture could not be opened on the DirectX 12 device: 0x%08X format=%u %ux%u", name,
-                    unsigned(hr), unsigned(shared.format), shared.width, shared.height);
-        }
-        return slot.resource.Get();
+        return Carry(*entry, value, result);
     }
     // This frame's capture as resources of the bridge's device, ready before the presentation chain presents.
     void Translate() noexcept
@@ -1292,7 +844,7 @@ private:
     {
         const Call call(this);
         if (flags & DXGI_PRESENT_TEST) return S_OK;
-        if (sync > 4 || tPresenting) return DXGI_ERROR_INVALID_CALL;
+        if (sync > 4 || Presenting()) return DXGI_ERROR_INVALID_CALL;
         // A present that shows no new frame has nothing to carry across.
         if (flags & DXGI_PRESENT_DO_NOT_SEQUENCE) return S_OK;
 
@@ -1309,9 +861,7 @@ private:
             // flags describe its own chain. Tearing as the presentation chain was created for it.
             UINT presentFlags = flags & DXGI_PRESENT_RESTART;
             if (!sync && tearing_) presentFlags |= DXGI_PRESENT_ALLOW_TEARING;
-            tPresenting = this;
-            result = inner_->Present(sync, presentFlags);
-            tPresenting = nullptr;
+            result = PresentInner(sync, presentFlags);
             if (hiddenPresent_) hiddenChain_->Present(0, 0);
         }
         if (observer_) live11::EndFrame();
@@ -1323,7 +873,7 @@ private:
     HRESULT Resize(UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) noexcept
     {
         const Call call(this);
-        if (tPresenting == this) return DXGI_ERROR_INVALID_CALL;   // from inside the presentation chain's Present
+        if (Presenting() == this) return DXGI_ERROR_INVALID_CALL;   // from inside the presentation chain's Present
         if (format != DXGI_FORMAT_UNKNOWN && !SupportedFormat(format)) {
             if (First(eResizeFormat)) Log(L"ResizeBuffers refused: the bridge does not carry format %u", unsigned(format));
             return DXGI_ERROR_INVALID_CALL;
@@ -1496,18 +1046,19 @@ private:
 
     std::atomic<ULONG> refs_{1};
     CRITICAL_SECTION lock_;
-    HRESULT failure_ = S_OK;
 
     // The game's side.
-    HWND window_ = nullptr;
-    Seat seat_ = Seat::eNone;
-    ComPtr<IDXGIFactory2> factory_;
-    ComPtr<IDXGIAdapter> adapter_;
     ComPtr<ID3D11Device> device11_;
     ComPtr<ID3D11Device5> device11_5_;
     ComPtr<ID3D11DeviceContext> context_;
     ComPtr<ID3D11DeviceContext4> context4_;
-    DXGI_SWAP_CHAIN_DESC1 gameDesc_{};                    // as the game sees its chain
+    // StretchOver's own objects, made at its first use.
+    ComPtr<ID3DDeviceContextState> stretchState_;
+    ComPtr<ID3D11VertexShader> stretchVertex_;
+    ComPtr<ID3D11PixelShader> stretchPixel_;
+    ComPtr<ID3D11SamplerState> stretchSampler_;
+    ComPtr<ID3D11Texture2D> stretchSource_;
+    ComPtr<ID3D11ShaderResourceView> stretchView_;
     DXGI_SWAP_CHAIN_FULLSCREEN_DESC fullscreenDesc_{};
     DXGI_RGBA background_{0.0f, 0.0f, 0.0f, 1.0f};
     UINT sourceWidth_ = 0, sourceHeight_ = 0;
@@ -1526,68 +1077,24 @@ private:
     ComPtr<IDXGISwapChain3> hiddenChain3_;
     bool hiddenPresent_ = false;
 
-    // The DirectX 12 side.
-    ComPtr<ID3D12Device> device12_, wrappedDevice_;          // the native device, and as created (ReShade's wrapper)
-    ComPtr<ID3D12CommandQueue> queue_, wrappedQueue_;
-    bool published_ = false;
-    ComPtr<ID3D12Fence> sharedFence12_;
+    // The fence and the image, on DirectX 11.
     ComPtr<ID3D11Fence> sharedFence11_;
-    uint64_t sharedValue_ = 0;                            // signalled on DirectX 11; starts at 1, only rises
-    ComPtr<ID3D12Fence> ownFence_;
-    uint64_t ownValue_ = 0;
-    bool signalPending_ = false;
-    HANDLE ownEvent_ = nullptr;
-    std::array<List, kLists> lists_{};
-    uint32_t nextList_ = 0;
-
-    // The image's way across.
-    DXGI_FORMAT twin_ = DXGI_FORMAT_UNKNOWN;
     ComPtr<ID3D11Texture2D> colour11_, resolve11_;
-    ComPtr<ID3D12Resource> colour12_;
-    bool copyReady_ = false;
-
-    // The presentation chain: the menu's proxy over the seat's chain, on the game's window.
-    ComPtr<IDXGISwapChain1> inner_;
-    ComPtr<IDXGISwapChain3> inner3_;
-    ComPtr<IDXGISwapChain4> inner4_;
-    DXGI_FORMAT innerFormat_ = DXGI_FORMAT_UNKNOWN;
-    UINT innerFlags_ = 0;
-    bool tearing_ = false;
-    // Its size: the game's, or the window's client area (Request::outputAtWindow).
-    bool outputAtWindow_ = false;                         // asked for, and not given up for want of the stretch
-    UINT outputWidth_ = 0, outputHeight_ = 0;
-    bool scaled_ = false;                                 // larger than the game's back buffer: the copy is a stretch
-    ULONGLONG windowChecked_ = 0;                         // GetTickCount64 when a present last looked at the window
-
-    // Request::hdr10: asked for; in use (the game's buffer is FP16 and the conversion stands); the presentation chain's
-    // format (presentFormat_: R10G10B10A2 while converting, else the shared texture's); and the colour space the game
-    // last set on its chain (kept on the hidden chain while converting, put on the presentation chain otherwise).
-    bool hdr10Asked_ = false, hdr10_ = false;
-    DXGI_FORMAT presentFormat_ = DXGI_FORMAT_UNKNOWN;
-    DXGI_COLOR_SPACE_TYPE gameSpace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-    bool gameSpaceSet_ = false;
-
-    // The stretch, made when the window's size was asked for or to convert (Request::hdr10).
-    ComPtr<ID3D12RootSignature> stretchRoot_;
-    ComPtr<ID3D12PipelineState> stretchPipeline_;
-    DXGI_FORMAT stretchFormat_ = DXGI_FORMAT_UNKNOWN;     // what stretchPipeline_ renders to
-    bool stretchEncode_ = false;                          // stretchPipeline_ converts (EncodePS)
-    ComPtr<ID3D12DescriptorHeap> stretchViews_, stretchTargets_;
-    UINT viewStep_ = 0, targetStep_ = 0;
 
     // The scene event's textures, both made on DirectX 11 and opened on DirectX 12: the camera's image at its own size
     // (DLSS's input), and DLSS's image at the back buffer's size (copied over the back buffer).
     ComPtr<ID3D11Texture2D> scene11_, upscaled11_;
-    ComPtr<ID3D12Resource> scene12_, upscaled12_;
     uint32_t sceneWidth_ = 0, sceneHeight_ = 0;
     DXGI_FORMAT sceneFormat_ = DXGI_FORMAT_UNKNOWN, upscaledFormat_ = DXGI_FORMAT_UNKNOWN;
+    // urpdirect.1: upscaled11_ as the game's scaling draw reads it (EnsureScaleRead).
+    ComPtr<ID3D11ShaderResourceView> scaleRead_;
+    ComPtr<ID3D11Texture2D> scaleSrgb_;
+    DXGI_FORMAT scaleFormat_ = DXGI_FORMAT_UNKNOWN;
+    bool scaleLogged_ = false;
 
     // The observer and its textures.
     bool observer_ = false, captured_ = false;
     live11::Capture capture_{};
-    live::SceneCapture scene_{};
-    Opened depth_, velocity_, otherDepth_, otherVelocity_, beforeUi_;
-    std::vector<Retired> retired_;
 };
 
 bool Chain::Init(const Request& request, const char*& why)
@@ -1628,65 +1135,15 @@ bool Chain::Init(const Request& request, const char*& why)
     if (SUCCEEDED(hr)) hr = dxgiDevice->GetAdapter(&adapter_);
     if (SUCCEEDED(hr) && adapter_) hr = adapter_->GetDesc(&adapterDesc);
     if (FAILED(hr) || !adapter_) return failed("adapter", hr);
-    const bool dlssg = seat_ == Seat::eDlssg;
-    if (dlssg && seat_dlssg::Started()) {
-        // One Streamline per process: a later chain presents from the device it was started on.
-        device12_ = seat_dlssg::Device();
-        wrappedDevice_ = gWrappedDevice;
-        if (!device12_) return failed("d3d12_device", E_FAIL);
-    } else {
-        // System32's D3D12CreateDevice, resolved at run time (no d3d12 import).
-        const HMODULE d3d12 = single_module::LoadSystemModule(L"d3d12.dll");
-        const auto create = d3d12 ? reinterpret_cast<PFN_D3D12_CREATE_DEVICE>(GetProcAddress(d3d12, "D3D12CreateDevice")) : nullptr;
-        {
-            // MFG Unlock: ReShade hooks that export, so this device may be its wrapper. The bridge works on the native
-            // one; the wrapper makes the queue the presentation chain is created on, so ReShade attaches to that chain.
-            const single_overlay::InternalScope internal;
-            hr = create ? create(adapter_.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&wrappedDevice_)) : E_NOINTERFACE;
-        }
-        if (FAILED(hr) || !wrappedDevice_) return failed("d3d12_device", hr);
-        if (!single_overlay::native::Unwrap(wrappedDevice_.Get(), device12_) || !device12_) return failed("d3d12_device_native", E_FAIL);
-    }
-    if (!SameLuid(device12_->GetAdapterLuid(), adapterDesc.AdapterLuid)) return failed("adapter", E_FAIL);
-    D3D12_COMMAND_QUEUE_DESC queueDesc{};
-    queueDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-    if (dlssg) {
-        if (!seat_dlssg::Started()) {
-            const char* step = "";
-            if (!seat_dlssg::Start(device12_.Get(), false, step)) return failed(step && step[0] ? step : "seat_start", E_FAIL);
-            // Streamline is never shut down, so the device it was started on stays for the process, whatever
-            // becomes of this chain.
-            device12_->AddRef();
-            gWrappedDevice = wrappedDevice_.Get();
-            wrappedDevice_->AddRef();
-        }
-    }
-    {
-        const single_overlay::InternalScope internal;
-        hr = (wrappedDevice_ ? wrappedDevice_.Get() : device12_.Get())->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(&wrappedQueue_));
-    }
-    if (SUCCEEDED(hr) && (!wrappedQueue_ || !single_overlay::native::Unwrap(wrappedQueue_.Get(), queue_))) hr = E_FAIL;
-    if (FAILED(hr) || !queue_) return failed("queue", hr);
+    if (!MakeDevice(adapterDesc.AdapterLuid, why)) return false;
 
     // c. The fence both devices see (DirectX 11 signals it, the queue waits for it), and the queue's own.
     HANDLE handle = nullptr;
-    hr = device12_->CreateFence(0, D3D12_FENCE_FLAG_SHARED, IID_PPV_ARGS(&sharedFence12_));
-    if (SUCCEEDED(hr)) hr = device12_->CreateSharedHandle(sharedFence12_.Get(), nullptr, GENERIC_ALL, nullptr, &handle);
-    if (SUCCEEDED(hr)) hr = device11_5_->OpenSharedFence(handle, IID_PPV_ARGS(&sharedFence11_));
+    if (!MakeSharedFence(handle, why)) return false;
+    hr = device11_5_->OpenSharedFence(handle, IID_PPV_ARGS(&sharedFence11_));
     if (handle) CloseHandle(handle);
     if (FAILED(hr) || !sharedFence11_) return failed("shared_fence", hr);
-    hr = device12_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&ownFence_));
-    for (List& entry : lists_) {
-        if (SUCCEEDED(hr)) hr = device12_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&entry.allocator));
-        if (SUCCEEDED(hr))
-            hr = device12_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, entry.allocator.Get(), nullptr, IID_PPV_ARGS(&entry.list));
-        if (SUCCEEDED(hr)) hr = entry.list->Close();
-    }
-    if (SUCCEEDED(hr)) {
-        ownEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        if (!ownEvent_) hr = HRESULT_FROM_WIN32(GetLastError());
-    }
-    if (FAILED(hr)) return failed("command_objects", hr);
+    if (!MakeLists(why)) return false;
 
     // d. The game's description as a real DirectX 11 chain on a window nobody sees: its buffer 0 is the game's back
     //    buffer, so views, multisampling and every GetBuffer and ResizeBuffers rule are the real ones.
@@ -1710,42 +1167,11 @@ bool Chain::Init(const Request& request, const char*& why)
     // f. The presentation chain on the game's window, through the menu's DXGI layer: the seat takes it and the feed
     //    attaches from inside this call, so what the feed asks the bridge for is there first. Its size is the game's,
     //    or the window's when that was asked for and the stretch that fills a larger chain could be made.
-    BOOL tearing = FALSE;
-    ComPtr<IDXGIFactory5> factory5;
-    tearing_ = SUCCEEDED(factory_.As(&factory5)) && factory5
-        && SUCCEEDED(factory5->CheckFeatureSupport(DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing, sizeof(tearing))) && tearing;
-    innerFlags_ = tearing_ ? UINT(DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) : 0u;
-    DecideOutput();
-    DXGI_SWAP_CHAIN_DESC1 presentDesc{};
-    presentDesc.Width = outputWidth_;
-    presentDesc.Height = outputHeight_;
-    presentDesc.Format = presentFormat_;
-    presentDesc.SampleDesc.Count = 1;
-    presentDesc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-    presentDesc.BufferCount = kPresentBuffers;
-    presentDesc.Scaling = DXGI_SCALING_STRETCH;
-    presentDesc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
-    presentDesc.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-    presentDesc.Flags = innerFlags_;
-    gDevice.store(device12_.Get(), std::memory_order_release);
-    gQueue.store(queue_.Get(), std::memory_order_release);
-    gActive.store(true, std::memory_order_release);
-    published_ = true;
-    hr = live_host::CreatePresentChain(factory_.Get(), wrappedQueue_.Get(), window_, presentDesc, nullptr, &inner_);
-    if (FAILED(hr) || !inner_) return failed("present_chain", hr);
-    hr = inner_.As(&inner3_);
-    if (FAILED(hr) || !inner3_) return failed("present_chain3", hr);
-    inner_.As(&inner4_);
-    if (!InnerMatches()) return failed("present_chain_desc", E_FAIL);
-    copyReady_ = true;
-    SettleColour();
-    // Alt+Enter would take the presentation chain into a real fullscreen state behind the game's back, and a flip
-    // chain does not present again until it is resized for it.
-    factory_->MakeWindowAssociation(window_, DXGI_MWA_NO_ALT_ENTER);
+    if (!MakePresentChain(why)) return false;
 
     // g. The observer. Without it frames still present; there is nothing to feed.
     observer_ = live11::Attach(device11_.Get(), context_.Get(), gameDesc_.Width, gameDesc_.Height);
-    // Unreal's anti-aliasing pass comes here for DLSS to take its place (alpha.29, TaaEvent).
+    // Unreal's anti-aliasing pass comes here for DLSS to take its place (alpha.29, PassEvent).
     if (observer_) live11::SetTaaHandler(&OnTaaPass);
 
     // h.
@@ -1779,70 +1205,14 @@ Chain::~Chain()
     // manufacture completion on behalf of a live producer during a resize.
     if (sharedFence12_ && sharedValue_ && device11_ && FAILED(device11_->GetDeviceRemovedReason()))
         sharedFence12_->Signal(sharedValue_);
-    std::array<ComPtr<ID3D12Resource>, kPresentBuffers> held{};
-    if (!Drain() && inner_ && device12_ && SUCCEEDED(device12_->GetDeviceRemovedReason())) {
-        // Keep the outstanding copy destinations while releasing the proxy so it can detach the feed.
-        for (UINT i = 0; i < kPresentBuffers; ++i) inner_->GetBuffer(i, IID_PPV_ARGS(&held[i]));
-    }
-    scene_ = live::SceneCapture{};
-    // The presentation chain: the menu's layer detaches the feed here, which may still ask for the bridge's queue.
-    inner4_.Reset();
-    inner3_.Reset();
-    inner_.Reset();
-    if (!Drain() && device12_ && SUCCEEDED(device12_->GetDeviceRemovedReason())) {
-        Log(L"bridge GPU work still outstanding on release, keeping queued resources");
-        for (auto& buffer : held) (void)buffer.Detach();
-        for (auto& retired : retired_) (void)retired.resource.Detach();
-        for (auto& entry : lists_) {
-            (void)entry.list.Detach();
-            (void)entry.allocator.Detach();
-        }
-        (void)depth_.resource.Detach();
-        (void)velocity_.resource.Detach();
-        (void)beforeUi_.resource.Detach();
-        (void)otherDepth_.resource.Detach();
-        (void)otherVelocity_.resource.Detach();
-        (void)colour12_.Detach();
-        (void)scene12_.Detach();
-        (void)upscaled12_.Detach();
-        (void)stretchRoot_.Detach();
-        (void)stretchPipeline_.Detach();
-        (void)stretchViews_.Detach();
-        (void)stretchTargets_.Detach();
-        (void)ownFence_.Detach();
-        (void)sharedFence12_.Detach();
-        (void)queue_.Detach();
-        ownEvent_ = nullptr;
-    }
-    if (published_) {
-        gQueue.store(nullptr, std::memory_order_release);
-        gDevice.store(nullptr, std::memory_order_release);
-    }
-    // The DirectX 12 objects.
-    retired_.clear();
-    depth_ = Opened{};
-    velocity_ = otherDepth_ = otherVelocity_ = beforeUi_ = Opened{};
-    colour12_.Reset();
-    scene12_.Reset();
-    upscaled12_.Reset();
-    ReleaseStretch();
-    for (List& entry : lists_) {
-        entry.list.Reset();
-        entry.allocator.Reset();
-    }
-    ownFence_.Reset();
-    sharedFence12_.Reset();
-    queue_.Reset();
-    wrappedQueue_.Reset();
-    device12_.Reset();
-    wrappedDevice_.Reset();
-    if (ownEvent_) CloseHandle(ownEvent_);
+    ReleaseBack();
     // The DirectX 11 side: what was shared, then the hidden chain and its window. A window is destroyed by the
     // thread that made it; from another thread it is asked to close itself.
     sharedFence11_.Reset();
     colour11_.Reset();
     resolve11_.Reset();
     scene11_.Reset();
+    ReleaseScaleRead();
     upscaled11_.Reset();
     hiddenChain3_.Reset();
     hiddenChain_.Reset();
@@ -1856,17 +1226,17 @@ Chain::~Chain()
     factory_.Reset();
     if (published_) {
         SetSummary(Summary{});
-        gActive.store(false, std::memory_order_release);
+        Withdraw();
     }
     DeleteCriticalSection(&lock_);
-    gClaimed.store(false, std::memory_order_release);
+    Unclaim();
 }
 
 // On the game's render thread, in the middle of its frame (live_bridge.h SceneEvent).
 void Chain::SceneEvent() noexcept
 {
     const Call call(this);
-    if (tPresenting || tScene) return;
+    if (Presenting() || InScene()) return;
     gSceneEvents.fetch_add(1, std::memory_order_relaxed);
     LARGE_INTEGER began{};
     QueryPerformanceCounter(&began);
@@ -1927,9 +1297,7 @@ void Chain::SceneEvent() noexcept
     scene.upsideDown = !inPlace;
     LARGE_INTEGER fed{}, done{};
     QueryPerformanceCounter(&fed);
-    tScene = this;
-    const bool shown = handler(scene, upscaled12_.Get());
-    tScene = nullptr;
+    const bool shown = RunSceneHandler(handler, scene, upscaled12_.Get());
     QueryPerformanceCounter(&done);
     if (!shown) return skip("dlss_not_run");
     const SceneTime time(began.QuadPart, done.QuadPart - fed.QuadPart);
@@ -1958,10 +1326,13 @@ void Chain::SceneEvent() noexcept
 // On the game's render thread right after Unreal's anti-aliasing pass ran (live_d3d11.h TaaPass, alpha.29): the scene
 // event's work, with the part of the pass's picture the scene fills as the scene and the pass's output as where DLSS's
 // image goes. Everything the game draws after the pass then reads DLSS's image. True: it is in the output.
-bool Chain::TaaEvent(const live11::TaaPass& pass) noexcept
+// urpdirect.1, `read` set: the same work at the draw with which Unity's Universal pipeline is about to stretch its scaled
+// camera image over a target of the back buffer's size (live_bridge.h ScaleEvent). Nothing is copied into the output:
+// `*read` is DLSS's image for that draw to read. True: it is set.
+bool Chain::PassEvent(const live11::ColourPass& pass, ID3D11ShaderResourceView** read) noexcept
 {
     const Call call(this);
-    if (tPresenting || tScene || !pass.picture || !pass.output) return false;
+    if (Presenting() || InScene() || !pass.picture || !pass.output) return false;
     gSceneEvents.fetch_add(1, std::memory_order_relaxed);
     LARGE_INTEGER began{};
     QueryPerformanceCounter(&began);
@@ -1980,8 +1351,35 @@ bool Chain::TaaEvent(const live11::TaaPass& pass) noexcept
     pass.picture->GetDesc(&input);
     if (input.SampleDesc.Count != 1 || pass.width > input.Width || pass.height > input.Height
         || pass.x > input.Width - pass.width || pass.y > input.Height - pass.height) return skip("taa_bounds");
-    if (!SupportedFormat(pass.format)) return skip("taa_format");
-    if (!EnsureSceneTextures(pass.width, pass.height, pass.format)) return skip("textures");
+    // A direct pass's picture may be packed floats: its output says what DLSS writes.
+    const bool packed = pass.direct && pass.format == DXGI_FORMAT_R11G11B10_FLOAT;
+    // taatone.1: an 8-bit picture whose pass writes floats. The picture crosses as stored, DLSS's image is made in the
+    // output's format, and the feed writes it the way the game's pass does.
+    const bool toned = !read && !pass.direct && live_policy::ToneOutput(pass.format, pass.outputFormat);
+    // URP's HDR camera image is R11G11B10_FLOAT by default; no back buffer is, so the scene event never sees it.
+    // indiefix.2: Unreal Engine 5.4's anti-aliasing reads that format too and writes R16G16B16A16_FLOAT. No copy goes
+    // between the two, and none is made: DLSS reads the one and its image is made in the other.
+    const bool widened = !read && !pass.direct && live11::SeparateTaaOutput(pass.format, pass.outputFormat);
+    const DXGI_FORMAT format = read ? UnormTwin(pass.format)
+        : toned ? UnormTwin(live_policy::TypedColour(pass.format)) : pass.format;
+    if ((!SupportedFormat(format) && !packed && !widened && !(read && format == DXGI_FORMAT_R11G11B10_FLOAT))
+        || (pass.direct && !SupportedFormat(pass.outputFormat))) return skip("taa_format");
+    if (read) {
+        // The output is the back buffer, or a target the observer has seen reach it unchanged (URP's own intermediate).
+        ComPtr<ID3D11Texture2D> back;
+        if (FAILED(hiddenChain_->GetBuffer(0, IID_PPV_ARGS(&back))) || !back) return skip("back_buffer");
+        if (back.Get() != pass.output && !live11::ScaleIntermediate(pass.output, back.Get())) return skip("scale_offscreen");
+        // The whole of a smaller picture of the window's shape.
+        const double shaped = double(pass.width) * double(gameDesc_.Height) / double(gameDesc_.Width);
+        if (pass.x || pass.y || pass.width >= gameDesc_.Width || pass.height >= gameDesc_.Height
+            || std::fabs(shaped - double(pass.height)) > 1.5) return skip("scale_shape");
+        if (input.Width != pass.width || input.Height != pass.height || !live_policy::CopiesTo(input.Format, format))
+            return skip("scale_input_format");
+    }
+    if (toned && (pass.x || pass.y || pass.width != pass.outputWidth || pass.height != pass.outputHeight)) return skip("taa_part");
+    if (!EnsureSceneTextures(pass.width, pass.height, format, toned || widened || pass.direct ? pass.outputFormat : format))
+        return skip("textures");
+    if (read && !EnsureScaleRead(pass.format)) return skip("scale_view");
     gSceneWidth.store(pass.width, std::memory_order_relaxed);
     gSceneHeight.store(pass.height, std::memory_order_relaxed);
 
@@ -2012,12 +1410,14 @@ bool Chain::TaaEvent(const live11::TaaPass& pass) noexcept
     scene.state = D3D12_RESOURCE_STATE_COMMON;
     scene.width = pass.width;
     scene.height = pass.height;
-    scene.format = pass.format;
+    scene.format = format;
+    scene.display = pass.direct && pass.outputFormat != DXGI_FORMAT_R16G16B16A16_FLOAT;
+    scene.decodeOutput = toned && pass.decodedOutput;
+    // Unity stores a render texture upside down on Direct3D; the draw this stands in for turns it over.
+    scene.upsideDown = read != nullptr;
     LARGE_INTEGER fed{}, done{};
     QueryPerformanceCounter(&fed);
-    tScene = this;
-    const bool shown = handler(scene, upscaled12_.Get());
-    tScene = nullptr;
+    const bool shown = RunSceneHandler(handler, scene, upscaled12_.Get());
     QueryPerformanceCounter(&done);
     if (!shown) return skip("dlss_not_run");
     const SceneTime time(began.QuadPart, done.QuadPart - fed.QuadPart);
@@ -2033,6 +1433,19 @@ bool Chain::TaaEvent(const live11::TaaPass& pass) noexcept
         return skip("context_wait");
     }
     gSceneShown.fetch_add(1, std::memory_order_relaxed);
+    if (read) {
+        if (scaleSrgb_) {
+            const Unpredicated unpredicated(context_.Get());
+            context_->CopyResource(scaleSrgb_.Get(), upscaled11_.Get());
+        }
+        if (!scaleLogged_) {
+            scaleLogged_ = true;
+            Log(L"Unity's scaling draw reads DLSS's image: %ux%u -> %ux%u, view format %u, camera format %u", pass.width, pass.height,
+                pass.outputWidth, pass.outputHeight, unsigned(pass.format), unsigned(input.Format));
+        }
+        gSceneWhy.store("unity_scale_draw", std::memory_order_relaxed);
+        return SUCCEEDED(scaleRead_.CopyTo(read));
+    }
     {
         const Unpredicated unpredicated(context_.Get());
         context_->CopySubresourceRegion(pass.output, 0, 0, 0, 0, upscaled11_.Get(), 0, nullptr);
@@ -2041,7 +1454,85 @@ bool Chain::TaaEvent(const live11::TaaPass& pass) noexcept
     return true;
 }
 
-bool OnTaaPass(const live11::TaaPass& pass) noexcept
+std::atomic<uint64_t> gDirectPasses{0};
+
+bool Chain::StretchOver(const live11::ColourPass& pass) noexcept
+{
+    const Call call(this);
+    if (Presenting() || InScene() || !pass.picture || !pass.output || !pass.width || !pass.height
+        || (pass.width >= pass.outputWidth && pass.height >= pass.outputHeight)) return false;
+    D3D11_TEXTURE2D_DESC input{};
+    pass.picture->GetDesc(&input);
+    if (input.SampleDesc.Count != 1 || pass.x > input.Width || pass.y > input.Height || pass.width > input.Width - pass.x
+        || pass.height > input.Height - pass.y) return false;
+    const auto failed = [&](const char* step, HRESULT hr) {
+        if (First(eStretchOver)) Log(L"a frame without DLSS could not be stretched over the screen: %hs 0x%08X", step, unsigned(hr));
+        return false;
+    };
+    HRESULT hr = S_OK;
+    if (!stretchState_) {
+        ComPtr<ID3D11Device1> device;
+        const D3D_FEATURE_LEVEL level = device11_->GetFeatureLevel();
+        D3D_FEATURE_LEVEL chosen{};
+        const UINT flags = device11_->GetCreationFlags() & D3D11_CREATE_DEVICE_SINGLETHREADED
+            ? D3D11_1_CREATE_DEVICE_CONTEXT_STATE_SINGLETHREADED : 0;
+        D3D11_SAMPLER_DESC sampler{};
+        sampler.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sampler.ComparisonFunc = D3D11_COMPARISON_NEVER;
+        sampler.MaxLOD = D3D11_FLOAT32_MAX;
+        hr = device11_.As(&device);
+        if (SUCCEEDED(hr)) hr = device11_->CreateVertexShader(dxbc::StretchVS.pShaderBytecode, dxbc::StretchVS.BytecodeLength, nullptr, &stretchVertex_);
+        if (SUCCEEDED(hr)) hr = device11_->CreatePixelShader(dxbc::StretchPS.pShaderBytecode, dxbc::StretchPS.BytecodeLength, nullptr, &stretchPixel_);
+        if (SUCCEEDED(hr)) hr = device11_->CreateSamplerState(&sampler, &stretchSampler_);
+        if (SUCCEEDED(hr)) hr = device->CreateDeviceContextState(flags, &level, 1, D3D11_SDK_VERSION, __uuidof(ID3D11Device), &chosen, &stretchState_);
+        if (FAILED(hr)) return failed("objects", hr);
+    }
+    D3D11_TEXTURE2D_DESC held{};
+    if (stretchSource_) stretchSource_->GetDesc(&held);
+    if (!stretchSource_ || held.Width != pass.width || held.Height != pass.height || held.Format != input.Format) {
+        stretchView_.Reset();
+        stretchSource_.Reset();
+        held = {};
+        held.Width = pass.width;
+        held.Height = pass.height;
+        held.MipLevels = held.ArraySize = 1;
+        held.Format = input.Format;
+        held.SampleDesc.Count = 1;
+        held.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        hr = device11_->CreateTexture2D(&held, nullptr, &stretchSource_);
+        if (SUCCEEDED(hr)) hr = device11_->CreateShaderResourceView(stretchSource_.Get(), nullptr, &stretchView_);
+        if (FAILED(hr)) {
+            stretchSource_.Reset();
+            return failed("source", hr);
+        }
+    }
+    ComPtr<ID3D11RenderTargetView> target;
+    hr = device11_->CreateRenderTargetView(pass.output, nullptr, &target);
+    if (FAILED(hr)) return failed("target", hr);
+    const Unpredicated unpredicated(context_.Get());
+    const D3D11_BOX box{pass.x, pass.y, 0, pass.x + pass.width, pass.y + pass.height, 1};
+    context_->CopySubresourceRegion(stretchSource_.Get(), 0, 0, 0, 0, pass.picture, 0, &box);
+    // The game's whole state steps aside for the draw and comes back untouched.
+    ComPtr<ID3DDeviceContextState> previous;
+    context4_->SwapDeviceContextState(stretchState_.Get(), &previous);
+    if (!previous) return failed("state", E_FAIL);
+    const D3D11_VIEWPORT view{0.0f, 0.0f, float(pass.outputWidth), float(pass.outputHeight), 0.0f, 1.0f};
+    context_->RSSetViewports(1, &view);
+    context_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    context_->VSSetShader(stretchVertex_.Get(), nullptr, 0);
+    context_->PSSetShader(stretchPixel_.Get(), nullptr, 0);
+    context_->PSSetSamplers(0, 1, stretchSampler_.GetAddressOf());
+    context_->PSSetShaderResources(0, 1, stretchView_.GetAddressOf());
+    context_->OMSetRenderTargets(1, target.GetAddressOf(), nullptr);
+    context_->Draw(3, 0);
+    context_->ClearState();
+    context4_->SwapDeviceContextState(previous.Get(), nullptr);
+    return true;
+}
+
+// The live chain's PassEvent; false with gSceneWhy saying why.
+bool RunPass(const live11::ColourPass& pass, ID3D11ShaderResourceView** read) noexcept
 {
     Chain* chain = nullptr;
     AcquireSRWLockShared(&gLiveLock);
@@ -2049,17 +1540,26 @@ bool OnTaaPass(const live11::TaaPass& pass) noexcept
     ReleaseSRWLockShared(&gLiveLock);
     if (!chain) {
         gSceneWhy.store("no_bridge", std::memory_order_relaxed);
-        live11::NoteTaaMiss("no_bridge");
         return false;
     }
-    gSceneWhy.store("busy", std::memory_order_relaxed);   // TaaEvent's first refusal sets no reason of its own
-    const bool done = chain->TaaEvent(pass);
+    gSceneWhy.store("busy", std::memory_order_relaxed);   // PassEvent's first refusal sets no reason of its own
+    bool done = chain->PassEvent(pass, read);
+    if (!done && pass.direct) done = chain->StretchOver(pass);
+    if (done && pass.direct) gDirectPasses.fetch_add(1, std::memory_order_release);
     chain->Release();
+    return done;
+}
+
+bool OnTaaPass(const live11::TaaPass& pass) noexcept
+{
+    const bool done = RunPass(pass, nullptr);
     // globalfix.1: the observer's miss line says the bridge's reason.
     if (!done) live11::NoteTaaMiss(gSceneWhy.load(std::memory_order_relaxed));
     return done;
 }
 } // namespace
+
+uint64_t DirectPasses() noexcept { return gDirectPasses.load(std::memory_order_acquire); }
 
 bool Create(const Request& request, IDXGISwapChain1** chain, const char*& why) noexcept
 {
@@ -2069,14 +1569,13 @@ bool Create(const Request& request, IDXGISwapChain1** chain, const char*& why) n
         why = "arguments";
         return false;
     }
-    bool unclaimed = false;
-    if (!gClaimed.compare_exchange_strong(unclaimed, true, std::memory_order_acq_rel)) {
+    if (!Claim()) {
         why = "second_bridge";
         return false;
     }
     Chain* const created = new (std::nothrow) Chain();
     if (!created) {
-        gClaimed.store(false, std::memory_order_release);
+        Unclaim();
         why = "memory";
         return false;
     }
@@ -2099,18 +1598,6 @@ bool Create(const Request& request, IDXGISwapChain1** chain, const char*& why) n
     *chain = created;
     // A chain asked for in exclusive fullscreen starts as the emulation of it.
     if (request.fullscreenGiven && !request.fullscreen.Windowed) created->SetFullscreenState(TRUE, nullptr);
-    return true;
-}
-
-bool Active() noexcept { return gActive.load(std::memory_order_acquire); }
-ID3D12Device* Device() noexcept { return gDevice.load(std::memory_order_acquire); }
-ID3D12CommandQueue* Queue() noexcept { return gQueue.load(std::memory_order_acquire); }
-
-bool Capture(live::SceneCapture& out) noexcept
-{
-    const Chain* const chain = tPresenting ? tPresenting : tScene;
-    if (!chain) return false;
-    out = chain->Scene();
     return true;
 }
 
@@ -2144,6 +1631,13 @@ bool GameUpscale(const live11::TaaPass& pass) noexcept
     return OnTaaPass(pass);
 }
 
+bool ScaleEvent(const live11::ColourPass& pass, ID3D11ShaderResourceView** read) noexcept
+{
+    if (!read) return false;
+    *read = nullptr;
+    return RunPass(pass, read);
+}
+
 void DescribeScene(char* text, size_t count) noexcept
 {
     if (!text || !count) return;
@@ -2159,13 +1653,6 @@ void DescribeScene(char* text, size_t count) noexcept
         static_cast<unsigned long long>(gSceneShown.load(std::memory_order_relaxed)), gSceneWhy.load(std::memory_order_relaxed),
         gSceneWidth.load(std::memory_order_relaxed), gSceneHeight.load(std::memory_order_relaxed),
         timed ? double(ticks) * toMs / double(timed) : 0.0, double(most) * toMs, timed ? double(feed) * toMs / double(timed) : 0.0);
-}
-
-bool Color(live::SceneColor& out) noexcept
-{
-    out = live::SceneColor{};
-    const Chain* const chain = tPresenting;
-    return chain && chain->Colour(out);
 }
 
 void Describe(char* text, size_t count) noexcept

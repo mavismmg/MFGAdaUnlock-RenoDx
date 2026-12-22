@@ -2,10 +2,12 @@
 // What the scene feed (vendor/) asks of the program it was written for, answered by MFG Unlock.
 #include "ampere_provider_arch.h"
 #include "caller_scoped_import.h"
+#include "dlssg_preset.h"
 #include "latency_probe.h"
 #include "optiscaler_host.h"
 #include "optiscaler_plugin.h"
 #include "overlay_native.h"
+#include "overlay_platform.h"
 #include "present_counter.h"
 #include "scene_feed/live_opti.h"
 #include "scene_feed/opti_ngx.h"
@@ -18,6 +20,7 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include <atomic>
 #include <mutex>
 
 namespace host = mfgunlock::scenefeed;
@@ -55,6 +58,30 @@ bool Detected() noexcept {
 }
 }  // namespace optiscaler_host
 
+namespace dlssg_preset {
+namespace {
+struct Filter { std::atomic<uint32_t> id{0}; std::atomic<SettingFilter> call{nullptr}; };
+Filter g_filters[4];
+}  // namespace
+bool SetSettingFilter(uint32_t id, SettingFilter call) noexcept {
+  for (Filter& filter : g_filters) {
+    uint32_t free = 0;
+    if (filter.id.load() != id && !filter.id.compare_exchange_strong(free, id)) continue;
+    filter.call.store(call);
+    return true;
+  }
+  return false;
+}
+bool Prepare() noexcept { return host::callbacks().prepare_drs != nullptr && host::callbacks().prepare_drs(); }
+}  // namespace dlssg_preset
+int mfgunlock::scenefeed::OnDrsRead(uint32_t id, int result, void* setting, HMODULE caller) noexcept {
+  for (const auto& filter : dlssg_preset::g_filters)
+    if (filter.id.load() == id)
+      if (const auto call = filter.call.load())
+        return call(id, result, static_cast<dlssg_preset::Setting*>(setting), true, caller);
+  return result;
+}
+
 // Import-table work of the original's own menu; the feed never takes that path here.
 namespace caller_scoped_import {
 bool Eligible(HMODULE, void**, void*, const char*) noexcept { return false; }
@@ -65,8 +92,46 @@ bool Deactivate(void*, void*) noexcept { return false; }
 
 namespace latency_probe {
 void Marker(uint32_t, uint64_t, uint32_t) noexcept {}
-void WatchInput(HWND) noexcept {}
+void WatchInput(HWND window) noexcept;
 }  // namespace latency_probe
+
+namespace {
+std::atomic<UINT> g_message{0};
+std::atomic<single_overlay::MessageSeen> g_message_seen{nullptr};
+std::atomic<HWND> g_window{nullptr};
+LRESULT CALLBACK OnMessage(int code, WPARAM removed, LPARAM data) {
+  if (code == HC_ACTION && removed == PM_REMOVE) {
+    const auto* message = reinterpret_cast<const MSG*>(data);
+    const UINT watched = g_message.load(std::memory_order_acquire);
+    if (watched != 0 && message != nullptr && message->message == watched)
+      if (const auto seen = g_message_seen.load(std::memory_order_relaxed)) seen();
+  }
+  return CallNextHookEx(nullptr, code, removed, data);
+}
+// One hook a session, on the thread of the window the feed presents to; it goes with that thread.
+void HookMessages() noexcept {
+  static std::mutex lock;
+  static DWORD hooked = 0;
+  static HHOOK hook = nullptr;
+  const HWND window = g_window.load();
+  if (window == nullptr || g_message.load() == 0) return;
+  const DWORD thread = GetWindowThreadProcessId(window, nullptr);
+  std::lock_guard guard(lock);
+  if (thread == 0 || thread == hooked) return;
+  if (hook != nullptr) UnhookWindowsHookEx(hook);
+  hook = SetWindowsHookExW(WH_GETMESSAGE, &OnMessage, nullptr, thread);
+  hooked = hook != nullptr ? thread : 0;
+}
+}  // namespace
+void latency_probe::WatchInput(HWND window) noexcept {
+  g_window.store(window);
+  HookMessages();
+}
+void single_overlay::WatchMessage(UINT message, MessageSeen seen) noexcept {
+  g_message_seen.store(seen, std::memory_order_relaxed);
+  g_message.store(message, std::memory_order_release);
+  HookMessages();
+}
 
 namespace frame_telemetry {
 void PreferDlssgPresented(bool) noexcept {}

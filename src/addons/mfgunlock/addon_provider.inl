@@ -251,6 +251,9 @@ NVSDK_NGX_Result NVSDK_CONV HookedCoreEvaluate(ID3D12GraphicsCommandList* list, 
   return result;
 }
 NVSDK_NGX_Result NVSDK_CONV HookedCoreRelease(NVSDK_NGX_Handle* handle) {
+  // 1.13.1: NVIDIA's DLSS-G plug-in releases its features while the process ends, after the model's memory is gone:
+  // the game crashed as it closed. Nothing needs releasing by then; first, because a lock may never be given back.
+  if (process_exit::Underway()) return NVSDK_NGX_Result_Success;
   const mfgunlock::hook::Nesting nest(t_release_depth);
   const auto real = reinterpret_cast<NgxReleaseFn>(mfgunlock::hook::Trampoline(g_core_release_hook, nest.level));
   if (nest.level > 0) return real != nullptr ? real(handle) : NVSDK_NGX_Result_Fail;
@@ -425,7 +428,9 @@ void CheckNgxHooksStillInstalled() {
 // Present-time retry, at most every 250 ms, until the hook is installed. Some
 // games map _nvngx.dll through an import that bypasses the LoadLibrary hook
 // (KCD2 field test); they present their menu long before creating DLSS.
+void TryInstallNgx11();  // addon_scene_feed.inl
 void RetryPresetHookFromPresent() {
+  TryInstallNgx11();
   if (g_preset_hook_installed.load(std::memory_order_acquire)) {
     CheckNgxHooksStillInstalled();
     return;

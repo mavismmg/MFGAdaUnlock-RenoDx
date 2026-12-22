@@ -105,10 +105,11 @@ inline constexpr Option kXmxHudDebug{L"DLSSG",L"XmxHudDebug",Str::kHudDebug_p17,
 // 1.10.0 (plan XMX Vulkan pacing): the output limit XeMFG DLSS-G's Vulkan provider applies when the GPU falls behind.
 inline constexpr Option kXmxVulkanPacing{L"DLSSG",L"XmxVulkanPacing",Str::kXmxVulkanPacing_q1,Str::kXmxVulkanPacingDesc_q2,L"1",MFGUNLOCK_CHOICES(kOnOff)};
 // 1.13.1: DLSS in a game without it (scene_feed/); read live. feed_panel.hpp draws them.
-inline constexpr Choice kFeedDlssModes[]{{Str::kFeedModeGame_e19,L"game"},{Str::kDlaa_e31,L"dlaa"},{Str::kFeedModeQuality_e20,L"quality"},
+inline constexpr Choice kFeedDlssModes[]{{Str::kDlaa_e31,L"dlaa"},{Str::kFeedModeQuality_e20,L"quality"},
   {Str::kFeedModeBalanced_e21,L"balanced"},{Str::kFeedModePerformance_e22,L"performance"},{Str::kFeedModeUltra_e23,L"ultra_performance"}};
 inline constexpr Option kFeedDlss{L"SceneFeed",L"Dlss",Str::kFeedDlss_e15,Str::kFeedDlssDesc_e16,L"1",MFGUNLOCK_CHOICES(kOnOff)};
-inline constexpr Option kFeedDlssMode{L"SceneFeed",L"DlssMode",Str::kFeedDlssMode_e17,Str::kFeedDlssModeDesc_e18,L"game",MFGUNLOCK_CHOICES(kFeedDlssModes)};
+inline constexpr Option kFeedGameSpeed{L"SceneFeed",L"GameSpeed",Str::kFeedGameSpeed_e19,Str::kFeedGameSpeedDesc_e32,L"1",MFGUNLOCK_CHOICES(kOnOff)};
+inline constexpr Option kFeedDlssMode{L"SceneFeed",L"DlssMode",Str::kFeedDlssMode_e17,Str::kFeedDlssModeDesc_e18,L"performance",MFGUNLOCK_CHOICES(kFeedDlssModes)};
 // 1.11.0 (O3): the performance overlay (perf_overlay.inl). Read live from the panel's cache.
 inline constexpr Choice kOverlayLevels[]{{Str::kMinimal_o5,L"0"},{Str::kStandard_o6,L"1"},{Str::kFull_o7,L"2"}};
 inline constexpr Choice kOverlayCorners[]{{Str::kTopLeft_o10,L"0"},{Str::kTopRight_o11,L"1"},

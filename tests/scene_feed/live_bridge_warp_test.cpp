@@ -14,6 +14,13 @@
 // ResizeBuffers of the game's, a window resized without one, and emulated fullscreen. A window no larger than the
 // back buffer: everything is as without the request.
 //
+// Before those, a back buffer the game writes from compute shaders (Frostbite, usage 0x430): it takes an unordered
+// access view, also after a ResizeBuffers, and what is written through the view is what is presented.
+//
+// Last, behind a stand-in for the DLSS-G seat (urpdirect.1): the draw with which Unity's Universal pipeline stretches its
+// scaled camera image over the back buffer gets a view of the handler's image to read, in the format of the game's own
+// view; every draw that is not that one is left alone.
+//
 // Exit codes: 0 passed, 77 skipped (WARP does not share between the two APIs on this machine), 1 failed.
 #include "scene_feed/live_bridge.h"
 #include "scene_feed/live_d3d11.h"
@@ -46,6 +53,15 @@ uint32_t gObserverWidth = 0, gObserverHeight = 0;
 // What the observer's stub reports as the frame's jitter: the bridge has to carry it across as it is.
 float gJitterX = 0.0f, gJitterY = 0.0f;
 bool gJittered = false, gJitterMixed = false;
+// And the game's own upscaler call it took (dlss11input.1; game_inputs::Runtime, 0: none).
+uint32_t gGameInput = 0;
+// The scaling draw (urpdirect.1): the one target of the game's the observer has seen reach the screen, and whether it
+// missed the last present.
+ID3D11Texture2D* gIntermediate = nullptr;
+bool gScaleLost = false;
+// Seat::eDlssg is played by plain DirectX 12 on the bridge's own device while gSeat is on.
+bool gSeat = false;
+ID3D12Device* gSeatDevice = nullptr;
 
 // The outputAtWindow cases put a PresentProbe between the bridge and the presentation chain. What it saw at the
 // last Present of that chain:
@@ -226,6 +242,12 @@ bool CaptureFrame(Capture& out) noexcept
     out.jitterY = gJitterY;
     out.jittered = gJittered;
     out.jitterMixed = gJitterMixed;
+    if (gGameInput) {
+        out.gameInput = gGameInput;
+        out.gameScaleX = -320.0f;
+        out.gameScaleY = 180.0f;
+        out.jitterDeclared = out.gameReset = true;
+    }
     ++gCaptures;
     return true;
 }
@@ -242,23 +264,30 @@ void CloseRedirect() noexcept {}
 // The TAA event (alpha.29): the bridge hands the observer its handler; this test never runs one.
 void SetTaaHandler(TaaHandler) noexcept {}
 void NoteTaaMiss(const char*) noexcept {}
-void PresentedTexture(ID3D11Texture2D*,Capture*) noexcept {}
+void PresentedTexture(ID3D11Texture2D*,Capture* present) noexcept
+{
+    if (present) present->scaleLost = gScaleLost;
+}
+bool ScaleIntermediate(ID3D11Texture2D* output, ID3D11Texture2D* back) noexcept { return output && back && output == gIntermediate; }
 }
 
-// Never reached with Seat::eNone.
+// Never reached with Seat::eNone. The bridge keeps the device a seat was started on for the process.
 namespace scene_feed::seat_dlssg
 {
-bool Start(ID3D12Device*, bool, const char*& why) noexcept
+bool Start(ID3D12Device* device, bool, const char*& why) noexcept
 {
     why = "test_stub";
-    return false;
+    if (!gSeat) return false;
+    gSeatDevice = device;
+    return true;
 }
-bool Started() noexcept { return false; }
-ID3D12Device* Device() noexcept { return nullptr; }
-HRESULT CreateQueue(const D3D12_COMMAND_QUEUE_DESC&, ID3D12CommandQueue** native) noexcept
+bool Started() noexcept { return gSeatDevice != nullptr; }
+ID3D12Device* Device() noexcept { return gSeatDevice; }
+HRESULT CreateQueue(const D3D12_COMMAND_QUEUE_DESC& desc, ID3D12CommandQueue** native) noexcept
 {
-    if (native) *native = nullptr;
-    return E_NOTIMPL;
+    if (!native) return E_POINTER;
+    *native = nullptr;
+    return gSeatDevice ? gSeatDevice->CreateCommandQueue(&desc, IID_PPV_ARGS(native)) : E_NOTIMPL;
 }
 }
 
@@ -374,18 +403,9 @@ bool Near(const uint8_t texel[4], const uint8_t expected[4], int tolerance)
     return true;
 }
 
-// The game's frame: buffer 0 cleared to `colour`, presented, and found in the presentation chain's buffer.
-int Frame(IDXGISwapChain1* chain, ID3D11Device* device, ID3D11DeviceContext* context, const FLOAT colour[4], const uint8_t expected[4],
-    const char* name)
+// What the game left in buffer 0 presented, and `expected` found in the presentation chain's buffer.
+int Shown(IDXGISwapChain1* chain, const uint8_t expected[4], const char* name)
 {
-    {
-        ComPtr<ID3D11Texture2D> back;
-        ComPtr<ID3D11RenderTargetView> view;
-        if (FAILED(chain->GetBuffer(0, IID_PPV_ARGS(&back))) || !back) return Fail("GetBuffer(0) as a DirectX 11 texture");
-        if (FAILED(device->CreateRenderTargetView(back.Get(), nullptr, &view))) return Fail("a render target view of the back buffer");
-        context->ClearRenderTargetView(view.Get(), colour);
-        // Nothing of the chain's is held past the frame: a resize follows.
-    }
     UINT index = 0;
     {
         ComPtr<IDXGISwapChain3> present3;
@@ -409,6 +429,21 @@ int Frame(IDXGISwapChain1* chain, ID3D11Device* device, ID3D11DeviceContext* con
         expected[2], expected[3]);
     if (!Near(texel, expected, 1)) return Fail("the presentation chain does not show the game's back buffer");
     return 0;
+}
+
+// The game's frame: buffer 0 cleared to `colour`, presented, and found in the presentation chain's buffer.
+int Frame(IDXGISwapChain1* chain, ID3D11Device* device, ID3D11DeviceContext* context, const FLOAT colour[4], const uint8_t expected[4],
+    const char* name)
+{
+    {
+        ComPtr<ID3D11Texture2D> back;
+        ComPtr<ID3D11RenderTargetView> view;
+        if (FAILED(chain->GetBuffer(0, IID_PPV_ARGS(&back))) || !back) return Fail("GetBuffer(0) as a DirectX 11 texture");
+        if (FAILED(device->CreateRenderTargetView(back.Get(), nullptr, &view))) return Fail("a render target view of the back buffer");
+        context->ClearRenderTargetView(view.Get(), colour);
+        // Nothing of the chain's is held past the frame: a resize follows.
+    }
+    return Shown(chain, expected, name);
 }
 
 // ---------------------------------------------------------------- Request::outputAtWindow
@@ -626,12 +661,15 @@ int Upscaled(ID3D11Device* device, ID3D11DeviceContext* context, IDXGIFactory2* 
     if (!gProbed.captured || gProbed.scene.jitterX != 0.25f || gProbed.scene.jitterY != -0.125f || !gProbed.scene.jittered
         || gProbed.scene.jitterMixed)
         return Fail("Capture did not carry the observer's jitter across");
+    if (gProbed.scene.gameInput || gProbed.scene.jitterDeclared || gProbed.scene.gameReset || gProbed.scene.gameScaleX != 1.0f)
+        return Fail("a game without an upscaler of its own was given one");
     if (bridge::Color(outside) || outside.texture) return Fail("Color answered after the present");
 
     // The game resizes its buffers under the same window: only the game's side changes.
     gJitterX = gJitterY = 0.0f;
     gJittered = false;
     gJitterMixed = true;
+    gGameInput = 6;   // the game's own DLSS
     if (FAILED(chain->ResizeBuffers(0, kSmallWidth, kSmallHeight, DXGI_FORMAT_UNKNOWN, 0))) return Fail("ResizeBuffers to 160x90");
     if (!PresentChainIs(kWindowWidth, kWindowHeight)) return Fail("the presentation chain left the window's size at a ResizeBuffers of the game's");
     if (const int result = QuartersFrame(chain, device, context, kSmallWidth, kSmallHeight, kWindowWidth, kWindowHeight, pixels,
@@ -641,6 +679,10 @@ int Upscaled(ID3D11Device* device, ID3D11DeviceContext* context, IDXGIFactory2* 
     if (!gProbed.captured || gProbed.scene.jitterX != 0.0f || gProbed.scene.jitterY != 0.0f || gProbed.scene.jittered
         || !gProbed.scene.jitterMixed)
         return Fail("Capture did not carry the observer's mixed jitter across");
+    if (gProbed.scene.gameInput != 6 || gProbed.scene.gameScaleX != -320.0f || gProbed.scene.gameScaleY != 180.0f
+        || !gProbed.scene.jitterDeclared || !gProbed.scene.gameReset)
+        return Fail("Capture did not carry the game's own DLSS call across");
+    gGameInput = 0;
 
     // The game takes the window's size (a resize to zero): the two are the same, the image is copied, and nothing
     // is handed over.
@@ -756,6 +798,298 @@ int NotLarger(ID3D11Device* device, ID3D11DeviceContext* context, IDXGIFactory2*
     if (bridge::Active() || bridge::Device() || bridge::Queue()) return Fail("the bridge is still active after its final release (smaller window)");
     if (gDetaches != detaches + 1) return Fail("the observer was not detached (smaller window)");
     DestroyWindow(window);
+    return 0;
+}
+
+// A game that writes its back buffer from compute shaders, as Mirror's Edge Catalyst asks for it: usage 0x430 and three
+// DISCARD buffers.
+int ComputeWritten(ID3D11Device* device, ID3D11DeviceContext* context, IDXGIFactory2* factory, HINSTANCE instance)
+{
+    const HWND window = PlainWindow(instance, kGameWidth, kGameHeight);
+    if (!window) return Fail("the compute-written window");
+    bridge::Request request = Asked(factory, device, window, kGameWidth, kGameHeight);
+    request.outputAtWindow = false;
+    request.desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT | DXGI_USAGE_UNORDERED_ACCESS;
+    request.desc.BufferCount = 3;
+    const int detaches = gDetaches;
+    IDXGISwapChain1* chain = nullptr;
+    const char* why = "";
+    if (!bridge::Create(request, &chain, why) || !chain) {
+        std::printf("bridge::Create refused: step=%s\n", why ? why : "");
+        return Fail("bridge::Create for a back buffer with unordered access");
+    }
+    DXGI_SWAP_CHAIN_DESC1 desc{};
+    if (FAILED(chain->GetDesc1(&desc)) || desc.BufferUsage != request.desc.BufferUsage)
+        return Fail("GetDesc1 does not give back the usage the game asked for");
+    const FLOAT colours[2][4] = {{0.25f, 0.5f, 0.75f, 1.0f}, {0.75f, 0.25f, 0.5f, 1.0f}};
+    const uint8_t bytes[2][4] = {{64, 128, 191, 255}, {191, 64, 128, 255}};
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass && FAILED(chain->ResizeBuffers(0, kSmallWidth, kSmallHeight, DXGI_FORMAT_UNKNOWN, 0)))
+            return Fail("ResizeBuffers of a back buffer with unordered access");
+        {
+            ComPtr<ID3D11Texture2D> back;
+            ComPtr<ID3D11UnorderedAccessView> view;
+            if (FAILED(chain->GetBuffer(0, IID_PPV_ARGS(&back))) || !back) return Fail("GetBuffer(0) as a DirectX 11 texture");
+            if (FAILED(device->CreateUnorderedAccessView(back.Get(), nullptr, &view)))
+                return Fail("an unordered access view of the back buffer");
+            context->ClearUnorderedAccessViewFloat(view.Get(), colours[pass]);
+        }
+        if (const int result = Shown(chain, bytes[pass], pass ? "compute-written after a resize" : "compute-written")) return result;
+    }
+    gPresentChain = nullptr;
+    if (chain->Release() != 0) return Fail("the test's reference was not the last (unordered access)");
+    if (bridge::Active() || gDetaches != detaches + 1) return Fail("the bridge did not end at its final release (unordered access)");
+    DestroyWindow(window);
+    return 0;
+}
+
+// ---------------------------------------------------------------- the scaling draw (urpdirect.1)
+// The feed's handler: what it was handed, and `kScaleColour` cleared over `target` on the bridge's queue, as DLSS's image
+// would be written there: from COMMON and back, submitted before it returns.
+constexpr FLOAT kScaleColour[4] = {0.2f, 0.4f, 0.6f, 1.0f};
+constexpr uint8_t kScaleBytes[4] = {51, 102, 153, 255};
+int gHandled = 0;
+bool gHandlerRuns = true, gHandlerCaptured = false;
+scene_feed::live::SceneColor gHandedScene{};
+D3D12_RESOURCE_DESC gHandedSceneDesc{}, gHandedTargetDesc{};
+bool OnScene(const scene_feed::live::SceneColor& scene, ID3D12Resource* target) noexcept
+{
+    ++gHandled;
+    gHandedScene = scene;
+    gHandedSceneDesc = scene.texture ? scene.texture->GetDesc() : D3D12_RESOURCE_DESC{};
+    gHandedTargetDesc = target ? target->GetDesc() : D3D12_RESOURCE_DESC{};
+    scene_feed::live::SceneCapture capture{};
+    gHandlerCaptured = bridge::Capture(capture);
+    if (!gHandlerRuns || !target) return false;
+    ID3D12Device* const device = bridge::Device();
+    ID3D12CommandQueue* const queue = bridge::Queue();
+    if (!device || !queue) return false;
+    D3D12_DESCRIPTOR_HEAP_DESC heapDesc{};
+    heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    heapDesc.NumDescriptors = 1;
+    ComPtr<ID3D12DescriptorHeap> heap;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    if (FAILED(device->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&heap)))
+        || FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)))
+        || FAILED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr, IID_PPV_ARGS(&list)))
+        || FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence))))
+        return false;
+    const D3D12_CPU_DESCRIPTOR_HANDLE view = heap->GetCPUDescriptorHandleForHeapStart();
+    device->CreateRenderTargetView(target, nullptr, view);
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.pResource = target;
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    list->ResourceBarrier(1, &barrier);
+    list->ClearRenderTargetView(view, kScaleColour, 0, nullptr);
+    std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+    list->ResourceBarrier(1, &barrier);
+    if (FAILED(list->Close())) return false;
+    ID3D12CommandList* const lists[] = {list.Get()};
+    queue->ExecuteCommandLists(1, lists);
+    // The list's objects go with this call, so its work is waited for here.
+    const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    const bool finished = event && SUCCEEDED(queue->Signal(fence.Get(), 1)) && SUCCEEDED(fence->SetEventOnCompletion(1, event))
+        && WaitForSingleObject(event, kGpuWaitMs) == WAIT_OBJECT_0;
+    if (event) CloseHandle(event);
+    return finished;
+}
+
+// A picture of the game's: a render target its shaders read.
+bool Picture(ID3D11Device* device, UINT width, UINT height, DXGI_FORMAT format, ComPtr<ID3D11Texture2D>& out)
+{
+    D3D11_TEXTURE2D_DESC desc{};
+    desc.Width = width;
+    desc.Height = height;
+    desc.MipLevels = desc.ArraySize = 1;
+    desc.Format = format;
+    desc.SampleDesc.Count = 1;
+    desc.Usage = D3D11_USAGE_DEFAULT;
+    desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    return SUCCEEDED(device->CreateTexture2D(&desc, nullptr, out.ReleaseAndGetAddressOf()));
+}
+
+// The middle texel of the texture behind `view`, read back on the game's context, and that texture's size.
+bool ReadView(ID3D11Device* device, ID3D11DeviceContext* context, ID3D11ShaderResourceView* view, uint8_t texel[4], UINT& width, UINT& height)
+{
+    ComPtr<ID3D11Resource> resource;
+    ComPtr<ID3D11Texture2D> texture, staging;
+    view->GetResource(&resource);
+    if (FAILED(resource.As(&texture))) return false;
+    D3D11_TEXTURE2D_DESC desc{};
+    texture->GetDesc(&desc);
+    width = desc.Width;
+    height = desc.Height;
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = desc.MiscFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    if (FAILED(device->CreateTexture2D(&desc, nullptr, &staging))) return false;
+    context->CopyResource(staging.Get(), texture.Get());
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    if (FAILED(context->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &mapped)) || !mapped.pData) return false;
+    std::memcpy(texel, static_cast<const uint8_t*>(mapped.pData) + size_t(height / 2) * mapped.RowPitch + size_t(width / 2) * 4, 4);
+    context->Unmap(staging.Get(), 0);
+    return true;
+}
+
+int ScaleDraw(ID3D11Device* device, ID3D11DeviceContext* context, IDXGIFactory2* factory, HINSTANCE instance)
+{
+    const HWND window = PlainWindow(instance, kWindowWidth, kWindowHeight);
+    if (!window) return Fail("the scaling draw's window");
+    bridge::Request request = Asked(factory, device, window, kWindowWidth, kWindowHeight);
+    request.outputAtWindow = false;
+    request.seat = scene_feed::live_policy::Seat::eDlssg;
+    gSeat = true;
+    IDXGISwapChain1* chain = nullptr;
+    const char* why = "";
+    if (!bridge::Create(request, &chain, why) || !chain) {
+        std::printf("bridge::Create refused: step=%s\n", why ? why : "");
+        return Fail("bridge::Create behind the stand-in seat");
+    }
+    ComPtr<ID3D11Texture2D> back, camera, other;
+    if (FAILED(chain->GetBuffer(0, IID_PPV_ARGS(&back))) || !back) return Fail("GetBuffer(0) for the scaling draw");
+    if (!Picture(device, kGameWidth, kGameHeight, DXGI_FORMAT_R8G8B8A8_TYPELESS, camera)
+        || !Picture(device, kWindowWidth, kWindowHeight, DXGI_FORMAT_R8G8B8A8_UNORM, other)) return Fail("the game's pictures");
+
+    scene_feed::live11::ColourPass pass{};
+    pass.picture = camera.Get();
+    pass.width = kGameWidth;
+    pass.height = kGameHeight;
+    pass.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    pass.output = back.Get();
+    pass.outputWidth = kWindowWidth;
+    pass.outputHeight = kWindowHeight;
+    pass.outputFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+    ComPtr<ID3D11ShaderResourceView> view;
+    const auto refused = [&](const scene_feed::live11::ColourPass& asked, const char* reason) {
+        const int handled = gHandled;
+        view.Reset();
+        const bool taken = bridge::ScaleEvent(asked, &view);
+        const bool same = !std::strcmp(bridge::SceneWhy(), reason);
+        if (!same) std::printf("expected %s, the bridge says %s\n", reason, bridge::SceneWhy());
+        return !taken && !view && same && (gHandled == handled || !std::strcmp(reason, "dlss_not_run"));
+    };
+    if (!refused(pass, "no_feed")) return Fail("a scaling draw was taken without a feed");
+    bridge::SetSceneHandler(&OnScene);
+    // What is not that draw: a target nobody saw reach the screen, a part of the picture, another shape, no upscale.
+    auto wrong = pass;
+    wrong.output = other.Get();
+    if (!refused(wrong, "scale_offscreen")) return Fail("an offscreen target of the window's size");
+    wrong = pass;
+    wrong.x = 1;
+    wrong.width = kGameWidth - 1;
+    if (!refused(wrong, "scale_shape")) return Fail("a part of the picture");
+    wrong = pass;
+    wrong.width = kGameWidth / 2;
+    if (!refused(wrong, "scale_shape")) return Fail("a picture of another shape");
+    wrong = pass;
+    wrong.picture = other.Get();
+    wrong.width = kWindowWidth;
+    wrong.height = kWindowHeight;
+    if (!refused(wrong, "scale_shape")) return Fail("a draw that scales nothing");
+    // DLSS did not run on it: the game's own picture is drawn.
+    gHandlerRuns = false;
+    if (!refused(pass, "dlss_not_run")) return Fail("a frame without DLSS replaced the game's picture");
+    gHandlerRuns = true;
+
+    // The draw itself, for a linear and for an sRGB view of the same picture. An sRGB view gets the same bytes back under
+    // an sRGB format, so the game's shader decodes them as it does its own.
+    for (const DXGI_FORMAT format : {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB}) {
+        pass.format = format;
+        const int handled = gHandled;
+        view.Reset();
+        if (!bridge::ScaleEvent(pass, &view) || !view || gHandled != handled + 1 || std::strcmp(bridge::SceneWhy(), "unity_scale_draw")) {
+            std::printf("format %u: %s\n", unsigned(format), bridge::SceneWhy());
+            return Fail("the scaling draw was not taken");
+        }
+        if (!gHandlerCaptured || !gHandedScene.upsideDown || gHandedScene.width != kGameWidth || gHandedScene.height != kGameHeight
+            || gHandedScene.format != DXGI_FORMAT_R8G8B8A8_UNORM || gHandedSceneDesc.Width != kGameWidth || gHandedSceneDesc.Height != kGameHeight
+            || gHandedTargetDesc.Width != kWindowWidth || gHandedTargetDesc.Height != kWindowHeight)
+            return Fail("the handler was not given the camera's picture and a target of the window's size");
+        D3D11_SHADER_RESOURCE_VIEW_DESC desc{};
+        view->GetDesc(&desc);
+        uint8_t texel[4]{};
+        UINT width = 0, height = 0;
+        if (desc.Format != format || !ReadView(device, context, view.Get(), texel, width, height) || width != kWindowWidth
+            || height != kWindowHeight || !Near(texel, kScaleBytes, 1)) {
+            std::printf("view format %u, %ux%u, %u,%u,%u,%u\n", unsigned(desc.Format), width, height, texel[0], texel[1], texel[2], texel[3]);
+            return Fail("the view does not show the handler's image in the game's format");
+        }
+    }
+    // URP's HDR camera image, and its own intermediate target in the back buffer's place once the observer vouches for it.
+    ComPtr<ID3D11Texture2D> hdr;
+    if (!Picture(device, kGameWidth, kGameHeight, DXGI_FORMAT_R11G11B10_FLOAT, hdr)) return Fail("the HDR picture");
+    auto packed = pass;
+    packed.picture = hdr.Get();
+    packed.format = DXGI_FORMAT_R11G11B10_FLOAT;
+    packed.output = other.Get();
+    gIntermediate = other.Get();
+    view.Reset();
+    if (!bridge::ScaleEvent(packed, &view) || !view || gHandedScene.format != DXGI_FORMAT_R11G11B10_FLOAT) {
+        std::printf("the bridge says %s\n", bridge::SceneWhy());
+        return Fail("an HDR picture drawn into URP's own native target");
+    }
+    // indiefix.2: an anti-aliasing pass that reads that format and writes R16G16B16A16_FLOAT (Unreal Engine 5.4): the image
+    // is made in the output's format and copied over it. An output of another format is no place for it.
+    {
+        ComPtr<ID3D11Texture2D> wide, narrow;
+        if (!Picture(device, kWindowWidth, kWindowHeight, DXGI_FORMAT_R16G16B16A16_FLOAT, wide)
+            || !Picture(device, kWindowWidth, kWindowHeight, DXGI_FORMAT_R8G8B8A8_UNORM, narrow)) return Fail("the pass's outputs");
+        scene_feed::live11::TaaPass taa{};
+        static_cast<scene_feed::live11::ColourPass&>(taa) = packed;
+        taa.output = wide.Get();
+        taa.outputFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        if (!bridge::GameUpscale(taa) || std::strcmp(bridge::SceneWhy(), "taa") || gHandedScene.format != DXGI_FORMAT_R11G11B10_FLOAT
+            || gHandedScene.upsideDown || gHandedTargetDesc.Format != DXGI_FORMAT_R16G16B16A16_FLOAT
+            || gHandedTargetDesc.Width != kWindowWidth || gHandedTargetDesc.Height != kWindowHeight) {
+            std::printf("the bridge says %s, target format %u\n", bridge::SceneWhy(), unsigned(gHandedTargetDesc.Format));
+            return Fail("a packed picture into a float output");
+        }
+        taa.output = narrow.Get();
+        taa.outputFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+        const int handled = gHandled;
+        if (bridge::GameUpscale(taa) || std::strcmp(bridge::SceneWhy(), "taa_format") || gHandled != handled)
+            return Fail("a packed picture into an output of eight bits");
+        view.Reset();
+        if (!bridge::ScaleEvent(packed, &view) || !view || gHandedTargetDesc.Format != DXGI_FORMAT_R11G11B10_FLOAT)
+            return Fail("the scaling draw after a pass of another format");
+    }
+    // That target did not reach the screen after all: the feed is told at the present.
+    gScaleLost = true;
+    if (FAILED(chain->Present(0, 0)) || std::strcmp(bridge::SceneWhy(), "unity_scale_not_presented"))
+        return Fail("a present without the scaled target was not reported");
+    gScaleLost = false;
+    gIntermediate = nullptr;
+
+    // The game resizes its buffers: the next view is of the new size, not one kept from before.
+    view.Reset();
+    back.Reset();
+    pass.output = nullptr;
+    pass.format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    if (FAILED(chain->ResizeBuffers(0, kDraggedWidth, kDraggedHeight, DXGI_FORMAT_UNKNOWN, 0))
+        || FAILED(chain->GetBuffer(0, IID_PPV_ARGS(&back))) || !back) return Fail("ResizeBuffers under the scaling draw");
+    pass.output = back.Get();
+    pass.outputWidth = kDraggedWidth;
+    pass.outputHeight = kDraggedHeight;
+    uint8_t texel[4]{};
+    UINT width = 0, height = 0;
+    if (!bridge::ScaleEvent(pass, &view) || !view || !ReadView(device, context, view.Get(), texel, width, height)
+        || width != kDraggedWidth || height != kDraggedHeight || !Near(texel, kScaleBytes, 1)) return Fail("the view after a resize");
+
+    view.Reset();
+    back.Reset();
+    bridge::SetSceneHandler(nullptr);
+    gPresentChain = nullptr;
+    if (chain->Release() != 0) return Fail("the test's reference was not the last (scaling draw)");
+    if (bridge::Active()) return Fail("the bridge is still active after its final release (scaling draw)");
+    pass.output = other.Get();
+    if (!refused(pass, "no_bridge")) return Fail("a scaling draw was taken without a bridge");
+    DestroyWindow(window);
+    std::printf("the scaling draw reads the handler's image: passed\n");
     return 0;
 }
 
@@ -907,10 +1241,13 @@ int Run()
 
     DestroyWindow(window);
 
+    if (const int result = ComputeWritten(device.Get(), context.Get(), factory.Get(), instance)) return result;
+
     // Request::outputAtWindow: a bridge and a window per case, the presentation chain behind the probe.
     gProbe = true;
     if (const int result = Upscaled(device.Get(), context.Get(), factory.Get(), instance)) return result;
     if (const int result = NotLarger(device.Get(), context.Get(), factory.Get(), instance)) return result;
+    if (const int result = ScaleDraw(device.Get(), context.Get(), factory.Get(), instance)) return result;
     std::printf("SceneFeed DirectX 11 bridge on WARP: passed\n");
     return 0;
 }

@@ -4,9 +4,22 @@
 
 namespace single_module { void Log(const wchar_t*) noexcept {} }
 
+// Mono's handle calls as Unity 2022 and 6 export them: both kinds side by side (MonoHandles).
+extern "C"
+{
+__declspec(dllexport) uint32_t mono_gchandle_new(void*, int) { return 1; }
+__declspec(dllexport) void* mono_gchandle_get_target(uint32_t) { return nullptr; }
+__declspec(dllexport) void mono_gchandle_free(uint32_t) {}
+__declspec(dllexport) void* mono_gchandle_new_v2(void* object, int) { return object; }
+__declspec(dllexport) void* mono_gchandle_get_target_v2(void* handle) { return handle; }
+__declspec(dllexport) void mono_gchandle_free_v2(void*) {}
+}
+
 namespace
 {
 using namespace scene_feed::unity_screen;
+// The high half of an address, as Unity 6's garbage-collector handles have one.
+constexpr GcHandle kHandle = 0x00007ff600000000ull;
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #expr); return false; } } while (0)
 
 struct Method
@@ -144,23 +157,24 @@ Api Fake(Runtime runtime)
     api.il2cppParam = [](void* m, uint32_t i) -> void* { return &static_cast<Method*>(m)->args[i]; };
     api.invoke = &Invoke;
     api.objects = true;
-    api.handleNew = [](void* obj, int pin) -> uint32_t {
-        if (obj == game.cameras && pin == 1 && !game.pinned) { game.pinned = true; return 8; }
-        if (gBufferHandle && !game.eventCamera) { game.eventCamera = obj; return 10; }
+    // Unity 6's handles are addresses: one that lost its high half anywhere on the way names nothing here, and fails.
+    api.handleNew = [](void* obj, int pin) -> GcHandle {
+        if (obj == game.cameras && pin == 1 && !game.pinned) { game.pinned = true; return kHandle | 8; }
+        if (gBufferHandle && !game.eventCamera) { game.eventCamera = obj; return kHandle | 10; }
         if (game.held) return 0;
         game.held = obj;
-        return 7;
+        return kHandle | 7;
     };
-    api.handleTarget = [](uint32_t id) -> void* {
-        if (id == 8 && game.pinned) return game.cameras;
-        if (id == 9) return &game;
-        if (id == 10) return game.eventCamera;
-        return id == 7 ? game.held : nullptr;
+    api.handleTarget = [](GcHandle id) -> void* {
+        if (id == (kHandle | 8) && game.pinned) return game.cameras;
+        if (id == (kHandle | 9)) return &game;
+        if (id == (kHandle | 10)) return game.eventCamera;
+        return id == (kHandle | 7) ? game.held : nullptr;
     };
-    api.handleFree = [](uint32_t id) {
-        if (id == 7) game.held = nullptr;
-        if (id == 8) game.pinned = false;
-        if (id == 10) game.eventCamera = nullptr;
+    api.handleFree = [](GcHandle id) {
+        if (id == (kHandle | 7)) game.held = nullptr;
+        if (id == (kHandle | 8)) game.pinned = false;
+        if (id == (kHandle | 10)) game.eventCamera = nullptr;
     };
     return api;
 }
@@ -245,6 +259,66 @@ bool Exercise(Runtime runtime)
     return true;
 }
 
+// urpdirect.1: the DirectX 11 bridge's target. Only URP is served through it, and without a scale only for its vectors.
+bool BridgeTarget(Runtime runtime)
+{
+    game = {};
+    Asset asset{&urp,0.8f};
+    game.active = &asset;
+    const Api api = Fake(runtime);
+    Images images{};
+    images.found[0] = &screen;
+    images.found[kUrpImage] = &urp;
+    Outcome out;
+    const UrpTarget motion{3840,2160,0.0f,false,true}, quality{3840,2160,2.0f/3.0f,true,true};
+    auto apply = [&](UrpTarget target, uint32_t w = 0, uint32_t h = 0) {
+        ApplyDisplay(api, images, w, h, target, out);
+    };
+    // Its vectors alone: ready for the motion pass with the game's scale and its smaller Screen left as they are, even
+    // when a resolution was asked for before the pipeline was known.
+    game.width = 1920;
+    game.height = 1080;
+    apply(motion,2560,1440);
+    CHECK(out.scriptable && out.urp.identified && out.urp.ready && !out.urp.owned && !*out.why);
+    CHECK(!game.screenWrites && !game.scaleWrites && !game.held && asset.scale == 0.8f);
+    game.width = 3840;
+    game.height = 2160;
+    apply(quality);
+    CHECK(out.urp.ready && out.urp.owned && asset.scale == quality.scale && game.held == &asset);
+    // DLSS off again, or the game's own resolution: the game's scale comes back and its vectors stay asked for.
+    apply(motion);
+    CHECK(out.urp.ready && !out.urp.owned && asset.scale == 0.8f && !game.held && !game.screenWrites);
+    // A game that changed the scale itself keeps its own.
+    apply(quality);
+    asset.scale = 0.5f;
+    apply(motion);
+    CHECK(out.urp.ready && !game.held && asset.scale == 0.5f);
+    // The built-in pipeline: Screen.SetResolution as before, and no part of the OptiScaler route's camera choice.
+    game.active = nullptr;
+    apply(motion,1920,1080);
+    CHECK(!out.scriptable && !out.builtin && !out.urp.identified && !*out.why);
+    CHECK(game.screenWrites == 1 && game.pendingWidth == 1920 && game.pendingHeight == 1080);
+    game.mode = 3;
+    apply(motion,1920,1080);
+    CHECK(!out.builtin && !strcmp(out.why,"windowed") && game.screenWrites == 1);
+    // A pass for the camera alone leaves the refusal for the menu to say.
+    apply(motion);
+    CHECK(!out.windowed && !strcmp(out.why,"windowed") && game.screenWrites == 1);
+
+    // A target the pass never confirms is looked at again after a while, not every frame.
+    gOutcome = {};
+    gDesired = {};
+    gCheckedAt = GetTickCount64();
+    CHECK(WantUrp(motion) && !WantUrp(motion));
+    gCheckedAt -= 250;
+    CHECK(WantUrp(motion));
+    gOutcome.urp.checked = motion;
+    CHECK(!WantUrp(motion) && WantUrp(quality));
+    gOutcome = {};
+    gDesired = {};
+    return true;
+}
+
 bool BuiltinCameras()
 {
     game = {};
@@ -264,7 +338,7 @@ bool BuiltinCameras()
     const auto selected = selectCamera();
     CHECK(selected.camera == &world && selected.untagged && !game.pinned);
     Outcome out;
-    gBufferHandle = 9;
+    gBufferHandle = kHandle | 9;
     SceneEventOn(api,images,true,selected,out.event);
     MainCamera(api,images,selected,true,out);
     CHECK(out.event && world.attached && world.depth == 5 && out.vectors);
@@ -276,7 +350,7 @@ bool BuiltinCameras()
     MainCamera(api,images,ambiguous,true,out);
     CHECK(!out.event && !world.attached && world.depth == 1 && !game.held && !game.eventCamera);
     const auto allocate = api.handleNew;
-    api.handleNew = [](void*, int) -> uint32_t { return 0; };
+    api.handleNew = [](void*, int) -> GcHandle { return 0; };
     SceneEventOn(api,images,true,selected,out.event);
     MainCamera(api,images,selected,true,out);
     CHECK(!out.event && !world.attached && world.depth == 1 && !out.vectors);
@@ -316,12 +390,28 @@ bool BuiltinCameras()
     CHECK(!selectCamera().camera && !game.pinned);
     return true;
 }
+
+// Where Mono has both kinds of handle calls, the three that take the whole handle are the ones used. A module with
+// neither kind has no object calls.
+bool MonoHandles()
+{
+    Api api;
+    CHECK(BindMonoHandles(GetModuleHandleW(nullptr),api));
+    int object = 0;
+    const GcHandle handle = api.handleNew(&object,0);
+    CHECK(handle == reinterpret_cast<GcHandle>(&object) && api.handleTarget(handle) == &object);
+    CHECK(reinterpret_cast<void*>(api.handleFree) == reinterpret_cast<void*>(&mono_gchandle_free_v2));
+    CHECK(!BindMonoHandles(GetModuleHandleW(L"kernel32.dll"),api));
+    return true;
+}
 }
 
 int main()
 {
+    if (!MonoHandles()) return 1;
     if (!Exercise(scene_feed::unity_screen::Runtime::eMono) || !Exercise(scene_feed::unity_screen::Runtime::eIl2cpp)) return 1;
+    if (!BridgeTarget(scene_feed::unity_screen::Runtime::eMono) || !BridgeTarget(scene_feed::unity_screen::Runtime::eIl2cpp)) return 1;
     if (!BuiltinCameras()) return 1;
-    std::puts("Unity URP scale, built-in window guard, camera selection, event and vector ownership passed");
+    std::puts("Unity handle calls, URP scale, built-in window guard, camera selection, event and vector ownership passed");
     return 0;
 }

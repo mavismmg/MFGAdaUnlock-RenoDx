@@ -53,6 +53,13 @@ void Versions()
     Check(UnrealVersion("++UE4+Release-4.21", &flavour) == "4.21" && flavour == "ue4", "Unreal 4.21 branch");
     Check(UnrealVersion("++UE5+Release-5.3", &flavour) == "5.3" && flavour == "ue5", "Unreal 5.3 branch");
     Check(UnrealVersion("++Fortnite+Release-30.10", &flavour).empty(), "a project branch is not an engine version");
+    // gameprofile.1: from the version resource; the versions are those of games in the logs.
+    flavour.clear();
+    Check(UnrealFileVersion("4.27.2.0", &flavour) == "4.27" && flavour == "ue4", "Unreal 4.27 file version (Grounded)");
+    Check(UnrealFileVersion("5.4.4.0", &flavour) == "5.4" && flavour == "ue5", "Unreal 5.4 file version (Abiotic Factor)");
+    flavour.clear();
+    for (const char* own : {"1.36.187.0", "1.0.0.0", "4.0.0.0", "5.0.0.0", "4.28.0.0", "4.2.0.1042", "5.4.4", "5.4.4.0.1", "", "5..4.0", "x.4.4.0"})
+        Check(UnrealFileVersion(own, &flavour).empty() && flavour.empty(), std::string("a game's own version is not the engine's: ") + own);
 }
 
 void Flavours()
@@ -82,6 +89,18 @@ void Flavours()
     forest[Place::eExeDir] = {"unityplayer.dll", "theforestvr_data\\"};
     Check(Identify(forest).engine.empty(), "an unloaded UnityPlayer.dll and another executable's _Data claim nothing");
 
+    // Fallout 4, as its log of 22 Dec 2026 lists the folder.
+    Observation fallout;
+    fallout.stem = "fallout4";
+    fallout[Place::eExe] = {"fallout4.exe"};
+    fallout[Place::eExeDir] = {"bink2w64.dll", "creations\\", "data\\", "fallout4.ccc", "fallout4\\", "fallout4_default.ini", "high.ini"};
+    fallout.fileVersion = "1.11.240.0";
+    verdict = Identify(fallout);
+    Check(verdict.engine == "creation" && verdict.confidence == Confidence::eKnown && verdict.version.empty() && !Tested(verdict),
+        "Creation Engine is identified and is new to SceneFeed");
+    fallout[Place::eExeDir] = {"data\\", "game_default.ini"};
+    Check(Identify(fallout).engine.empty(), "a data folder and a default ini alone claim nothing");
+
     Observation ue5;
     ue5[Place::eLayout] = {"binaries"};
     ue5[Place::eExe] = {"game-win64-shipping.exe"};
@@ -89,8 +108,16 @@ void Flavours()
     verdict = Identify(ue5);
     Check(verdict.engine == "unreal" && verdict.version == "5.4" && verdict.flavour == "ue5" && !Tested(verdict),
         "Unreal 5 is identified and is new to SceneFeed");
+    ue5.fileVersion = "4.27.2.0";
+    Check(Identify(ue5).version == "5.4", "the branch comes before the file version");
     ue5.unrealBranch = "++UE4+Release-4.27";
     Check(Tested(Identify(ue5)), "Unreal 4 is tested");
+    ue5.unrealBranch.clear();
+    verdict = Identify(ue5);
+    Check(verdict.version == "4.27" && verdict.flavour == "ue4", "without a branch the file version says it");
+    ue5.fileVersion = "1.36.187.0";
+    verdict = Identify(ue5);
+    Check(verdict.engine == "unreal" && verdict.version.empty() && verdict.flavour.empty(), "neither: Unreal of an unknown version");
 
     Observation weak;
     weak[Place::eExeDir] = {"data\\", "unitycrashhandler64.exe", "audiogroup1.dat"};

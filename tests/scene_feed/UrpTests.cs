@@ -23,10 +23,66 @@ static class UrpTests
             renderMode = RenderMode.ScreenSpaceCamera, worldCamera = camera };
     }
 
+    static UniversalAdditionalCameraData Data(Camera camera) { return (UniversalAdditionalCameraData)camera.data; }
+
+    // A game without a tagged camera: the only full-window base camera is taken, and neither of two.
+    static void Untagged()
+    {
+        var renderer = new UniversalRenderer();
+        var only = GameCamera(renderer);
+        var overlay = GameCamera(renderer);
+        Data(overlay).renderType = CameraRenderType.Overlay;
+        var offscreen = GameCamera(renderer);
+        offscreen.targetTexture = new RenderTexture();
+        Camera.main = null;
+        Camera.allCameras = new Camera[] { overlay, only, offscreen };
+        Check(UrpEvents.Reconcile(1, 0) == 1 && renderer.Features.Count == 1, "the only camera without a tag");
+        RenderPipelineManager.Dispatch(overlay, renderer.Draw);
+        Check(renderer.queue.Count == 0, "not the overlay camera");
+        RenderPipelineManager.Dispatch(only, renderer.Draw);
+        Check(renderer.queue.Count == 1, "the untagged camera draws vectors");
+        Camera.allCameras = new Camera[] { only, GameCamera(renderer) };
+        Check(UrpEvents.Reconcile(1, 0) == 4 && renderer.Features.Count == 0, "two cameras are no answer");
+        Check(UrpEvents.Reconcile(0, 0) == 0, "off again");
+        Camera.allCameras = new Camera[0];
+    }
+
+    // URP's temporal anti-aliasing: off on the screen's cameras while asked for, and back afterwards.
+    static void TemporalAa()
+    {
+        var renderer = new UniversalRenderer();
+        var temporal = GameCamera(renderer);
+        var smaa = GameCamera(renderer);
+        var offscreen = GameCamera(renderer);
+        offscreen.targetTexture = new RenderTexture();
+        Data(temporal).antialiasing = Data(offscreen).antialiasing = AntialiasingMode.TemporalAntiAliasing;
+        Data(smaa).antialiasing = AntialiasingMode.SubpixelMorphologicalAntiAliasing;
+        Camera.allCameras = new Camera[] { temporal, smaa, offscreen };
+        Check(UrpEvents.TemporalAa(0) == 0 && Data(temporal).antialiasing == AntialiasingMode.TemporalAntiAliasing, "not asked");
+        Check(UrpEvents.TemporalAa(1) == 1 && Data(temporal).antialiasing == AntialiasingMode.None, "left out");
+        Check(Data(smaa).antialiasing == AntialiasingMode.SubpixelMorphologicalAntiAliasing
+            && Data(offscreen).antialiasing == AntialiasingMode.TemporalAntiAliasing, "no other camera or mode");
+        Check(UrpEvents.TemporalAa(1) == 1, "held");
+        Data(temporal).antialiasing = AntialiasingMode.TemporalAntiAliasing;   // the game's settings menu
+        Check(UrpEvents.TemporalAa(1) == 1 && Data(temporal).antialiasing == AntialiasingMode.None, "left out again");
+        Check(UrpEvents.TemporalAa(0) == 0 && Data(temporal).antialiasing == AntialiasingMode.TemporalAntiAliasing, "back");
+        Check(UrpEvents.TemporalAa(1) == 1, "asked again");
+        Data(temporal).antialiasing = AntialiasingMode.FastApproximateAntialiasing;
+        Check(UrpEvents.TemporalAa(1) == 0 && UrpEvents.TemporalAa(0) == 0
+            && Data(temporal).antialiasing == AntialiasingMode.FastApproximateAntialiasing, "the game's new choice stays");
+        Data(temporal).antialiasing = AntialiasingMode.TemporalAntiAliasing;
+        Check(UrpEvents.TemporalAa(1) == 1, "asked a third time");
+        Object.Destroy(Data(temporal));
+        Object.Destroy(temporal);
+        Check(UrpEvents.TemporalAa(1) == 0 && UrpEvents.TemporalAa(0) == 0, "a camera that is gone");
+        Camera.allCameras = new Camera[0];
+    }
+
     static void Main()
     {
         var expected = new System.Collections.Generic.List<string>(new string[] {
-            "mscorlib", "UnityEngine.CoreModule", "UnityEngine.UIModule", "Unity.RenderPipelines.Universal.Runtime"
+            "mscorlib", "UnityEngine.CoreModule", "UnityEngine.UIModule", "Unity.RenderPipelines.Core.Runtime",
+            "Unity.RenderPipelines.Universal.Runtime"
         });
         foreach (var reference in typeof(UrpEvents).Assembly.GetReferencedAssemblies())
             Check(expected.Remove(reference.Name), "unexpected managed dependency " + reference.Name);
@@ -65,6 +121,7 @@ static class UrpTests
         RenderPipelineManager.Dispatch(main, renderer.Draw);
         Check(renderer.queue.Count == 1 && renderer.queue[0].input == ScriptableRenderPassInput.Motion,
             "URP pass requested motion");
+        Check(renderer.queue[0].unrecorded == 0, "Unity 6 finds the pass's render graph method");
         Check((UrpEvents.Reconcile(1, 1) & 255) == 3 && renderer.Features.Count == 1, "no duplicate on refresh");
         Camera.main = another;
         Check(UrpEvents.Reconcile(1, 0) == 1 && renderer.Features.Count == 0 && other.Features.Count == 1,
@@ -97,6 +154,8 @@ static class UrpTests
         Check(UrpEvents.Reconcile(1, 0) == 4 && renderer.Features.Count == 0 && !RenderPipelineManager.Listening,
             "destroyed camera cleanup");
         Check(UrpEvents.Reconcile(0, 0) == 0, "clean exit");
+        Untagged();
+        TemporalAa();
         Console.WriteLine("URP motion input, camera lifetime, canvas exclusions, ownership and restore passed");
     }
 }

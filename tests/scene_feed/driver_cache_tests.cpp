@@ -1,7 +1,13 @@
 // slota.1: the SceneFeed DLSS-G seat's reading of NVIDIA's driver cache (driver_cache_policy.h). The manifest text is
 // the shape of C:\ProgramData\NVIDIA\NGX\models\nvngx_config.txt on driver 2.14.16 / 310.9.16 (3 Dec 2026), CRLF.
 #include "scene_feed/driver_cache_policy.h"
+#include "scene_feed/model_copies.h"
+#include "scene_feed/model_override_policy.h"
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <memory>
 #include <string>
 
 using namespace scene_feed::driver_cache;
@@ -50,8 +56,149 @@ Offer FullCache()
 }
 }
 
+// V1.8.1: which cached models NGX has to be let at, and the answer it gets for the NVIDIA app's DLSS override.
+void ModelOverrideCases()
+{
+    Plan plan = Choose(InterposerOnly(), FullCache(), true);
+    Check(plan.askDlss && plan.askDlssg, "interposer + full cache: both cached models are asked for");
+    plan = Choose(FullFolder(), FullCache(), true);
+    Check(plan.usable && !plan.askDlss && !plan.askDlssg, "models in the folder: NVIDIA's override is left alone");
+    Folder dlssOnly = InterposerOnly();
+    dlssOnly.dlssModel = true;
+    plan = Choose(dlssOnly, FullCache(), true);
+    Check(plan.dlss && !plan.askDlss && plan.askDlssg, "a DLSS model in the folder: only DLSS-G is asked for");
+    Offer noDlss = FullCache();
+    noDlss.dlssModel = false;
+    plan = Choose(InterposerOnly(), noDlss, true);
+    Check(plan.usable && !plan.askDlss && plan.askDlssg, "no DLSS model cached: none is asked for");
+    Offer pluginsOnly;
+    pluginsOnly.plugins = pluginsOnly.dlssPlugin = true;
+    Driver driver;
+    driver.dlssg = true;
+    plan = Choose(InterposerOnly(), pluginsOnly, true, driver);
+    Check(plan.usable && plan.driverDlssg && plan.askDlssg, "no DLSS-G model cached: asked for, so NGX fetches one");
+    plan = Choose(FullFolder(), FullCache(), false);
+    Check(plan.usable && !plan.askDlss && !plan.askDlssg, "DriverFiles=0: never asked for");
+    plan = Choose(Folder{}, FullCache(), true);
+    Check(!plan.usable && !plan.askDlss && !plan.askDlssg, "a seat that cannot start asks for nothing");
+
+    using namespace scene_feed::model_override;
+    using dlssg_preset::Setting;
+    Check(ModelOf(kDlssSetting) == kDlss && ModelOf(kDlssgSetting) == kDlssg, "one setting per model");
+    Check(!ModelOf(0x10E41E02u) && !ModelOf(dlssg_preset::kSettingId) && !ModelOf(0), "no other setting");
+
+    const auto setting = std::make_unique<Setting>();
+    const auto fresh = [&](uint32_t id, uint32_t type, uint32_t value) {
+        *setting = {};
+        setting->version = dlssg_preset::kSettingVersion;
+        setting->id = id;
+        setting->type = type;
+        setting->location = 2;
+        setting->current.dword = value;
+    };
+    fresh(0, 0, 0);
+    Check(AnswerOn(kDlssgSetting, dlssg_preset::kSettingNotFound, *setting) && setting->id == kDlssgSetting
+        && setting->type == 0 && setting->current.dword == 1 && setting->version == dlssg_preset::kSettingVersion,
+        "not set: answered on");
+    fresh(kDlssSetting, 0, 0);
+    Check(AnswerOn(kDlssSetting, dlssg_preset::kOk, *setting) && setting->current.dword == 1 && setting->location == 0,
+        "off: answered on");
+    fresh(kDlssSetting, 0, 1);
+    Check(!AnswerOn(kDlssSetting, dlssg_preset::kOk, *setting) && setting->current.dword == 1 && setting->location == 2,
+        "on already: the driver's answer stands");
+    fresh(kDlssSetting, 0, 0);
+    Check(!AnswerOn(kDlssSetting, -1, *setting) && setting->current.dword == 0, "another error stays an error");
+    fresh(kDlssSetting, 1, 0);
+    Check(!AnswerOn(kDlssSetting, dlssg_preset::kOk, *setting), "a setting of another type is left alone");
+    fresh(kDlssgSetting, 0, 0);
+    Check(!AnswerOn(kDlssSetting, dlssg_preset::kOk, *setting), "an answer for another setting is left alone");
+    fresh(kDlssSetting, 0, 0);
+    setting->version = dlssg_preset::kSettingVersion + 1;
+    Check(!AnswerOn(kDlssSetting, dlssg_preset::kSettingNotFound, *setting) && setting->current.dword == 0,
+        "a structure of another version is left alone");
+    fresh(0x10E41E02u, 0, 0);
+    Check(!AnswerOn(0x10E41E02u, dlssg_preset::kSettingNotFound, *setting), "Ray Reconstruction is never answered");
+
+    Check(NgxCore(L"C:\\Windows\\System32\\DriverStore\\FileRepository\\nv_dispi.inf_amd64_da51e5796702c926\\_NVNGX.dll"),
+        "the driver's NGX core, case ignored");
+    Check(!NgxCore(L"C:\\Game\\nvngx.dll") && !NgxCore(L"C:\\Game\\x_nvngx.dll") && !NgxCore(L"_nvngx.dll") && !NgxCore(L""),
+        "no other module, and no bare name");
+}
+
+// olddriver.1: which models an older NGX core gets a copy of, and the copies themselves (model_copies.h).
+void CopyChoices()
+{
+    Plan plan;
+    plan.usable = plan.askDlssg = plan.askDlss = true;
+    Check(CopiesFor(plan, 61714).dlssg && CopiesFor(plan, 61714).dlss, "617.14 with neither model in the folder: both");
+    Check(!CopiesFor(plan, 62124).dlssg && !CopiesFor(plan, 62124).dlss, "621.24 needs no copy");
+    Check(!CopiesFor(plan, 0).dlssg && !CopiesFor(plan, 0).dlss, "an unknown driver gets none");
+    plan.askDlssg = false;
+    Check(!CopiesFor(plan, 61714).dlssg && CopiesFor(plan, 61714).dlss, "the player's own nvngx_dlssg.dll stays the only one");
+    plan.askDlssg = true;
+    plan.usable = false;
+    Check(!CopiesFor(plan, 61714).dlssg, "nothing for a seat that cannot start");
+
+    Offer cached;
+    cached.plugins = cached.dlssPlugin = cached.dlssgModel = cached.dlssModel = true;
+    const Plan shipped = Choose(InterposerOnly(), cached, true);
+    Check(CopiesFor(shipped, 61714).dlssg && CopiesFor(shipped, 61714).dlss, "the folder as the mod ships it: both");
+    const Plan full = Choose(FullFolder(), cached, true);
+    Check(!CopiesFor(full, 61714).dlssg && !CopiesFor(full, 61714).dlss, "a folder with both models: none");
+    const Plan off = Choose(FullFolder(), cached, false);
+    Check(!CopiesFor(off, 61714).dlssg && !CopiesFor(off, 61714).dlss, "[SceneFeed] DriverFiles=0: none");
+}
+
+std::string Text(const std::filesystem::path& path)
+{
+    std::ifstream file(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+}
+void Write(const std::filesystem::path& path, const char* text)
+{
+    std::ofstream(path, std::ios::binary | std::ios::trunc) << text;
+}
+
+void CopyFiles()
+{
+    using scene_feed::model_copies::Copy;
+    using scene_feed::model_copies::Keep;
+    namespace fs = std::filesystem;
+    const fs::path top = fs::temp_directory_path() / (L"mfg-model-copies-" + std::to_wstring(GetCurrentProcessId()));
+    const fs::path source = top / L"160_E658700.bin", folder = top / L"models" / L"dlssg", target = folder / L"nvngx_dlssg.dll";
+    const fs::path part = folder / L"nvngx_dlssg.dll.tmp";
+    const wchar_t* const name = L"nvngx_dlssg.dll";
+    std::error_code ignored;
+    fs::create_directories(top, ignored);
+    DWORD error = 0;
+
+    Check(Keep(source, folder, name, error) == Copy::eFailed && error, "copy: no source and no earlier copy");
+    Write(source, "first");
+    Check(Keep(source, folder, name, error) == Copy::eMade && Text(target) == "first", "copy: made, with its folders");
+    Check(Keep(source, folder, name, error) == Copy::eCurrent, "copy: not made twice");
+    Write(part, "cut short");
+    Write(source, "second one");
+    SetFileAttributesW(source.c_str(), FILE_ATTRIBUTE_READONLY);
+    Check(Keep(source, folder, name, error) == Copy::eMade && Text(target) == "second one", "copy: a newer download replaces it");
+    Check(!fs::exists(part), "copy: nothing left of one cut short");
+    Check(!(GetFileAttributesW(target.c_str()) & FILE_ATTRIBUTE_READONLY), "copy: not read-only, so it can be replaced again");
+    SetFileAttributesW(source.c_str(), FILE_ATTRIBUTE_NORMAL);
+    Write(source, "the third");
+    const HANDLE held = CreateFileW(target.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    Check(held != INVALID_HANDLE_VALUE && Keep(source, folder, name, error) == Copy::eOlder && error
+        && Text(target) == "second one" && !fs::exists(part), "copy: one in use stays as it is");
+    if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
+    fs::remove(source, ignored);
+    Check(Keep(source, folder, name, error) == Copy::eOlder, "copy: an earlier one will do without the source");
+    fs::remove_all(top, ignored);
+}
+
 int main()
 {
+    ModelOverrideCases();
+    CopyChoices();
+    CopyFiles();
+
     // ---- the manifest
     Check(Same(ManifestVersion(kManifest, "sl_common_0", kPluginKey), 2, 14, 16), "sl_common_0 2.14.16");
     Check(Same(ManifestVersion(kManifest, "sl_dlss_0", kPluginKey), 2, 14, 15), "sl_dlss_0 is its own section");
@@ -186,6 +333,15 @@ int main()
     Check(DriverVersion(15, 6585) >= kUpdaterMinimumDriver && DriverVersion(15, 6094) < kUpdaterMinimumDriver,
         "565 is the first driver with -bootstrap on -api update");
     Check(DriverVersion(16, 12345) == 0, "a fourth part over 9999 is no driver version");
+
+    // startnote.1
+    Check(NeedsModelInFolder(false, true, 0, 61714), "617.14 never read the override: it needs the model in the folder");
+    Check(NeedsModelInFolder(false, true, 0, 61664), "616.64 too");
+    Check(!NeedsModelInFolder(true, true, 0, 61714), "the model is in the folder, or a copy: something else failed");
+    Check(!NeedsModelInFolder(false, true, 4, 61714), "NGX read the override, so it got past that step");
+    Check(!NeedsModelInFolder(false, false, 0, 61714), "no read hook: no reads says nothing");
+    Check(!NeedsModelInFolder(false, true, 0, 62124), "621.24 goes on without a model in the folder");
+    Check(!NeedsModelInFolder(false, true, 0, 0), "an unknown driver is not called old");
 
     Check(UpdaterArguments(0x190) == L"-cmsid 0 -feature sl_sdk_0 -api update -type zip -gpuarch 0x190 -bootstrap -optional",
         "updater arguments as Streamline 2.14 passes them (Ada)");
