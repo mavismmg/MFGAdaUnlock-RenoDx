@@ -75,6 +75,11 @@ add_executable(standalone_install_tests standalone_install_tests.cpp)
 target_compile_definitions(standalone_install_tests PRIVATE NOMINMAX)
 target_compile_features(standalone_install_tests PRIVATE cxx_std_20)
 add_test(NAME standalone_install COMMAND standalone_install_tests)
+# 1.13.1: the device interfaces the standalone's core gives out (standalone_device_tests.py, by hand).
+add_executable(device_interface_app device_interface_app.cpp)
+target_compile_definitions(device_interface_app PRIVATE NOMINMAX)
+target_compile_features(device_interface_app PRIVATE cxx_std_20)
+target_link_libraries(device_interface_app PRIVATE d3d12 dxgi dxguid)
 # 1.12.2 (item 3): the method selector's file check.
 add_executable(backend_availability_tests backend_availability_tests.cpp)
 target_compile_definitions(backend_availability_tests PRIVATE NOMINMAX)

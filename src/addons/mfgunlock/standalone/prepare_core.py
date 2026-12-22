@@ -52,6 +52,18 @@ PATCHES = [
     ("source/addon_manager.cpp",
      "\tfor (std::filesystem::path path : std::filesystem::directory_iterator(addon_search_path, std::filesystem::directory_options::skip_permission_denied, ec))",
      "\tfor (std::filesystem::path path : mfgunlock_core_addon_files())"),
+    # ID3D12Device15 to 17 are not wrapped (the lookup ends at ID3D12Device14), so passing the query through
+    # would hand out the raw device, whose TryCreateShaderResourceView then writes through a CPU handle in
+    # ReShade's encoding and faults in the driver. Refused: the caller keeps the wrapped path. To be dropped
+    # with a ReShade that wraps them (6.8.0 for 15, 6.9.0 for 16 and 17, where the IDs below come from).
+    ("source/d3d12/d3d12_device.cpp",
+     "\t// Unimplemented interfaces:\n\t//   ID3D12DebugDevice  {3FEBD6DD",
+     "\t// MFG Unlock core: not wrapped, so not given out raw\n"
+     "\tif (riid == IID{ 0x76cff76f, 0x1e9b, 0x4450, { 0x8c, 0xdc, 0x34, 0xf1, 0xaf, 0x78, 0x8e, 0x5b } } || // ID3D12Device15\n"
+     "\t\triid == IID{ 0xb34a50dd, 0xe102, 0x428f, { 0x82, 0xa0, 0x82, 0x29, 0x4a, 0x27, 0xbb, 0xe6 } } || // ID3D12Device16\n"
+     "\t\triid == IID{ 0x42f64b44, 0x6264, 0x4a04, { 0xb6, 0x44, 0x34, 0xff, 0x8d, 0x28, 0x0c, 0x1a } })   // ID3D12Device17\n"
+     "\t{\n\t\t*ppvObj = nullptr;\n\t\treturn E_NOINTERFACE;\n\t}\n\n"
+     "\t// Unimplemented interfaces:\n\t//   ID3D12DebugDevice  {3FEBD6DD"),
     # Effects, menu, splash, update check, screenshot key.
     ("source/runtime.cpp",
      "\tif (_frame_count == 0 && !_no_reload_on_init)\n\t\treload_effects();",
