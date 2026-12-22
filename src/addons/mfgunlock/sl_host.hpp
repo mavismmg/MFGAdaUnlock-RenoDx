@@ -37,6 +37,7 @@
 #include <sl_dlss_g.h>
 #include <sl_pcl.h>
 #include <sl_reflex.h>
+#include "scene_feed/feed_host.hpp"
 #include "backend_selection.hpp"
 #include "force_fg.hpp"
 #include "sl_module.hpp"
@@ -112,6 +113,7 @@ inline void HookProxyPresent(void* chain);  // Streamline wraps ReShade's factor
 inline std::atomic<uint32_t> backbuffer_width{0}, backbuffer_height{0};
 inline std::atomic<void*> game_chain{nullptr};  // Streamline's proxy swap chain, for the report
 inline thread_local bool inside_creation = false;
+inline std::atomic_bool upscaler_seen{false};  // 1.13.1: BeforeUpscaler has read a call
 // 1.11.0 (H4): a swap chain created through Streamline's proxy factory by someone else (RenoDX's
 // DLSS addon upgrades the game's factory itself), on this thread: Streamline's own creation of the
 // real swap chain underneath must not be taken over again.
@@ -895,6 +897,53 @@ inline void ObserveRelease(const NVSDK_NGX_Handle* handle) {
   for (auto& f : features)
     if (f.handle == handle) f = {};
 }
+// The common constants of a frame whose upscaler says nothing of the camera: as the XeMFG DLSS-SR input (native_ngx.cpp).
+struct FrameInputs {
+  unsigned width = 0, height = 0;  // the depth's
+  bool inverted = false, jittered = false, reset = false;
+  float jitter_x = 0.f, jitter_y = 0.f;
+  float scale_x = 1.f, scale_y = 1.f;  // a stored vector to 0..1 of the screen
+  float fov = 1.0471976f;
+};
+inline sl::Constants CommonConstants(const FrameInputs& in) {
+  constexpr float kNear = 0.1f, kFar = 10000.f;
+  const float aspect = static_cast<float>(in.width) / static_cast<float>(in.height);
+  DirectX::XMFLOAT4X4 projection, inverse, identity;
+  const auto proj =
+      DirectX::XMMatrixPerspectiveFovLH(in.fov, aspect, in.inverted ? kFar : kNear, in.inverted ? kNear : kFar);
+  DirectX::XMStoreFloat4x4(&projection, proj);
+  DirectX::XMStoreFloat4x4(&inverse, DirectX::XMMatrixInverse(nullptr, proj));
+  DirectX::XMStoreFloat4x4(&identity, DirectX::XMMatrixIdentity());
+  sl::Constants c{};
+  std::memcpy(&c.cameraViewToClip, &projection, sizeof(projection));
+  std::memcpy(&c.clipToCameraView, &inverse, sizeof(inverse));
+  std::memcpy(&c.clipToLensClip, &identity, sizeof(identity));
+  std::memcpy(&c.clipToPrevClip, &identity, sizeof(identity));
+  std::memcpy(&c.prevClipToClip, &identity, sizeof(identity));
+  c.jitterOffset = {in.jitter_x, in.jitter_y};
+  c.mvecScale = {in.scale_x, in.scale_y};
+  c.cameraPinholeOffset = {0.f, 0.f};
+  c.cameraPos = {0.f, 0.f, 0.f};
+  // No camera orientation in NGX. DLSS-G's automatic scene change detection
+  // reads these vectors and runs only when they are orthonormal (DLSS-G
+  // programming guide, section 20); with a fixed orientation it kept
+  // overriding the reset flag in KCD2 (161 times in 45 s, frame pacing and
+  // stutter). Zero vectors turn it off; the game's own DLSS reset still applies.
+  c.cameraUp = {0.f, 0.f, 0.f};
+  c.cameraRight = {0.f, 0.f, 0.f};
+  c.cameraFwd = {0.f, 0.f, 0.f};
+  c.cameraNear = kNear;
+  c.cameraFar = kFar;
+  c.cameraFOV = in.fov;
+  c.cameraAspectRatio = aspect;
+  c.depthInverted = in.inverted ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+  c.cameraMotionIncluded = sl::Boolean::eTrue;
+  c.motionVectors3D = sl::Boolean::eFalse;
+  c.reset = in.reset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+  if (in.reset) internal::game_resets.fetch_add(1, std::memory_order_relaxed);
+  c.motionVectorsJittered = in.jittered ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+  return c;
+}
 // After the game's DLSS SR ran on `list`: its inputs and output are still valid there.
 inline void AfterEvaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle,
                           const NVSDK_NGX_Parameter* p) {
@@ -1001,46 +1050,61 @@ inline void AfterEvaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handl
       sl::Result::eOk)
     return;
 
-  // No camera in NGX: as the XeMFG DLSS-SR input (native_ngx.cpp).
-  constexpr float kFov = 1.0471976f, kNear = 0.1f, kFar = 10000.f;
-  const float aspect = static_cast<float>(width) / static_cast<float>(height);
-  DirectX::XMFLOAT4X4 projection, inverse, identity;
-  const auto proj = DirectX::XMMatrixPerspectiveFovLH(kFov, aspect, inverted ? kFar : kNear, inverted ? kNear : kFar);
-  DirectX::XMStoreFloat4x4(&projection, proj);
-  DirectX::XMStoreFloat4x4(&inverse, DirectX::XMMatrixInverse(nullptr, proj));
-  DirectX::XMStoreFloat4x4(&identity, DirectX::XMMatrixIdentity());
-  sl::Constants c{};
-  std::memcpy(&c.cameraViewToClip, &projection, sizeof(projection));
-  std::memcpy(&c.clipToCameraView, &inverse, sizeof(inverse));
-  std::memcpy(&c.clipToLensClip, &identity, sizeof(identity));
-  std::memcpy(&c.clipToPrevClip, &identity, sizeof(identity));
-  std::memcpy(&c.prevClipToClip, &identity, sizeof(identity));
-  c.jitterOffset = {get_float(NVSDK_NGX_Parameter_Jitter_Offset_X, 0.f), get_float(NVSDK_NGX_Parameter_Jitter_Offset_Y, 0.f)};
-  c.mvecScale = {get_float(NVSDK_NGX_Parameter_MV_Scale_X, 1.f) / static_cast<float>(motion_extent.width),
-                 get_float(NVSDK_NGX_Parameter_MV_Scale_Y, 1.f) / static_cast<float>(motion_extent.height)};
-  c.cameraPinholeOffset = {0.f, 0.f};
-  c.cameraPos = {0.f, 0.f, 0.f};
-  // No camera orientation in NGX. DLSS-G's automatic scene change detection
-  // reads these vectors and runs only when they are orthonormal (DLSS-G
-  // programming guide, section 20); with a fixed orientation it kept
-  // overriding the reset flag in KCD2 (161 times in 45 s, frame pacing and
-  // stutter). Zero vectors turn it off; the game's own DLSS reset still applies.
-  c.cameraUp = {0.f, 0.f, 0.f};
-  c.cameraRight = {0.f, 0.f, 0.f};
-  c.cameraFwd = {0.f, 0.f, 0.f};
-  c.cameraNear = kNear;
-  c.cameraFar = kFar;
-  c.cameraFOV = kFov;
-  c.cameraAspectRatio = aspect;
-  c.depthInverted = inverted ? sl::Boolean::eTrue : sl::Boolean::eFalse;
-  c.cameraMotionIncluded = sl::Boolean::eTrue;
-  c.motionVectors3D = sl::Boolean::eFalse;
+  FrameInputs in;
+  in.width = width;
+  in.height = height;
+  in.inverted = inverted;
+  in.jittered = jittered;
   int reset = 0;
   p->Get(NVSDK_NGX_Parameter_Reset, &reset);
-  c.reset = reset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
-  if (reset) game_resets.fetch_add(1, std::memory_order_relaxed);
-  c.motionVectorsJittered = jittered ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+  in.reset = reset != 0;
+  in.jitter_x = get_float(NVSDK_NGX_Parameter_Jitter_Offset_X, 0.f);
+  in.jitter_y = get_float(NVSDK_NGX_Parameter_Jitter_Offset_Y, 0.f);
+  in.scale_x = get_float(NVSDK_NGX_Parameter_MV_Scale_X, 1.f) / static_cast<float>(motion_extent.width);
+  in.scale_y = get_float(NVSDK_NGX_Parameter_MV_Scale_Y, 1.f) / static_cast<float>(motion_extent.height);
+  const sl::Constants c = CommonConstants(in);
   if (set_constants(c, *current, sl::ViewportHandle{0}) == sl::Result::eOk) tagged.fetch_add(1, std::memory_order_relaxed);
+}
+
+// 1.13.1: the game's FSR or XeSS call on `list` (scene_feed), before that upscaler runs: a game with DLSS set to one of
+// those had no inputs before. The output is not written yet, so the image before the HUD is left to the HUD fix.
+inline void BeforeUpscaler(const scenefeed::UpscalerCall& call) {
+  using namespace internal;
+  const State s = Current();
+  const scenefeed::XemfgFrame& f = call.frame;
+  if ((s != State::kSwapChain && s != State::kGenerating) || call.list == nullptr || f.depth == nullptr ||
+      f.motion == nullptr || !f.width || !f.height || !f.motion_width || !f.motion_height)
+    return;
+  const uint32_t frame = BeginFrame();
+  sl::FrameToken* current = TokenFor(frame);
+  if (current == nullptr) return;
+  if (evaluations.fetch_add(1, std::memory_order_relaxed) == 0 || !upscaler_seen.exchange(true))
+    SetReport(std::string("the game's ") + call.runtime + " call gives frame generation its depth and motion vectors");
+  sl::Extent depth_extent{f.depth_y, f.depth_x, f.width, f.height};
+  sl::Extent motion_extent{f.motion_y, f.motion_x, f.motion_width, f.motion_height};
+  sl::Resource depth_resource(sl::ResourceType::eTex2d, f.depth, f.depth_state);
+  sl::Resource motion_resource(sl::ResourceType::eTex2d, f.motion, f.motion_state);
+  hud_arm_index.store(frame, std::memory_order_release);
+  const sl::ResourceTag tags[] = {
+      sl::ResourceTag(&depth_resource, sl::kBufferTypeDepth, sl::ResourceLifecycle::eOnlyValidNow, &depth_extent),
+      sl::ResourceTag(&motion_resource, sl::kBufferTypeMotionVectors, sl::ResourceLifecycle::eOnlyValidNow,
+                      &motion_extent)};
+  if (set_tags(*current, sl::ViewportHandle{0}, tags, 2, reinterpret_cast<sl::CommandBuffer*>(call.list)) !=
+      sl::Result::eOk)
+    return;
+  FrameInputs in;
+  in.width = f.width;
+  in.height = f.height;
+  in.inverted = f.reversed;
+  in.jittered = f.jittered_motion;
+  in.reset = f.reset;
+  in.jitter_x = f.jitter_x;
+  in.jitter_y = f.jitter_y;
+  in.scale_x = f.scale_x / static_cast<float>(f.motion_width);
+  in.scale_y = f.scale_y / static_cast<float>(f.motion_height);
+  if (f.vertical_fov > 0.1f && f.vertical_fov < 3.0f) in.fov = f.vertical_fov;
+  if (set_constants(CommonConstants(in), *current, sl::ViewportHandle{0}) == sl::Result::eOk)
+    tagged.fetch_add(1, std::memory_order_relaxed);
 }
 
 // The support report and the panel.

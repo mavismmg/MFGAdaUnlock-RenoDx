@@ -2043,6 +2043,9 @@ void DrawPanel(reshade::api::effect_runtime* runtime, bool window) {
       // 1.11.0 (H2): the game's own NVAPI Reflex calls held back.
       if(const uint64_t held=mfgunlock::nvapireflex::Blocked()) report+="; game Reflex calls held "+std::to_string(held);
     }
+#if defined(MFGUNLOCK_NATIVE_XEMFG)
+    if(scenefeeddrive::OptionOn()) report+="\nscene_feed="+scenefeeddrive::Describe(); // 1.13.1
+#endif
     // 1.11.0 (R2): other modules hooked into NGX, Streamline or NVAPI.
     report+="\nother_hooks="+mfgunlock::foreignhooks::Describe();
     // 1.12.0: DLSS 5 (neural rendering), only when turned on.

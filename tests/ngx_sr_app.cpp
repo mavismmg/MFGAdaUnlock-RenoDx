@@ -169,6 +169,7 @@ int main(int argc, char** argv) {
   bool assume = false;
   bool vulkan_probe = false;  // 1.13.1: a Vulkan instance comes and goes between the device and the swap chain
   int sl_mode = 0;
+  bool abrupt = false;  // ends the process without letting go of anything, as many games do
   bool sl_factory = false;  // 1.11.0 (R4): the swap chain on the hosted Streamline's factory, as RenoDX DLSS does
   UINT chain_flags = 0;  // --waitable 0x40, --tearing 0x800 (games' usual flags)
   bool hdr10 = false;  // R10G10B10A2 with the HDR10 (PQ) color space
@@ -190,6 +191,7 @@ int main(int argc, char** argv) {
     else if (a == "--scrgb") scrgb = true;
     else if (a == "--sl-late") sl_mode = 2;
     else if (a == "--sl-factory") sl_factory = true;
+    else if (a == "--abrupt") abrupt = true;
     else seconds = std::stod(a);
   }
   SetUnhandledExceptionFilter(Crash);
@@ -514,6 +516,7 @@ int main(int argc, char** argv) {
   std::fflush(stdout);
   // The driver's Shutdown1 takes another signature than the SDK's; a game that
   // exits without it is common, and the process ends here anyway.
+  if (abrupt) ExitProcess(0);
   release(dlss);
   (void)shutdown;
   return frames > 0 && evaluated == frames && presented == frames ? 0 : 1;

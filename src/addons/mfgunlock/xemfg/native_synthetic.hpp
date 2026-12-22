@@ -14,6 +14,7 @@ namespace mfgunlock::xemfg::native::synthetic {
 // Adapter identities (compared by address; one entity across translation units).
 inline constexpr char kFidelityFx[]="fidelityfx";
 inline constexpr char kDlssSr[]="dlss_sr";
+inline constexpr char kSceneFeed[]="scene_feed"; // 1.13.1: games without DLSS
 // One adapter owns an output's synthesized frames; the adapter sets the
 // latency route state (native generator off, XeLL as the only wait).
 void Begin(const std::shared_ptr<Output>& o,const char* adapter);

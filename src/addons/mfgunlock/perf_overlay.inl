@@ -41,7 +41,7 @@ inline uint64_t Frequency() {
 inline void GameFrame() { g_game.Push(Qpc()); }
 inline void ReflexSleep() {
   // The host paces its own frames (and calls this sleep too): its Present counts instead.
-  if (!slhost::Hosting()) g_game.Push(Qpc());
+  if (!slhost::Hosting() && !scenefeeddrive::Seated()) g_game.Push(Qpc());
 }
 inline int Setting(size_t index) { return _wtoi(adv::Current(adv::kOverlay[index]).c_str()); }
 inline bool Enabled() { return Setting(0) != 0; }
@@ -185,7 +185,7 @@ inline std::string MethodLine(unsigned int& multiplier, double measured) {
   multiplier = presented > 1 ? presented : measured_x;
   const bool xmx_on = mfgunlock::liveswitch::XmxSelected(mfgunlock::xmx::generator::Enabled());  // 1.12.2 (item 3): live
   std::string method = xmx_on ? "XeMFG DLSS-G" : "DLSS-G";
-  if (slhost::Hosting()) method += " (Add frame generation)";
+  if (slhost::Hosting() || scenefeeddrive::Seated()) method += " (Add frame generation)";
   if (xmx_on) {
     const auto r = xmx::generator::Snapshot();
     if (r.generating) return method + (multiplier > 1 ? " " + std::to_string(multiplier) + "x" : std::string()) + " - generating";

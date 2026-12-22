@@ -7,7 +7,7 @@ Part of the [MFG Unlock](../README.md) documentation. Sections: [DLSS frame gene
 Experimental, off by default (1.10.0). Turn on **Add frame generation** under
 **Games without frame generation** on the panel's General page
 (`[DLSSG] AddFrameGeneration=1` in `MFGAdaUnlock.ini`) and restart the game. It
-covers two kinds of games; the panel shows which route runs and its status.
+covers three kinds of games; the panel shows which route runs and its status.
 
 ### Games with Streamline and DLSS Super Resolution only
 
@@ -50,13 +50,14 @@ XeMFG DLSS-G when it is selected.
   `MFGUnlock-Streamline` next to it. They are not in this release. Since 1.10.1
   the panel installs them: under **Add frame generation**, **Install / update
   Streamline files** opens a helper that downloads them from NVIDIA's Streamline
-  SDK release on GitHub (about 5 MB of the 276 MB archive), checks each one
+  SDK release on GitHub (about 36 MB of the 276 MB archive), checks each one
   against a pinned hash, shows what it will install and installs it after the game
   exits (with a backup and a rollback journal). To do it by hand: download the
   Streamline SDK 2.14.16 (<https://github.com/NVIDIA-RTX/Streamline/releases>) and
   copy from its `bin/x64` folder `sl.interposer.dll`, `sl.common.dll`,
   `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll` and `nvngx_dlssg.dll` into
-  `MFGUnlock-Streamline`.
+  `MFGUnlock-Streamline` (and `sl.dlss.dll` and `nvngx_dlss.dll`, for DLSS in
+  games without it).
 - Since 1.12.2 the folder is also found beside the addon, or one or two folders
   above the game's exe (ports that run from a subfolder of their launcher, such as
   Lantern Engine's `engine\out`). `[DLSSG] StreamlineFolder` in `MFGAdaUnlock.ini`
@@ -66,6 +67,7 @@ XeMFG DLSS-G when it is selected.
   port and restart, so MFG Unlock's own Streamline can start. When another frame
   generation mod is loaded (OptiScaler, dlssg-to-fsr3, DLSS Enabler, Uniscaler),
   the General page names it.
+- Since 1.13.1 the game's FSR or XeSS works in the place of its DLSS, in Direct3D 12.
 - Direct3D 12 and Vulkan. Vulkan needs ReShade installed as the Vulkan layer;
   `[DLSSG] HostVulkan=0` turns off the Vulkan route alone.
 - **HUD fix** (on by default, Direct3D 12 only): the addon gives DLSS frame
@@ -96,6 +98,44 @@ XeMFG DLSS-G when it is selected.
 - Tested:
   - Kingdom Come: Deliverance II (Direct3D 12): XeMFG DLSS-G with the HUD fix.
   - Red Dead Redemption 2, Direct3D 12 and Vulkan: DLSS frame generation and XeMFG DLSS-G.
+
+### Games without DLSS
+
+Since 1.13.1, experimental. Direct3D 11 and 12 games, 64-bit, with no DLSS at all.
+It works with NVIDIA's generator, XeMFG DLSS-G and XeMFG (CUDA). The code that
+finds the data comes from [dashdogy's MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker).
+
+Where the depth and the motion vectors come from:
+
+- **The game has FSR or XeSS** (Direct3D 12; XeSS also in Direct3D 11): turn it on
+  in the game. The addon reads what the game gives it. This gives the best result.
+- **The game has neither**: the addon watches the game draw. It finds the depth of
+  the 3D scene and, when the game makes them, its motion vectors. When there are
+  none, it works the camera's movement out from the picture; characters and objects
+  that move on their own can then leave trails in the generated frames.
+- A Direct3D 11 game is presented through Direct3D 12, which frame generation needs.
+
+DLSS, with NVIDIA's generator and XeMFG DLSS-G only (XeMFG CUDA adds frame generation alone):
+
+- In a game with FSR or XeSS, DLSS runs in its place, at the quality chosen in the game.
+- In other games it is DLAA (better antialiasing, no performance gain) when the game
+  renders at the screen's resolution. **DLSS mode** asks for a smaller internal
+  resolution in games made with Unity, Unreal Engine 3 and 4, and by FromSoftware.
+  A Direct3D 12 game in full screen at a lower resolution is upscaled to the screen's.
+- **DLSS in this game** turns it off while playing. Without `sl.dlss.dll` and
+  `nvngx_dlss.dll` in the folder, frame generation runs and DLSS does not.
+
+Limits:
+
+- Never used in a game with anti-cheat, 32-bit, Direct3D 9 or 10, or Vulkan.
+- After entering gameplay, move the camera for a few seconds: the vectors are
+  compared with the picture before they are used.
+- The interface may be interpolated with the scene.
+- When RenoDX changes the swap chain's format, this steps aside for that session.
+- NVIDIA's generator produces nothing on an FP16 (scRGB) Direct3D 12 swap chain.
+- Some games may start with a wrong picture or crash. Turn the option off (in the
+  panel or with `AddFrameGeneration=0`) and restart.
+- For support: `scene_feed=` in the support report, and the `SCENEFEED` lines in the log.
 
 ## Selecting the Streamline Runtime
 

@@ -118,7 +118,7 @@ Reject { Read-XeCatalog $badPath } 'tampered catalog accepted'
 # entries (stored and deflated) from byte ranges, giving up when a range is refused.
 $slCatalog=Join-Path $PSScriptRoot '../src/addons/mfgunlock/xemfg/streamline_catalog.json'
 $sl=Read-SlCatalog $slCatalog
-Check (@($sl.files).Count -eq 7 -and @($sl.files | Where-Object { $_.required }).Count -eq 6) 'Streamline catalog files'
+Check (@($sl.files).Count -eq 9 -and @($sl.files | Where-Object { $_.required }).Count -eq 6) 'Streamline catalog files'
 $slBad=Get-Content -LiteralPath $slCatalog -Raw | ConvertFrom-Json;$slBad.files[2].sha256='0000'
 $slBadPath=Join-Path $cache 'sl-bad.json';$slBad | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $slBadPath -Encoding UTF8
 Reject { Read-SlCatalog $slBadPath } 'tampered Streamline catalog accepted'

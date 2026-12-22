@@ -26,7 +26,10 @@ uint32_t logBudget{};
 bool Enabled() {
   static const bool enabled=[] {
     const auto ini=backend::Directory()/L"MFGAdaUnlock.ini";
-    return GetPrivateProfileIntW(L"Adapters",L"DlssSr",0,ini.c_str())!=0;
+    // 1.13.1: with no choice saved, "Add frame generation" (off by default) turns it on.
+    const int chosen=int(GetPrivateProfileIntW(L"Adapters",L"DlssSr",-1,ini.c_str()));
+    if(chosen>=0) return chosen!=0;
+    return GetPrivateProfileIntW(L"DLSSG",L"AddFrameGeneration",0,ini.c_str())!=0;
   }();
   return enabled;
 }

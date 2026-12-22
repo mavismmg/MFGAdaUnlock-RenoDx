@@ -253,7 +253,13 @@ void RunStreamline(bool repair) noexcept {
     for(const auto& entry:catalog.at("files")) {
       const auto name=entry.at("name").get<std::string>();
       const auto path=folder/std::wstring(name.begin(),name.end());
-      if(!std::filesystem::exists(path)) { if(entry.at("required").get<bool>()) ++next.missing; continue; }
+      if(!std::filesystem::exists(path)) {
+        // 1.13.1: sl.dlss.dll and nvngx_dlss.dll give DLSS to games without it; frame generation runs without them.
+        if(entry.at("required").get<bool>()) ++next.missing;
+        else if(path.extension()==L".dll") ++next.dlss_missing;
+        continue;
+      }
+      if(name=="nvngx_dlss.dll") continue;  // the player's own version is kept
       std::string hash;
       try { hash=Hash(path); } catch(...) {}
       if(hash!=entry.at("sha256").get<std::string>()) ++next.different;

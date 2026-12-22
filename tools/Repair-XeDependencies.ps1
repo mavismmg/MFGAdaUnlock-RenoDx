@@ -275,7 +275,7 @@ function Invoke-XeTransaction([string]$Root,$Plan,[scriptblock]$AssertClosed) {
 # 1.10.1 (plan item 8): NVIDIA's Streamline 2.14.16 files for Add frame generation, into
 # MFGUnlock-Streamline beside the addon. NVIDIA publishes them only inside the SDK's
 # release archive (276 MB); the helper reads the archive's directory and the listed
-# entries with HTTP range requests (about 5 MB), or downloads it whole when the
+# entries with HTTP range requests (about 36 MB), or downloads it whole when the
 # server ignores ranges. Every file is checked against the hash pinned here.
 $script:SlUrl='https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip'
 $script:SlZipSize=276016170
@@ -286,6 +286,9 @@ $script:SlPins=[ordered]@{
   'sl.reflex.dll'=@('bin/x64/sl.reflex.dll','443577e869352436ff7ec8f4d9c90418d3e95368436ce219261e0f4f07a38122')
   'sl.pcl.dll'=@('bin/x64/sl.pcl.dll','5698c38e722318681f215c9fe68e45b9bedd51378acc699d8eee26e961e57770')
   'nvngx_dlssg.dll'=@('bin/x64/nvngx_dlssg.dll','8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7')
+  # 1.13.1: DLSS in games without it. Optional: frame generation runs without them.
+  'sl.dlss.dll'=@('bin/x64/sl.dlss.dll','18871eea87c90345da97d8109faa81ea7d5840e8d99b51b55b0e46cfa177f84e')
+  'nvngx_dlss.dll'=@('bin/x64/nvngx_dlss.dll','d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e')
   'NVIDIA-Streamline-license.txt'=@('license.txt','7b6f23e7d6f3ad6292f9308d2b42cdc3d82ae4e9b2abb55f230279d83bedd43d')
 }
 function Read-SlCatalog([string]$Path) {
@@ -297,7 +300,7 @@ function Read-SlCatalog([string]$Path) {
     if(!$script:SlPins.Contains($entry.name) -or $seen.ContainsKey($entry.name)) { throw 'Unknown or duplicated catalog entry.' }
     $seen[$entry.name]=$true; $pin=$script:SlPins[$entry.name]
     if($entry.source -cne $pin[0] -or $entry.sha256 -cne $pin[1]) { throw 'Catalog source/hash differs from the trusted helper.' }
-    if([bool]$entry.required -ne $entry.name.EndsWith('.dll')) { throw 'Invalid required-library classification.' }
+    if([bool]$entry.required -ne ($entry.name.EndsWith('.dll') -and $entry.name -notin @('sl.dlss.dll','nvngx_dlss.dll'))) { throw 'Invalid required-library classification.' }
   }
   return $c
 }
@@ -405,7 +408,8 @@ function Start-SlRepair {
   $needed=@($catalog.files | Where-Object {
     $hash=Get-XeDigest (Join-Path $folder $_.name)
     Write-XeLog ($_.name+': '+$(if(!$hash){'missing'}elseif($hash -eq $_.sha256){'pinned version'}else{'different file '+$hash}))
-    $hash -ne $_.sha256 })
+    # An nvngx_dlss.dll the player put there (another DLSS version) is kept.
+    $hash -ne $_.sha256 -and !($hash -and $_.name -eq 'nvngx_dlss.dll') })
   if(!$needed.Count) {
     Write-XeLog 'Nothing to install: the Streamline files are already the pinned ones.'
     [void][Windows.Forms.MessageBox]::Show("MFGUnlock-Streamline already has NVIDIA's Streamline 2.14.16 files. Nothing to install.`r`nLog: "+$script:XeLog,'MFG Unlock'); return

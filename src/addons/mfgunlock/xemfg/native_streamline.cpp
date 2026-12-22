@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "native_internal.hpp"
+#include "native_scene_feed.hpp"
 #include "vendor/sdk_pacing.h"
 #include "native_frame_packet.hpp"
 #include "native_ffx.hpp"
@@ -712,7 +713,8 @@ void LogTagHistogram(Output& o,const char* phase) {
 // Streamline isolated from presentation, or an output of an adapter without
 // a Streamline presentation proxy: FidelityFX (5.3) or armed DLSS-SR (5.4).
 bool OwnsPresentationHooks() noexcept {
-  return (lifecycleApi && (presentationIsolated || missingPluginAccepted) && !stopping) || ffx::CreatingOutput() || synthetic::Owner() || ngx::Armed();
+  return (lifecycleApi && (presentationIsolated || missingPluginAccepted) && !stopping) || ffx::CreatingOutput() || synthetic::Owner() || ngx::Armed()
+      || scenefeed::XemfgArmed(); // 1.13.1
 }
 // Decided at output creation, never per frame. The isolation's result is read
 // again here: this is the moment the plugins' state has to hold, and it does not

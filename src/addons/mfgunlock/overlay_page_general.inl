@@ -288,10 +288,12 @@
           ui::Readout("##streamline_files", T(Str::kStreamlineFiles_s1), where_text.c_str(), T(Str::kStreamlineFilesDesc_s2));
           if (where.from_override) ui::Description(T(Str::kStreamlineFolderOverride_n141));
           else if (where.override_incomplete) ui::StatusChip(T(Str::kStreamlineFolderOverrideMissing_n142), ui::Warning);
-          if (files.checked && files.missing == 0 && files.different == 0 && !files.helperRunning) {
+          if (files.checked && files.missing == 0 && files.different == 0 && files.dlss_missing == 0 && !files.helperRunning) {
             ui::StatusChip(T(Str::kStreamlineFilesOk_s3), ui::Accent);
           } else if (files.checked) {
-            if (files.missing != 0 || files.different != 0) {
+            if (files.missing == 0 && files.different == 0 && files.dlss_missing != 0) {
+              ui::StatusChip(T(Str::kFeedDlssFiles_e27), ui::Warning);
+            } else if (files.missing != 0 || files.different != 0) {
               char text[256];
               std::snprintf(text, sizeof(text), T(Str::kStreamlineFilesMissing_s4), files.missing, files.different);
               ui::StatusChip(text, ui::Warning);
@@ -304,6 +306,11 @@
         }
 #endif
         using H = mfgunlock::slhost::State;
+        bool fed = false;
+#if defined(MFGUNLOCK_NATIVE_XEMFG)
+        // 1.13.1: a game without DLSS, or one with anti-cheat (scene_feed/).
+        if (add_wanted == add_running && add_running && vk_host == 0) fed = ui::feed::Draw(true);
+#endif
         const H host = vk_host != 0 ? static_cast<H>(vk_host) : mfgunlock::slhost::Current();
         // 1.12.2 (item 5): the game (or a port) started its own Streamline: say where, and the way out.
         if (add_wanted && add_wanted == add_running && host == H::kGameStreamline) {
@@ -319,6 +326,8 @@
         }
         if (add_wanted != add_running) {
           ui::StatusChip(T(Str::kRestartTheGameToApply_r1b), ui::Warning);
+        } else if (fed) {
+          // drawn above
         } else if (add_running && (vk_host != 0 || mfgunlock::slhost::Wanted()) && host != H::kGameStreamline && host != H::kOff) {
           switch (host) {
             case H::kGenerating: ui::StatusChip(T(Str::kHostActive_h1c), ui::Accent); break;

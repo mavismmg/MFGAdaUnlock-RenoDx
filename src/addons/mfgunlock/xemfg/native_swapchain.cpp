@@ -3,6 +3,7 @@
 // chain, so its effects/overlay run on the final output, after interpolation.
 #include "native_internal.hpp"
 #include "native_synthetic.hpp"
+#include "native_scene_feed.hpp"
 #include "log_budget.hpp"
 #include <cstdio>
 namespace mfgunlock::xemfg::native {
@@ -99,9 +100,19 @@ class Swapchain final : public IDXGISwapChain4 {
     owner->uiCompositionKnown=false; owner->uiCompositionAvailable=false;
     State().api.xefgSwapChainSetEnabled(owner->fg,0);
   }
+  // 1.13.1: this output's depth and vectors come from the scene feed (games without DLSS).
+  bool SceneFed() const noexcept { return synthetic::Owner()==synthetic::kSceneFeed; }
+  template<class Call> HRESULT SceneResize(Call&& resize) {
+    if(!SceneFed()) return resize();
+    if(!scenefeed::Resizing(this)) return DXGI_ERROR_WAS_STILL_DRAWING;
+    const HRESULT hr=resize();
+    scenefeed::Resized(this,hr);
+    return hr;
+  }
 public:
   Swapchain(ComPtr<IDXGISwapChain4> value,std::shared_ptr<Output> o):chain(std::move(value)),owner(std::move(o)){}
   ~Swapchain() {
+    if(SceneFed()) scenefeed::Detach(this);
     // Retire the presentation owner now, even when an in-flight source sleep
     // or diagnostic snapshot still pins Output and its separate XeLL context.
     // The versioned peer handshake runs while the Intel public proxy is still
@@ -201,7 +212,7 @@ public:
     return hr;
   }
   HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT a,UINT b,UINT c,DXGI_FORMAT d,UINT e) override {
-    auto hr=Setup("ResizeBuffers",chain->ResizeBuffers(a,b,c,IntelFormat(d),e),(uint64_t(b)<<32)|c); Resized(hr); ResizedScrgb(hr,d); return hr;
+    return SceneResize([&] { auto hr=Setup("ResizeBuffers",chain->ResizeBuffers(a,b,c,IntelFormat(d),e),(uint64_t(b)<<32)|c); Resized(hr); ResizedScrgb(hr,d); return hr; });
   }
   HRESULT STDMETHODCALLTYPE ResizeTarget(const DXGI_MODE_DESC* a) override {
     // Served borderless: the window keeps covering the monitor; no mode change.
@@ -239,6 +250,9 @@ public:
       if(!logged.exchange(true)) xess_mod::WriteLog("native_vsync_forced_off","\"game_sync_interval\":"+std::to_string(sync));
       sync=0;
     }
+    const bool sceneFed=SceneFed();
+    if(sceneFed) scenefeed::BeforePresent(this,owner->queue.Get(),
+        params && (params->DirtyRectsCount || params->pScrollRect || params->pScrollOffset));
     RuntimeCall whole("source_present",owner->diagnosticOutput,frame);
     CpuProbe probe; std::unique_lock lock(owner->presents,std::defer_lock);
     { RuntimeCall trace("present_lock",owner->diagnosticOutput,frame);lock.lock(); }
@@ -259,6 +273,8 @@ public:
     if(owner->gpuTrace) owner->gpuTrace->End();
     { RuntimeCall trace("after_present",owner->diagnosticOutput,frame);AfterPresent(owner,&probe,hr); }
     synthetic::AfterSourcePresent(owner);
+    lock.unlock();
+    if(sceneFed) scenefeed::AfterPresent(this,hr);
     whole.Result(hr);return hr;
   }
   BOOL STDMETHODCALLTYPE IsTemporaryMonoSupported() override { return chain->IsTemporaryMonoSupported(); }
@@ -283,10 +299,12 @@ public:
   }
   HRESULT STDMETHODCALLTYPE SetColorSpace1(DXGI_COLOR_SPACE_TYPE a) override {
     if(owner->scrgb) return a==DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709?S_OK:DXGI_ERROR_UNSUPPORTED;
-    return Setup("SetColorSpace1",chain->SetColorSpace1(a),uint64_t(a));
+    const auto hr=Setup("SetColorSpace1",chain->SetColorSpace1(a),uint64_t(a));
+    if(SUCCEEDED(hr) && SceneFed()) scenefeed::ColorSpace(this,a);
+    return hr;
   }
   HRESULT STDMETHODCALLTYPE ResizeBuffers1(UINT a,UINT b,UINT c,DXGI_FORMAT d,UINT e,const UINT* f,IUnknown*const* g) override {
-    auto hr=Setup("ResizeBuffers1",chain->ResizeBuffers1(a,b,c,IntelFormat(d),e,f,g),(uint64_t(b)<<32)|c); Resized(hr); ResizedScrgb(hr,d); return hr;
+    return SceneResize([&] { auto hr=Setup("ResizeBuffers1",chain->ResizeBuffers1(a,b,c,IntelFormat(d),e,f,g),(uint64_t(b)<<32)|c); Resized(hr); ResizedScrgb(hr,d); return hr; });
   }
   HRESULT STDMETHODCALLTYPE SetHDRMetaData(DXGI_HDR_METADATA_TYPE a,UINT b,void* c) override { return Setup("SetHDRMetaData",chain->SetHDRMetaData(a,b,c)); }
 };

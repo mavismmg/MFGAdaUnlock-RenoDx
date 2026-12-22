@@ -11,7 +11,10 @@
 #include "backend_api.hpp"
 #include "native_ffx.hpp"
 #include "native_ngx.hpp"
+#include "native_scene_feed.hpp"
+#include "native_synthetic.hpp"
 #include "../backend_selection.hpp"
+#include "../hook_chain.hpp"
 #include "../hook_lock.hpp"
 #include "vendor/xvkhost/xess/xemfg_window.h"
 #include "vendor/third_party/minhook/include/MinHook.h"
@@ -61,14 +64,21 @@ bool Hook(void* entry,void* replacement,void** original) {
   if(installed.contains(entry)) { if(!*original) lastHookFailure="installed earlier without a trampoline"; return *original!=nullptr; }
   const auto init=MH_Initialize();
   if(init!=MH_OK && init!=MH_ERROR_ALREADY_INITIALIZED) { lastHookFailure=std::string("MH_Initialize ")+MH_StatusToString(init); return false; }
-  if(const auto created=MH_CreateHook(entry,replacement,original); created!=MH_OK) {
+  void* const asked=entry;
+  auto created=MH_CreateHook(entry,replacement,original);
+  // 1.13.1: another part of the addon (the scene feed) has it: detour that detour.
+  if(created==MH_ERROR_ALREADY_CREATED)
+    if(void* ours=mfgunlock::OwnDetour(entry); ours && ours!=replacement) {
+      entry=ours; created=MH_CreateHook(entry,replacement,original);
+    }
+  if(created!=MH_OK) {
     lastHookFailure=std::string("MH_CreateHook ")+MH_StatusToString(created); return false;
   }
   if(const auto enabled=MH_EnableHook(entry); enabled!=MH_OK) {
     lastHookFailure=std::string("MH_EnableHook ")+MH_StatusToString(enabled);
     MH_RemoveHook(entry); *original=nullptr; return false;
   }
-  installed.insert(entry); return true;
+  installed.insert(asked); return true;
 }
 // The module that owns an entry, and where its first jump goes: another layer
 // that already patched the same DXGI method shows up here.
@@ -362,7 +372,11 @@ HRESULT CreateOutput(IDXGIFactory2* factory,IUnknown* source,HWND hwnd,
   }
   *result=Wrap(std::move(chain),o);
   { std::lock_guard guard(s.lock); s.output=o; s.hasOutput=true; s.status.output=true; s.status.xell=true; }
-  if(!ffx::CreatingOutput()) ngx::OutputCreated(o);
+  if(!ffx::CreatingOutput()) {
+    // 1.13.1: a game without DLSS gets its depth and vectors from the scene feed.
+    if(scenefeed::Feeds12(source,hwnd,*desc)) synthetic::Begin(o,synthetic::kSceneFeed);
+    else if(!scenefeed::XemfgArmed()) ngx::OutputCreated(o);
+  }
   Report("XeMFG swapchain ready; waiting for Streamline inputs and XeLL markers");
   return S_OK;
 }
@@ -415,6 +429,11 @@ static HRESULT STDMETHODCALLTYPE FactoryHook(IDXGIFactory2* f,IUnknown* d,HWND w
     if(SUCCEEDED(hr) && creatingWindow==w) WrapFinalOutput(d,w,out);
     return hr;
   }
+  // 1.13.1: a DirectX 11 game presents through the scene feed's DirectX 12 bridge, whose own creation comes back here.
+  if(w && desc && out && scenefeed::XemfgArmed()) {
+    ComPtr<IDXGISwapChain> bridged; HRESULT hr=E_FAIL;
+    if(scenefeed::Create11(f,d,w,*desc,full,&bridged,hr) && bridged) return bridged->QueryInterface(IID_PPV_ARGS(out));
+  }
   CreationScope scope(w);
   DiscoverStreamline();
   const auto hr=CreateOutput(f,d,w,desc,full,restrictOutput,out);
@@ -449,10 +468,6 @@ static HRESULT STDMETHODCALLTYPE LegacyFactoryHook(IDXGIFactory* factory,IUnknow
   // its direct command queue to this entrypoint as well.
   if(!desc || !out || !desc->OutputWindow)
     return originalLegacyFactory(factory,source,desc,out);
-  CreationScope scope(desc->OutputWindow);
-  ComPtr<IDXGIFactory2> modernFactory;
-  if(FAILED(factory->QueryInterface(IID_PPV_ARGS(&modernFactory))))
-    return originalLegacyFactory(factory,source,desc,out);
   DXGI_SWAP_CHAIN_DESC1 modern{};
   modern.Width=desc->BufferDesc.Width; modern.Height=desc->BufferDesc.Height;
   modern.Format=desc->BufferDesc.Format; modern.SampleDesc=desc->SampleDesc;
@@ -463,6 +478,14 @@ static HRESULT STDMETHODCALLTYPE LegacyFactoryHook(IDXGIFactory* factory,IUnknow
   full.RefreshRate=desc->BufferDesc.RefreshRate;
   full.ScanlineOrdering=desc->BufferDesc.ScanlineOrdering;
   full.Scaling=desc->BufferDesc.Scaling; full.Windowed=desc->Windowed;
+  if(scenefeed::XemfgArmed()) { // 1.13.1, as in FactoryHook
+    HRESULT hr=E_FAIL;
+    if(scenefeed::Create11(factory,source,desc->OutputWindow,modern,&full,out,hr)) return hr;
+  }
+  CreationScope scope(desc->OutputWindow);
+  ComPtr<IDXGIFactory2> modernFactory;
+  if(FAILED(factory->QueryInterface(IID_PPV_ARGS(&modernFactory))))
+    return originalLegacyFactory(factory,source,desc,out);
   DiscoverStreamline();
   ComPtr<IDXGISwapChain1> replacement;
   const auto hr=CreateOutput(modernFactory.Get(),source,desc->OutputWindow,&modern,&full,nullptr,&replacement);
@@ -544,6 +567,10 @@ static void CALLBACK D3D12Message(D3D12_MESSAGE_CATEGORY category,D3D12_MESSAGE_
       +",\"id\":"+std::to_string(int(id))+",\"text\":\""+escape(text?text:"")+"\"");
 }
 static void DeviceEvent(reshade::api::device* device) {
+  // 1.13.1: games without DLSS, DirectX 11 ones included (scene_feed/feed_host.hpp).
+  if(device->get_api()==reshade::api::device_api::d3d11) scenefeed::OnDevice11();
+  else if(device->get_api()==reshade::api::device_api::d3d12) scenefeed::OnDevice12(reinterpret_cast<ID3D12Device*>(device->get_native()));
+  if(device->get_api()==reshade::api::device_api::d3d11 && scenefeed::XemfgArmed()) Install();
   if(device->get_api()!=reshade::api::device_api::d3d12) return;
   Install();
   if(!debugLayer) return;

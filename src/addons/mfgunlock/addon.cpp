@@ -163,6 +163,11 @@
 #include "vram_timeline.hpp"
 #include "vram_trace.hpp"
 #include "sl_host.hpp"
+#if defined(MFGUNLOCK_NATIVE_XEMFG)
+#include "scene_feed/feed_host.hpp"        // 1.13.1
+#include "feed_panel.hpp"
+#include "xemfg/native_scene_feed.hpp"
+#endif
 #include "fg_conflicts.hpp"  // 1.12.2 (item 5)
 #include "streamline_location.hpp"
 #include "standalone_install.hpp"  // 1.12.2 (item 4, stage 3)
@@ -1063,6 +1068,8 @@ void LogSystemOnce() {
           .c_str());
 }
 
+bool SceneFeedOnDevice(reshade::api::device* device);  // addon_scene_feed.inl
+
 void OnInitDevice(reshade::api::device* device) {
   LogSystemOnce();
   // 1.10.0 diagnostic (vram_trace.hpp): MFG_VRAM_TRACE=1 only; the addon pins itself so the detours outlive no copy.
@@ -1073,7 +1080,10 @@ void OnInitDevice(reshade::api::device* device) {
     mfgunlock::vramtrace::Install(reinterpret_cast<ID3D12Device*>(device->get_native()));
   }
   // 1.10.0 (sl_host.hpp): Streamline for games that call DLSS SR through NGX only.
-  if (mfgunlock::slhost::Wanted() && device != nullptr && device->get_api() == reshade::api::device_api::d3d12) {
+  // 1.13.1: a game without DLSS goes to the scene feed instead (its own Streamline).
+  if (SceneFeedOnDevice(device)) {
+    if (PinResident("when a game without DLSS created its device")) TryInstallPresetHook();
+  } else if (mfgunlock::slhost::Wanted() && device != nullptr && device->get_api() == reshade::api::device_api::d3d12) {
     mfgunlock::slhost::OnDevice(reinterpret_cast<ID3D12Device*>(device->get_native()));
     // The host pinned this copy; the NGX hooks must be in before the game creates DLSS SR.
     if (mfgunlock::slhost::Hosting() && PinResident("when the Streamline host started")) TryInstallPresetHook();
@@ -1116,6 +1126,7 @@ void OnInitCommandQueue(reshade::api::command_queue* /*queue*/) {
 // 1.10.0 (plan 5): the panel's text, by key (i18n/strings.hpp).
 using mfgunlock::i18n::Str;
 using mfgunlock::i18n::T;
+#include "./addon_scene_feed.inl"  // 1.13.1; before the overlay and the panel, which show it
 #include "./perf_overlay.inl"  // 1.11.0 (O); before the panel, which draws its settings
 #include "./addon_dlss5.inl"   // 1.12.0 (DLSS 5); before the panel, which draws its page
 #include "./addon_framewarp.inl"  // 1.13.0 (Frame Warp); before the panel, which draws its section
@@ -1682,6 +1693,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       }
       const auto saved_backend = mfgunlock::backend::Read();
       mfgunlock::backend::active = mfgunlock::backend::Effective(saved_backend);
+      scenefeeddrive::Startup();  // 1.13.1
 #if defined(MFGUNLOCK_NATIVE_XEMFG) && defined(MFGUNLOCK_XEMFG_VULKAN)
       {
         // 1.10.0: ReShade as the Vulkan layer (ReShade64.dll), not as a D3D/OpenGL proxy DLL.

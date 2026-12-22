@@ -11,6 +11,8 @@
     {"name":"sl.reflex.dll","source":"bin/x64/sl.reflex.dll","sha256":"443577e869352436ff7ec8f4d9c90418d3e95368436ce219261e0f4f07a38122","required":true},
     {"name":"sl.pcl.dll","source":"bin/x64/sl.pcl.dll","sha256":"5698c38e722318681f215c9fe68e45b9bedd51378acc699d8eee26e961e57770","required":true},
     {"name":"nvngx_dlssg.dll","source":"bin/x64/nvngx_dlssg.dll","sha256":"8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7","required":true},
+    {"name":"sl.dlss.dll","source":"bin/x64/sl.dlss.dll","sha256":"18871eea87c90345da97d8109faa81ea7d5840e8d99b51b55b0e46cfa177f84e","required":false},
+    {"name":"nvngx_dlss.dll","source":"bin/x64/nvngx_dlss.dll","sha256":"d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e","required":false},
     {"name":"NVIDIA-Streamline-license.txt","source":"license.txt","sha256":"7b6f23e7d6f3ad6292f9308d2b42cdc3d82ae4e9b2abb55f230279d83bedd43d","required":false}
   ]
 }

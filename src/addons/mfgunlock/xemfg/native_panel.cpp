@@ -9,6 +9,9 @@
 #endif
 #include "../panel_ui.hpp"
 #include "../advanced_settings.hpp"
+#ifndef MFGUNLOCK_UI_PREVIEW
+#include "../feed_panel.hpp"
+#endif
 #include <sstream>
 namespace mfgunlock::xemfg::native {
 static std::atomic<uint64_t> panelDraws{};
@@ -207,6 +210,25 @@ void Draw() {
       if(ngx::Saved()>=0 && (ngx::Saved()==1)!=ngx::Configured()) ui::Description(T(Str::kRestartTheGameToApply_2696));
     }
   }
+#ifndef MFGUNLOCK_UI_PREVIEW
+  // 1.13.1: games without DLSS, the same switch as on the DLSS-G page.
+  if(page==PanelPage::General) {
+    const auto& option=ui::advanced::kRoutes[3];
+    const bool wanted=ui::advanced::Current(option)==L"1";
+    static const bool running=wanted;
+    if(ui::SectionHeader(T(Str::kGamesWithoutFg_p2),wanted || running,T(Str::kExperimentalTag_p3))) {
+      ui::Card card("##xe_add_fg_card");
+      const bool changed=ui::advanced::Changed();
+      ui::Setting("##xe_add_fg_row",T(Str::kAddFgToggle_p8),T(option.help),[&] {
+        bool on=wanted;
+        if(ui::Toggle("##xe_add_fg",on)) ui::advanced::Store(option,on?L"1":L"0");
+      });
+      ui::advanced::Changed()=changed;
+      if(wanted!=running) ui::StatusChip(T(Str::kRestartTheGameToApply_r1b),ui::Warning);
+      else if(running) ui::feed::Draw(false);
+    }
+  }
+#endif
   DrawControls(page);
   if(page==PanelPage::Diagnostics && ui::Expander(T(Str::kAllSettingsAdvanced_cf72))) {
     ui::Description(T(Str::kAppliesAfterAGameRestart_e6f3));

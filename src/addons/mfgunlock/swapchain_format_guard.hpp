@@ -23,6 +23,7 @@ namespace mfgunlock::scguard {
 inline std::atomic<uint32_t> g_requested{0};  // reshade::api::format, typeless
 inline std::atomic<uint32_t> g_created{0};
 inline std::atomic<uint64_t> g_created_seq{0};
+inline std::atomic<uint64_t> g_changes{0};  // 1.13.1: swap chains created in another format than requested
 
 inline uint32_t Typeless(reshade::api::format format) {
   return static_cast<uint32_t>(reshade::api::format_to_typeless(format));
@@ -37,6 +38,8 @@ inline void OnInitSwapchain(reshade::api::swapchain* swapchain) {
   const auto desc = swapchain->get_device()->get_resource_desc(swapchain->get_back_buffer(0));
   g_created.store(Typeless(desc.texture.format), std::memory_order_release);
   g_created_seq.fetch_add(1, std::memory_order_acq_rel);
+  if (const uint32_t asked = g_requested.load(std::memory_order_acquire); asked != 0 && asked != g_created.load())
+    g_changes.fetch_add(1, std::memory_order_acq_rel);
 }
 
 // Taken before a host creates its swap chain through Streamline.

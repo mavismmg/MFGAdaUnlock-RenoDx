@@ -82,9 +82,11 @@ set(XEMFG_GPU_PASS_SOURCES native_dejitter.cpp native_hud_copy.cpp "${XEMFG_SHAD
   native_ui_mask.cpp "${XEMFG_SHADER_HEADERS}/native_ui_mask_cs.h"
   native_scrgb.cpp "${XEMFG_SHADER_HEADERS}/native_scrgb_vs.h" "${XEMFG_SHADER_HEADERS}/native_scrgb_ps.h")
 
+# 1.13.1: DLSS and frame generation in games without DLSS.
+add_subdirectory(../scene_feed scene_feed)
 add_library(mfgunlock_native_xemfg SHARED ../addon.cpp ${XEMFG_MODEL_SOURCES}
   ${XEMFG_GPU_PASS_SOURCES}
-  native_bridge.cpp native_factory.cpp native_continuity.cpp native_reframework.cpp native_streamline.cpp native_frame_packet.cpp native_ffx.cpp native_synthetic.cpp native_ngx.cpp native_swapchain.cpp native_latency.cpp native_ui.cpp native_diagnostics.cpp native_session.cpp native_profiles.cpp native_compatibility.cpp native_trace.cpp native_overlay.cpp native_panel.cpp native_controls.cpp native_window.cpp dependency_manager.cpp "${CMAKE_CURRENT_BINARY_DIR}/native_notices.rc")
+  native_bridge.cpp native_factory.cpp native_continuity.cpp native_reframework.cpp native_streamline.cpp native_frame_packet.cpp native_ffx.cpp native_synthetic.cpp native_scene_feed.cpp native_ngx.cpp native_swapchain.cpp native_latency.cpp native_ui.cpp native_diagnostics.cpp native_session.cpp native_profiles.cpp native_compatibility.cpp native_trace.cpp native_overlay.cpp native_panel.cpp native_controls.cpp native_window.cpp dependency_manager.cpp "${CMAKE_CURRENT_BINARY_DIR}/native_notices.rc")
 add_dependencies(mfgunlock_native_xemfg mfgunlock_panel_shaders)
 target_compile_definitions(mfgunlock_native_xemfg PRIVATE
   $<TARGET_PROPERTY:mfgunlock_release_1_4_5,COMPILE_DEFINITIONS>
@@ -104,7 +106,7 @@ target_include_directories(mfgunlock_native_xemfg PRIVATE vendor
   "${RENODX_SOURCE_DIR}/external/reshade/include")
 target_include_directories(mfgunlock_native_xemfg SYSTEM PRIVATE
   $<TARGET_PROPERTY:mfgunlock_addon_compile,INCLUDE_DIRECTORIES>)
-target_link_libraries(mfgunlock_native_xemfg PRIVATE ${MFGUNLOCK_NATIVE_LIBRARIES} d3d12 dxgi bcrypt psapi delayimp)
+target_link_libraries(mfgunlock_native_xemfg PRIVATE ${MFGUNLOCK_NATIVE_LIBRARIES} mfgunlock_scene_feed d3d12 dxgi bcrypt psapi delayimp)
 mfgunlock_add_dwui(mfgunlock_native_xemfg)
 # 1.5.2: the DLLs only XeMFG calls load on first use. The DLSS-G backend then
 # maps the same imports as 1.4.5 (KERNEL32, USER32, VERSION), also when ReShade
@@ -173,6 +175,10 @@ target_compile_definitions(ngx_sr_app PRIVATE NOMINMAX UNICODE _UNICODE)
 target_include_directories(ngx_sr_app PRIVATE "${RENODX_SOURCE_DIR}/external/Streamline/external/ngx-sdk/include"
   "${RENODX_SOURCE_DIR}/external/Streamline/include")
 target_link_libraries(ngx_sr_app PRIVATE d3d12 dxgi dxguid d3dcompiler user32 advapi32)
+# 1.13.1: a game with no upscaler, in DirectX 11 or 12 (scene_feed/).
+add_executable(scene_app "${CMAKE_SOURCE_DIR}/scene_app.cpp")
+target_compile_definitions(scene_app PRIVATE NOMINMAX UNICODE _UNICODE)
+target_link_libraries(scene_app PRIVATE d3d11 d3d12 dxgi dxguid d3dcompiler user32)
 # 1.12.0 plan (DLSS 5, N0.1): the NGX feature ids the driver's NGX core answers for (a research tool, no test).
 add_executable(ngx_feature_probe "${CMAKE_SOURCE_DIR}/ngx_feature_probe.cpp")
 target_compile_definitions(ngx_feature_probe PRIVATE NOMINMAX UNICODE _UNICODE)
