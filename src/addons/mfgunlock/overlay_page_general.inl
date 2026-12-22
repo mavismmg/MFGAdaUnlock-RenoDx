@@ -115,9 +115,15 @@
         int ceiling = configured >= 2 ? static_cast<int>(configured) - 1 : 0;
         std::string ceiling_status;
         const uint32_t answered = mfgunlock::drsoverride::g_answered_value.load(std::memory_order_relaxed);
-        if (answered != UINT32_MAX && answered == mfgunlock::drsoverride::DrsValueFor(configured)) {
+        const uint32_t profile = mfgunlock::drsoverride::g_driver_value.load(std::memory_order_relaxed);
+        const bool in_use = answered == mfgunlock::drsoverride::CeilingValue(configured, profile == UINT32_MAX ? 0 : profile);
+        const bool live = mfgunlock::drsoverride::g_ceiling_live.load(std::memory_order_relaxed);
+        if (configured != 0 && answered != UINT32_MAX && in_use) {
           ceiling_status = T(Str::kAppliedNvidiaSRuntimeRead_6950);
-        } else if (answered != UINT32_MAX) {
+        } else if (live && answered != UINT32_MAX && !in_use &&
+                   !mfgunlock::livesettings::g_ceiling_needs_restart.load(std::memory_order_relaxed)) {
+          ceiling_status = T(Str::kDlssgPresetPending_n115);  // 1.13.1: at the game's next frame
+        } else if (answered != UINT32_MAX && !in_use) {
           ceiling_status = "Restart the game to apply. This session uses up to " + std::to_string(answered + 1) + "x.";
         } else if (configured != 0 && mfgunlock::drsoverride::g_read_seen.load(std::memory_order_acquire)) {
           ceiling_status = T(Str::kRestartTheGameToApply_00ca);

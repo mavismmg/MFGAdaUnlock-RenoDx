@@ -1,5 +1,6 @@
 #include "sdk_pacing.h"
 #include "sdk_pacing_meter.h"
+#include "queue_failure.h"
 #include "pacing_trace.h"
 #include "pacing_diag.h"
 #include "latency_pacing.h"
@@ -90,6 +91,8 @@ struct StatsSnapshot
     uint64_t generation{}, batches{};
     uint32_t outputs{}, buffers{}, maxLatency{}, sync{}, vendor{};
     int64_t interval{}, target{}, latency{}, cap{}, productionP50{}, productionP90{}, floor{}, gateLead{}, passMedian{};
+    int64_t firstFlipDelay{-1};
+    bool hasSlotSample{};
     int64_t waitBaseline{}; // pacerfix.3
     int32_t correctionPpm{};
     uint64_t lateFirsts{}, hitches{}, coupled{}, coupledIdle{}, coupledFull{}, coupledLead{}, deep{}, kept{}, deepRefused{},
@@ -157,7 +160,21 @@ struct FlipQueue
     std::array<Item, kItemCapacity> items{};
     size_t itemHead{}, itemCount{};
     std::atomic<uint64_t> issued{}; // the highest gate value queued as a Wait (written under mutex)
-    bool exited{};     // every issued value is released and no more are signalled (mutex)
+    bool exited{};     // final gate release attempted, no more are signalled (mutex)
+    QueueFailure firstFailure{};
+    HRESULT releaseResult = S_OK;
+    void FailLocked(QueueFailure event) noexcept
+    {
+        if (!firstFailure.Record(event)) return;
+        failed.store(true, std::memory_order_release);
+        if (wake) SetEvent(wake);
+        if (readyEvent) SetEvent(readyEvent);
+    }
+    void FailReady(QueueFailure event) noexcept
+    {
+        std::lock_guard lock(mutex);
+        FailLocked(event);
+    }
     std::atomic<uint64_t> signaled{};
     std::atomic<bool> stop{}, failed{}, reset{}, metered{};
     // A gated Present blocked in the native Present (the queue was full): the next batch's hand-over followed our
@@ -176,8 +193,9 @@ struct FlipQueue
     // Watchdog: when the gate last made progress or became busy again (presenting threads and meter).
     std::atomic<int64_t> progressNs{};
     // latency: the native chain's maximum frame latency now, moved per batch (AdjustNativeLatency) between baseLatency
-    // (XeFG's own, at most 3) and maxLatency (the raised chain's buffers - 1). After StartQueue only first outputs, on
-    // XeFG's presenter thread, touch maxLatency. buffers is read again after a resize (RefreshNativeCapacity).
+    // (XeFG's own, at most 3) and maxLatency (the chain's capacity, buffers - 1), and back to baseLatency while XeFG
+    // generates nothing (idlelatency.1, RestoreIdleLatency). After StartQueue only first outputs, on XeFG's presenter
+    // thread, touch maxLatency. buffers is read again after a resize (RefreshNativeCapacity).
     std::atomic<uint32_t> buffers{};
     uint32_t baseLatency{}, maxLatency{};
     std::atomic<uint32_t> latency{};
@@ -365,6 +383,9 @@ struct Owner
     // for it as without the queue. Written by the batch's first output.
     std::atomic<bool> sdkPace{};
     std::atomic<unsigned> ungatedLogs{};
+    // idlelatency.1: Presents in a row from none of a batch's sites (XeFG generated nothing for them) while the native
+    // chain's maximum frame latency is above XeFG's own (RestoreIdleLatency).
+    std::atomic<uint32_t> idlePresents{};
     // flip_queue_small_chain written (once per owner).
     std::atomic<bool> smallChainLogged{};
     bool Queued() const noexcept
@@ -963,12 +984,13 @@ bool WaitQueueReady(FlipQueue& queue, uint64_t value) noexcept
     for (;;)
     {
         const auto completed = queue.ready->GetCompletedValue();
-        if (completed == UINT64_MAX) { queue.failed.store(true, std::memory_order_release); return false; } // removed
+        if (completed == UINT64_MAX) { queue.FailReady({QueueOperation::eReadyRemoved, value}); return false; }
         if (completed >= value) return true;
-        if (queue.stop.load(std::memory_order_acquire)) return false;
+        if (queue.stop.load(std::memory_order_acquire) || queue.failed.load(std::memory_order_acquire)) return false;
         const auto elapsed = GetTickCount64()-began;
         if (elapsed >= kQueueReadyTimeoutMs) { ++queue.readyTimeouts; return false; }
-        if (FAILED(queue.ready->SetEventOnCompletion(value, queue.readyEvent))) return false;
+        const HRESULT armed = queue.ready->SetEventOnCompletion(value, queue.readyEvent);
+        if (FAILED(armed)) { queue.FailReady({QueueOperation::eReadyEvent, value, armed}); return false; }
         WaitForSingleObject(queue.readyEvent, DWORD(kQueueReadyTimeoutMs-elapsed));
     }
 }
@@ -991,11 +1013,11 @@ ReadyWait WaitReadyUntil(FlipQueue& queue, uint64_t value, int64_t deadline, HAN
     for (;;)
     {
         const auto completed = queue.ready->GetCompletedValue();
-        if (completed == UINT64_MAX) { queue.failed.store(true, std::memory_order_release); return ReadyWait::kFailed; }
+        if (completed == UINT64_MAX) { queue.FailReady({QueueOperation::eReadyRemoved, value}); return ReadyWait::kFailed; }
         const auto now = NowNs();
         if (!now) return ReadyWait::kFailed;
         if (completed >= value) { readyNs = now; return ReadyWait::kReady; }
-        if (queue.stop.load(std::memory_order_acquire)) return ReadyWait::kFailed;
+        if (queue.stop.load(std::memory_order_acquire) || queue.failed.load(std::memory_order_acquire)) return ReadyWait::kFailed;
         if (now >= deadline) return ReadyWait::kDeadline;
         if (GetTickCount64()-began >= kQueueReadyTimeoutMs) { ++queue.readyTimeouts; return ReadyWait::kFailed; }
         const int64_t left = deadline-now;
@@ -1029,6 +1051,7 @@ HRESULT QueueSignal(FlipQueue& queue, uint64_t value) noexcept
         queue.signaled.store(value, std::memory_order_release);
         queue.progressNs.store(NowNs(), std::memory_order_relaxed);
     }
+    else queue.FailLocked({QueueOperation::eGateSignal, value, result});
     return result;
 }
 
@@ -1036,8 +1059,10 @@ HRESULT QueueSignal(FlipQueue& queue, uint64_t value) noexcept
 void ReleaseQueue(FlipQueue& queue) noexcept
 {
     if (queue.exited) return;
-    if (queue.issued) queue.gate->Signal(queue.issued);
-    queue.signaled.store(queue.issued, std::memory_order_release);
+    const auto value = queue.issued.load();
+    if (value) queue.releaseResult = queue.gate->Signal(value);
+    if (FAILED(queue.releaseResult)) queue.FailLocked({QueueOperation::eRelease, value, queue.releaseResult});
+    else queue.signaled.store(value, std::memory_order_release);
     queue.exited = true;
 }
 
@@ -1046,6 +1071,14 @@ std::string Milliseconds(int64_t ns)
     char text[32]{};
     sprintf_s(text, "%.3f", double(ns)/1e6);
     return text;
+}
+
+// Log these on the shorter display line. The stats line keeps the original signed
+// latency_ms for existing readers and stays inside the single-module log budget.
+std::string FirstFlipTiming(bool hasSlot, int64_t phase, int64_t delay)
+{
+    return std::string(",\"slot_minus_submit_ms\":") + (hasSlot ? Milliseconds(phase) : "null") +
+        ",\"first_flip_estimate_ms\":" + (delay >= 0 ? Milliseconds(delay) : "null");
 }
 
 // ---- The gate's pass latency ---------------------------------------------------------------------------------------
@@ -1188,6 +1221,7 @@ void CALLBACK StatsCallback(PTP_CALLBACK_INSTANCE, void* context) noexcept
             ",\"failures\":"+std::to_string(s->displayFailures)+",\"disjoint\":"+std::to_string(s->displayDisjoint)+
             ",\"composition\":"+std::to_string(s->compositionMode)+
             ",\"composition_off\":"+(s->compositionOff ? "true" : "false")+",\"pass_p50_ms\":"+Milliseconds(s->passMedian)+
+            FirstFlipTiming(s->hasSlotSample, s->latency, s->firstFlipDelay)+
             ",\"local_time\":\""+LocalClock()+"\"");
         // sleepsight.1: the host's measured low-latency sleep (the game's Reflex / XeLL / Anti-Lag 2 sleep) the clock saw,
         // only where it is measured: first outputs that carried it and their mean sleep since the last line, then (since
@@ -1235,6 +1269,7 @@ void RecordQueueStats(const std::shared_ptr<FlipQueue>& pointer, const FlipQueue
     const auto& clock = queue.clock;
     s->generation = queue.generation; s->batches = queue.batches; s->outputs = item.outputs;
     s->interval = clock.Interval(); s->target = clock.Target(); s->latency = clock.Latency(); s->cap = clock.Cap();
+    s->hasSlotSample = clock.HasSlotSample(); s->firstFlipDelay = clock.FirstFlipDelay();
     s->productionP50 = clock.ProductionQuantile(0.5); s->productionP90 = clock.ProductionQuantile(0.9);
     s->correctionPpm = clock.CorrectionPpm(); s->lateFirsts = clock.LateFirsts(); s->hitches = clock.Hitches();
     s->coupled = clock.Coupled(); s->compensated = clock.Compensated(); s->waitBaseline = clock.WaitBaseline();
@@ -1291,6 +1326,7 @@ void LogClockEvents(FlipQueue& queue, const FlipQueue::Item& item, const cadence
                 ",\"batches\":"+std::to_string(queue.batches)+",\"outputs\":"+std::to_string(item.outputs)+
                 ",\"reason\":\"previous_real_frame_not_held\",\"previous_hold_ms\":"+Milliseconds(previousHold)+
                 ",\"interval_ms\":"+Milliseconds(release.interval)+",\"latency_ms\":"+Milliseconds(release.latency)+
+                FirstFlipTiming(clock.HasSlotSample(), release.latency, clock.FirstFlipDelay())+
                 ",\"target_ms\":"+Milliseconds(release.target)+",\"correction_ppm\":"+std::to_string(clock.CorrectionPpm())+
                 ",\"full\":"+(item.full ? "true" : "false")+",\"production_p50_ms\":"+Milliseconds(clock.ProductionQuantile(0.5))+
                 ",\"deep_refused\":"+std::to_string(clock.DeepRefused())+",\"deep\":"+std::to_string(clock.Deep())+
@@ -1849,7 +1885,7 @@ void QueueThread(std::shared_ptr<FlipQueue> queue) noexcept
         const HRESULT result = QueueSignal(*queue, item.value);
         const bool readyAtSignal = wait == ReadyWait::kReady;
         bool ready = readyAtSignal;
-        if (wait == ReadyWait::kDeadline)
+        if (SUCCEEDED(result) && wait == ReadyWait::kDeadline)
         {
             // Signalled ahead: readiness only for the clock (the gate is open; the GPU no longer waits on this thread).
             ready = WaitQueueReady(*queue, item.value);
@@ -1947,15 +1983,20 @@ void QueueThread(std::shared_ptr<FlipQueue> queue) noexcept
         }
         queue->lastSignalNs = signaledNs;
         queue->lastGateOpenNs = ready ? (std::max)(signaledNs, readyNs) : signaledNs;
-        if (FAILED(result)) { queue->failed.store(true, std::memory_order_release); break; }
+        if (FAILED(result)) break;
     }
     // Release every Wait this owner ever queued; no Present may stay gated.
-    uint64_t issued{};
+    uint64_t issued{}, released{};
+    QueueFailure failure{};
+    HRESULT releaseResult = S_OK;
     {
         std::lock_guard lock(queue->mutex);
         queue->itemHead = queue->itemCount = 0;
         issued = queue->issued;
         ReleaseQueue(*queue);
+        failure = queue->firstFailure;
+        releaseResult = queue->releaseResult;
+        released = queue->signaled.load();
     }
     if (timer) CloseHandle(timer);
     // pacerfix.2: no V-Sync refresh or schedule is published for a queue that stopped.
@@ -1966,7 +2007,11 @@ void QueueThread(std::shared_ptr<FlipQueue> queue) noexcept
     try
     {
         xess_mod::WriteLog("flip_queue_stopped", "\"generation\":"+std::to_string(queue->generation)+
-            ",\"released_gate\":"+std::to_string(issued)+",\"failed\":"+(queue->failed.load() ? "true" : "false")+
+            ",\"released_gate\":"+std::to_string(released)+",\"failed\":"+(queue->failed.load() ? "true" : "false")+
+            ",\"issued_gate\":"+std::to_string(issued)+",\"release_result\":"+std::to_string(releaseResult)+
+            ",\"first_operation\":\""+OperationName(failure.operation)+"\",\"first_fence\":"+std::to_string(failure.fence)+
+            ",\"first_hresult\":"+(failure.HasResult() ? std::to_string(failure.result) : "null")+
+            ",\"stop_requested\":"+(queue->stop.load() ? "true" : "false")+
             ",\"late_firsts\":"+std::to_string(queue->clock.LateFirsts())+",\"ready_timeouts\":"+
             std::to_string(queue->readyTimeouts)+",\"gate_pass_samples\":"+std::to_string(queue->passLead.Samples())+
             ",\"gate_pass_p50_ns\":"+std::to_string(queue->passLead.Median())+",\"gate_lead_ns\":"+
@@ -2069,8 +2114,8 @@ HWND NativeWindow(const Owner& owner) noexcept
 
 // XeFG waits on its native swap chain's frame-latency waitable before each native Present (0x21F730) and sets the
 // latency to at most 3; with more back buffers (NativeBuffersScope) the queue can hold buffers - 1 Presents. DXGI adds
-// waitable credits when the limit rises. Before the first Present of a new owner. Under OptiScaler the menu caps the
-// buffers (8, 16 with its fix; sdk_pacing.h), so a latency of 7 or 15.
+// waitable credits when the limit rises. Under OptiScaler the menu caps the buffers (8, 16 with its fix; sdk_pacing.h),
+// so a latency of 7 or 15. idlelatency.1: no longer at the queue's start; from the first batch's first output.
 uint32_t RaiseNativeLatency(const Owner& owner, uint32_t latency) noexcept
 {
     try
@@ -2118,12 +2163,12 @@ const char* StartQueue(Owner& owner) noexcept
         queue->buffers.store(buffers, std::memory_order_release);
         queue->window = NativeWindow(owner);
         queue->baseLatency = latency;
-        if (buffers > latency+1)
-        {
-            if (const auto raised = RaiseNativeLatency(owner, buffers-1)) latency = raised;
-            else queue->latencyRefused = true;
-        }
-        queue->maxLatency = latency;
+        // idlelatency.1 (V1.7.3): the limit is raised by the first batch (AdjustNativeLatency, or to the capacity for
+        // a batch that is not gated) and no longer here. Raised at the queue's start it stayed at buffers - 1 (9 on a
+        // 10-buffer chain) while nothing was generated, so up to nine of the game's frames could queue whenever it
+        // outran the display: Starfield's menu lagged with the plug-in loaded and frame generation off. A chain that
+        // refuses the raise is found out by that first batch (latencyRefused).
+        queue->maxLatency = cadence::ChainCapacity(buffers, latency);
         queue->latency.store(latency, std::memory_order_release);
         // pacerfix.2: the display statistics read XeFG's native chain through the table proven here (slots 0-18 cover
         // GetFrameStatistics, slot 16); the stats snapshot and (opt-in) the trace ring are made once, now.
@@ -2149,11 +2194,11 @@ const char* StartQueue(Owner& owner) noexcept
 // next batch's first output), between XeFG's own latency and buffers - 1 (off: buffers - 1). A deeper limit lets whole
 // batches wait after the game's Present returned, where the pacing cannot see them; bounded, the same wait holds the
 // Present and moves before the input. From the batch's first output, outside the owner's gate lock (flip_queue_latency).
-void AdjustNativeLatency(const Owner& owner, FlipQueue& queue, uint32_t outputs) noexcept
+// `wanted` lies between baseLatency and maxLatency; `why`: "batch" (a gated batch), "ungated" (a batch the queue does
+// not gate keeps the whole capacity, as when the limit was raised at the queue's start).
+void ApplyNativeLatency(const Owner& owner, FlipQueue& queue, uint32_t wanted, uint32_t outputs, const char* why) noexcept
 {
     if (queue.maxLatency <= queue.baseLatency) return; // not raised: XeFG's own
-    const uint32_t wanted = latency_pacing::Enabled(latencyMode.load(std::memory_order_acquire))
-        ? std::clamp(outputs+1, queue.baseLatency, queue.maxLatency) : queue.maxLatency;
     const uint32_t current = queue.latency.load(std::memory_order_acquire);
     if (wanted == current) return;
     const uint32_t applied = RaiseNativeLatency(owner, wanted);
@@ -2165,9 +2210,52 @@ void AdjustNativeLatency(const Owner& owner, FlipQueue& queue, uint32_t outputs)
             xess_mod::WriteLog("flip_queue_latency", "\"generation\":"+std::to_string(owner.generation)+
                 ",\"outputs\":"+std::to_string(outputs)+",\"wanted\":"+std::to_string(wanted)+
                 ",\"was\":"+std::to_string(current)+",\"applied\":"+std::to_string(applied)+
-                ",\"buffers\":"+std::to_string(queue.buffers.load())+",\"local_time\":\""+LocalClock()+"\"");
+                ",\"buffers\":"+std::to_string(queue.buffers.load())+",\"why\":\""+why+"\",\"local_time\":\""+
+                LocalClock()+"\"");
         }
         catch (...) {}
+}
+
+void AdjustNativeLatency(const Owner& owner, FlipQueue& queue, uint32_t outputs) noexcept
+{
+    if (queue.maxLatency <= queue.baseLatency) return; // not raised: XeFG's own
+    const uint32_t wanted = latency_pacing::Enabled(latencyMode.load(std::memory_order_acquire))
+        ? std::clamp(outputs+1, queue.baseLatency, queue.maxLatency) : queue.maxLatency;
+    ApplyNativeLatency(owner, queue, wanted, outputs, "batch");
+}
+
+// idlelatency.1 (V1.7.3): a Present from none of a batch's sites is a frame XeFG generated nothing for
+// (FlipBeforePresent's "frame_generation_off"). After kIdlePresents of them in a row the native chain goes back to
+// XeFG's own maximum frame latency, so the game's frames no longer queue up to a batch's limit while frame generation
+// is off; the next batch raises it again. Only the limit in effect changes here (never the capacity), and a refusal
+// changes nothing. Outside the gate lock (a DXGI call); XeFG presents one frame at a time.
+constexpr uint32_t kIdlePresents = 16;
+void RestoreIdleLatency(const Owners& owners, const Invocation& call) noexcept
+{
+    for (const auto& entry : owners)
+    {
+        auto& owner = *entry;
+        if (owner.presenter != uintptr_t(call.presenter)) continue;
+        if (!owner.Queued() || !owner.flipQueue || owner.retired.load(std::memory_order_acquire)
+            || owner.disabled.load(std::memory_order_acquire)) return;
+        auto& queue = *owner.queue;
+        const uint32_t current = queue.latency.load(std::memory_order_acquire);
+        if (current <= queue.baseLatency) { owner.idlePresents.store(0, std::memory_order_relaxed); return; }
+        if (owner.idlePresents.fetch_add(1, std::memory_order_relaxed)+1 < kIdlePresents) return;
+        owner.idlePresents.store(0, std::memory_order_relaxed);
+        const uint32_t applied = RaiseNativeLatency(owner, queue.baseLatency);
+        if (applied) queue.latency.store(applied, std::memory_order_release);
+        if (latencyLimitLogs.fetch_add(1, std::memory_order_relaxed) < 16)
+            try
+            {
+                xess_mod::WriteLog("flip_queue_latency", "\"generation\":"+std::to_string(owner.generation)+
+                    ",\"outputs\":1,\"wanted\":"+std::to_string(queue.baseLatency)+",\"was\":"+std::to_string(current)+
+                    ",\"applied\":"+std::to_string(applied)+",\"buffers\":"+std::to_string(queue.buffers.load())+
+                    ",\"why\":\"idle\",\"local_time\":\""+LocalClock()+"\"");
+            }
+            catch (...) {}
+        return;
+    }
 }
 
 // pacerfix.1: a game resize gives XeFG's native chain the game's buffer count back (NativeBuffersScope raised it only at
@@ -2489,7 +2577,11 @@ bool GateBeforePresent(Route& current, const Owners* owners, const Invocation& c
     const bool first = offset == kFirstReturn && call.generated;
     const bool extra = offset == kExtraReturn && call.generated;
     const bool real = offset == kRealReturn && !call.generated;
-    if (!first && !extra && !real) return false;
+    if (!first && !extra && !real)
+    {
+        if (owners) RestoreIdleLatency(*owners, call); // idlelatency.1
+        return false;
+    }
     if (!owners) return false;
     for (const auto& entry : *owners)
     {
@@ -2498,6 +2590,7 @@ bool GateBeforePresent(Route& current, const Owners* owners, const Invocation& c
         if (!owner.Queued() || !owner.flipQueue || owner.retired.load(std::memory_order_acquire)
             || owner.disabled.load(std::memory_order_acquire)) return false;
         auto& queue = *owner.queue;
+        if (first) owner.idlePresents.store(0, std::memory_order_relaxed);
         uint32_t outputs{}, index{}, smallChain{};
         const char* ungated{};
         const bool mode = GatedPresentMode(call);
@@ -2544,6 +2637,9 @@ bool GateBeforePresent(Route& current, const Owners* owners, const Invocation& c
         }
         if (ungated)
         {
+            // idlelatency.1: a batch the queue does not gate keeps the chain's whole capacity, as before the limit
+            // stopped being raised at the queue's start.
+            ApplyNativeLatency(owner, queue, queue.maxLatency, generated+1, "ungated");
             if (smallChain && !owner.smallChainLogged.exchange(true, std::memory_order_relaxed))
                 try
                 {
@@ -2568,17 +2664,18 @@ bool GateBeforePresent(Route& current, const Owners* owners, const Invocation& c
         if (first) AdjustNativeLatency(owner, queue, outputs); // latency.1, before this batch queues
         const auto now = NowNs();
         std::lock_guard lock(queue.mutex);
-        if (queue.exited || queue.stop.load(std::memory_order_acquire)) return false;
+        if (queue.exited || queue.stop.load(std::memory_order_acquire)
+            || queue.failed.load(std::memory_order_acquire)) return false;
         const uint64_t signaled = queue.signaled.load(std::memory_order_acquire);
         if (queue.issued > signaled && now-queue.progressNs.load(std::memory_order_relaxed) > kQueueStallNs)
         {
             // Watchdog: Waits pending with no progress (meter thread starved or gone): release them, stop gating.
+            queue.FailLocked({QueueOperation::eWatchdog, queue.issued.load()});
             ReleaseQueue(queue);
-            queue.failed.store(true, std::memory_order_release);
             try
             {
                 xess_mod::WriteLog("flip_queue_watchdog", "\"generation\":"+std::to_string(owner.generation)+
-                    ",\"released_gate\":"+std::to_string(queue.issued)+",\"signaled\":"+std::to_string(signaled)+
+                    ",\"released_gate\":"+std::to_string(queue.signaled.load())+",\"signaled\":"+std::to_string(signaled)+
                     ",\"local_time\":\""+LocalClock()+"\"");
             }
             catch (...) {}
@@ -2590,12 +2687,14 @@ bool GateBeforePresent(Route& current, const Owners* owners, const Invocation& c
         FlipQueue::Item reserved{};
         reserved.value = value;
         if (!queue.PushItem(reserved)) return false;
-        if (FAILED(owner.flipQueue->Signal(queue.ready.Get(), value))
-            || FAILED(owner.flipQueue->Wait(queue.gate.Get(), value)))
+        const auto failure = SubmitGate(value,
+            [&] { return owner.flipQueue->Signal(queue.ready.Get(), value); },
+            [&] { return owner.flipQueue->Wait(queue.gate.Get(), value); });
+        if (failure.operation != QueueOperation::eNone)
         {
             // A ready value alone holds nothing; a failed Wait queued nothing.
             --queue.itemCount;
-            queue.failed.store(true, std::memory_order_release);
+            queue.FailLocked(failure);
             return false;
         }
         // A sampled output's pass Signal right behind its gate Wait. Measurement only: a failure turns it off

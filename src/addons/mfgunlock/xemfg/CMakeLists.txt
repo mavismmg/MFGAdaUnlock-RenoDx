@@ -281,6 +281,29 @@ add_executable(xemfg_latency_pacing_tests "${CMAKE_SOURCE_DIR}/xemfg_latency_pac
 add_test(NAME xemfg_latency_pacing COMMAND xemfg_latency_pacing_tests)
 add_executable(xemfg_pacing_diag_tests "${CMAKE_SOURCE_DIR}/xemfg_pacing_diag_tests.cpp")
 add_test(NAME xemfg_pacing_diag COMMAND xemfg_pacing_diag_tests)
+# 1.13.1 (dashdogy v1.8.0): the wrapped command lists, the pipeline cache and the flip queue's failure record.
+add_executable(xemfg_wrapped_list_tests "${CMAKE_SOURCE_DIR}/xemfg_wrapped_list_tests.cpp")
+add_test(NAME xemfg_wrapped_list COMMAND xemfg_wrapped_list_tests)
+add_executable(xemfg_pipeline_blob_cache_tests "${CMAKE_SOURCE_DIR}/xemfg_pipeline_blob_cache_tests.cpp")
+target_link_libraries(xemfg_pipeline_blob_cache_tests PRIVATE bcrypt)
+foreach(case hits misses lifetime)
+  add_test(NAME xemfg_pipeline_blob_cache_${case} COMMAND xemfg_pipeline_blob_cache_tests ${case})
+endforeach()
+add_executable(xemfg_flip_queue_tests "${CMAKE_SOURCE_DIR}/xemfg_flip_queue_tests.cpp")
+foreach(case small failure pass lead margin evidence ahead ungated)
+  add_test(NAME xemfg_flip_queue_${case} COMMAND xemfg_flip_queue_tests ${case})
+endforeach()
+foreach(target xemfg_wrapped_list_tests xemfg_pipeline_blob_cache_tests xemfg_flip_queue_tests)
+  target_compile_definitions(${target} PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+endforeach()
+# 1.13.1: the decoders of the live Dynamic MFG ceiling and frame generation preset, on NVIDIA's files when this PC
+# has them (mapped, never run).
+add_executable(dlssg_live_decode_tests "${CMAKE_SOURCE_DIR}/dlssg_live_decode_tests.cpp"
+  vendor/third_party/minhook/src/hde/hde64.c)
+target_compile_definitions(dlssg_live_decode_tests PRIVATE NOMINMAX)
+file(GLOB DLSSG_LIVE_FILES "${CMAKE_SOURCE_DIR}/../build/runtime-*/vendor/sl.dlss_g.dll"
+  "${CMAKE_SOURCE_DIR}/../build/runtime-*/vendor/nvngx_dlssg.dll")
+add_test(NAME dlssg_live_decode COMMAND dlssg_live_decode_tests ${DLSSG_LIVE_FILES})
 add_executable(xemfg_hud_input_tests "${CMAKE_SOURCE_DIR}/xemfg_hud_input_tests.cpp")
 target_compile_definitions(xemfg_hud_input_tests PRIVATE NOMINMAX)
 add_test(NAME xemfg_hud_inputs COMMAND xemfg_hud_input_tests)

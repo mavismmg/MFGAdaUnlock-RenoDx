@@ -3,6 +3,8 @@
 #include "../adapter_discovery.h"
 #include "../sha256_util.h"
 #include "../overlay_native.h"
+#include "wrapped_list.h"
+#include "pipeline_blob_cache.h"
 #include <dxgi1_4.h>
 #include <intrin.h>
 #include <wrl/client.h>
@@ -186,12 +188,13 @@ std::atomic<bool> gActive{};
 IUnknown* gDeviceIdentity{};     // held reference; the route's kernels belong to this device
 ID3D12Device* gDevice{};
 uintptr_t gProviderBegin{}, gProviderEnd{};
-uintptr_t gWrapperBegin{}, gWrapperEnd{};   // the image of the wrapper the provider's device came through, if any
+wrapped::DeviceWrappers gWrappers;          // pinned during the successful walk to the installed device
 uintptr_t gRuntimeBegin{}, gRuntimeEnd{};   // the image of the runtime's device table (its D3D12Core.dll)
 UINT gIncrement{};
 std::atomic<uint64_t> gLaunches{}, gFallbacks{};
 std::atomic<uint32_t> gLayerCount{};
 std::array<std::atomic<bool>, std::size(kLayers)> gLayerSeen{};
+PipelineBlobCache gPipelineBlobs;
 
 void Log(const char* stage, const std::string& fields) noexcept
 {
@@ -205,6 +208,14 @@ std::array<std::atomic<uint8_t>, kSlots> gValues{};
 struct HeldLayer { ID3D12PipelineState* state; uint64_t token; uint8_t layer; };
 std::vector<HeldLayer> gHeld;
 thread_local uint64_t tPipelineToken{};
+// cudaheld.1 (issue 174): the token of the provider context opened last (PipelineScope), until that context's
+// pipelines are forgotten. XeFG builds a context's pipeline states on its own threads, where no scope is open, so
+// they were held under token 0 and never forgotten: 28 per context, and with the table full at 256 the tenth
+// context got 4 layers and the eleventh none. The provider creates its contexts one at a time under its device
+// lock, so an unscoped pipeline created while this is set belongs to this context. The XeFG output route opens no
+// scope; its pipelines keep token 0, as before.
+std::atomic<uint64_t> gLatestPipelineToken{};
+std::atomic<bool> gLayersFullLogged{};
 std::atomic<uint64_t> gNextPipelineToken{1};
 std::atomic<uint64_t> gPipelineGeneration{};
 std::atomic<uint32_t> gLayerMask{(1u << std::size(kLayers)) - 1};
@@ -248,13 +259,41 @@ bool Insert(void* key, uint8_t value) noexcept // under gMutex
     }
     return false;
 }
+// Drops the held pipeline states `drop` picks and rebuilds the lookup table from the rest; returns how many went.
+// Under gMutex. The generation is odd while the table is rebuilt, so a concurrent Lookup answers "not a layer".
+template <typename Drop> size_t DropHeld(Drop&& drop) noexcept
+{
+    std::array<ID3D12PipelineState*, kSlots/2> removed{};
+    size_t count{};
+    gPipelineGeneration.fetch_add(1, std::memory_order_acq_rel);
+    gAnyLayer.store(false, std::memory_order_release);
+    for (auto& key : gKeys) key.store(nullptr, std::memory_order_release);
+    auto out = gHeld.begin();
+    for (auto it = gHeld.begin(); it != gHeld.end(); ++it)
+        if (count < removed.size() && drop(*it)) removed[count++] = it->state;
+        else *out++ = *it;
+    gHeld.erase(out, gHeld.end());
+    for (const auto& held : gHeld) Insert(held.state, held.layer);
+    gLayerCount.store(uint32_t(gHeld.size()), std::memory_order_relaxed);
+    gAnyLayer.store(!gHeld.empty(), std::memory_order_release);
+    gPipelineGeneration.fetch_add(1, std::memory_order_release);
+    for (size_t i = 0; i < count; ++i) removed[i]->Release();
+    return count;
+}
+// A held pipeline state whose only reference is ours: its creator released it, so nothing can bind it again.
+bool OnlyWeHold(ID3D12PipelineState* state) noexcept
+{
+    state->AddRef();
+    return state->Release() == 1;
+}
 
 
 // ---- vtable patches ----------------------------------------------------------------------------------
 // Slots of the D3D12 ABI (d3d12.h). Device: CreateComputePipelineState, CreateCommandList,
 // ID3D12Device2::CreatePipelineState and ID3D12Device4::CreateCommandList1. Command list: the methods that carry
 // compute recording state.
-constexpr int kCreateComputePipelineState = 11, kCreateCommandList = 12, kCreatePipelineState = 47, kCreateCommandList1 = 51;
+constexpr int kCreateComputePipelineState = 11, kCreateCommandList = 12, kCreateRootSignature = 16,
+    kCreatePipelineState = 47, kCreateCommandList1 = 51;
 constexpr int kReset = 10, kDispatch = 14, kSetPipelineState = 25, kSetDescriptorHeaps = 28,
     kSetComputeRootSignature = 29, kSetComputeRootDescriptorTable = 31, kSetComputeRoot32BitConstant = 33,
     kSetComputeRoot32BitConstants = 35;
@@ -314,7 +353,8 @@ bool ApplyDevice(void** vtable, std::span<const Hook> hooks) noexcept
     }
     gDevicePatchCount.store(n + 1, std::memory_order_release);
     for (const auto& [slot, hook] : hooks)
-        if (!HookSlot(&vtable[slot], patch.original[slot], hook, true)) return false;
+        // Without root signature provenance the cache skips explicit roots.
+        if (!HookSlot(&vtable[slot], patch.original[slot], hook, true) && slot != kCreateRootSignature) return false;
     return true;
 }
 
@@ -619,14 +659,38 @@ bool RuntimeDevice(ID3D12Device* device, std::string& owner) noexcept
 // written and the provider's lists are not created through it. (Patching ReShade's device table and re-creating the
 // lists through it ends in a double free in ReShade's descriptor-heap bookkeeping during XeFG's initialization, and
 // every list it returns carries ReShade's table and is refused anyway.)
-bool ResolveNative(ID3D12Device* device, ComPtr<ID3D12Device>& native, std::string& owner, const char*& how) noexcept
+bool ProviderRange(HMODULE module, uintptr_t& begin, uintptr_t& end);
+bool ResolveNative(ID3D12Device* device, ComPtr<ID3D12Device>& native, std::string& owner, const char*& how,
+                   wrapped::DeviceWrappers* wrappers = nullptr) noexcept
 {
     how = "runtime";
     if (RuntimeDevice(device, owner)) { native = device; return true; }
     std::string ignored;
     ComPtr<ID3D12Device> candidate;
-    if (single_overlay::native::Unwrap(device, candidate) && candidate && RuntimeDevice(candidate.Get(), ignored))
-    { how = "unwrap"; native = std::move(candidate); return true; }
+    wrapped::DeviceWrappers chain;
+    bool valid = true;
+    const auto observe = [&](IUnknown* layer) noexcept {
+        if (!wrappers || !valid) return;
+        // WalkBases already pinned this interface. The table and the public
+        // unwrap call must belong to the same image to admit it as a caller.
+        auto** table = *reinterpret_cast<void***>(layer);
+        HMODULE image{};
+        wrapped::DeviceWrappers::Range range;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                reinterpret_cast<LPCWSTR>(table), &image) ||
+            !single_overlay::slots::ImageEntry(image, table[0]) || !ProviderRange(image, range.begin, range.end))
+        { valid = false; return; }
+        if (chain.Index(table) >= 0) return;
+        if (chain.count == chain.images.size()) { valid = false; return; }
+        chain.images[chain.count++] = range;
+    };
+    if (single_overlay::native::WalkBases(device, candidate, observe,
+            [](IUnknown*, ComPtr<ID3D12Device>&) noexcept { return false; }) &&
+        candidate && RuntimeDevice(candidate.Get(), ignored))
+    {
+        if (wrappers && valid) *wrappers = chain;
+        how = "unwrap"; native = std::move(candidate); return true;
+    }
     ComPtr<ID3D12Fence> fence;
     candidate.Reset();
     if (SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))
@@ -821,8 +885,7 @@ bool FromProvider(const void* address) noexcept
 }
 bool FromWrapper(const void* address) noexcept
 {
-    const auto at = reinterpret_cast<uintptr_t>(address);
-    return at >= gWrapperBegin && at < gWrapperEnd;
+    return gWrappers.Index(address) >= 0;
 }
 
 // A runtime device call the provider made. Directly (caller in its image), or through the wrapper of the device it
@@ -835,10 +898,7 @@ bool ProviderCall(const void* caller) noexcept
     if (!FromWrapper(caller)) return false;
     std::array<void*, 16> frames{};
     const USHORT count = RtlCaptureStackBackTrace(0, USHORT(frames.size()), frames.data(), nullptr);
-    size_t i = 0;
-    while (i < count && !FromWrapper(frames[i])) ++i;  // this module's frames, up to the wrapper's call
-    while (i < count && FromWrapper(frames[i])) ++i;   // the wrapper's frames
-    return i < count && FromProvider(frames[i]);
+    return gWrappers.ProviderCaller(caller, std::span<void* const>(frames.data(), count), FromProvider);
 }
 
 // Where a pipeline state call came from. A module that hooks pipeline creation between the provider and the wrapper
@@ -986,8 +1046,24 @@ void Recognize(ID3D12Device* device, const D3D12_COMPUTE_PIPELINE_STATE_DESC& de
             std::lock_guard lock(gMutex);
             if (!gActive.load(std::memory_order_relaxed)) return;
             if (Lookup(state.Get())) return;
-            if (gHeld.size() >= kSlots/2 || !Insert(state.Get(), uint8_t(i + 1))) return;
-            gHeld.push_back({state.Detach(), tPipelineToken, uint8_t(i + 1)});
+            if (gHeld.size() >= kSlots/2)
+            {
+                // cudaheld.1 (issue 174): a full table used to refuse every later pipeline without a word, and the
+                // route then ran those layers as plain dispatches. Reclaim the states their creators released.
+                const size_t reclaimed = DropHeld([](const HeldLayer& held) { return OnlyWeHold(held.state); });
+                if (gHeld.size() >= kSlots/2)
+                {
+                    if (!gLayersFullLogged.exchange(true))
+                        Log("cuda_layers_full", "\"held\":" + std::to_string(gHeld.size()) + ",\"reclaimed\":" +
+                            std::to_string(reclaimed));
+                    return;
+                }
+                Log("cuda_layers_reclaimed", "\"reclaimed\":" + std::to_string(reclaimed) + ",\"held\":" +
+                    std::to_string(gHeld.size()));
+            }
+            if (!Insert(state.Get(), uint8_t(i + 1))) return;
+            const uint64_t token = tPipelineToken ? tPipelineToken : gLatestPipelineToken.load(std::memory_order_acquire);
+            gHeld.push_back({state.Detach(), token, uint8_t(i + 1)});
             gAnyLayer.store(true, std::memory_order_release);
             gLayerCount.store(uint32_t(gHeld.size()), std::memory_order_relaxed);
             if (!gLayerSeen[i].exchange(true))
@@ -999,10 +1075,37 @@ void Recognize(ID3D12Device* device, const D3D12_COMPUTE_PIPELINE_STATE_DESC& de
     catch (...) {}
 }
 
+// Only cache the provider's calls on the route's held device. A downstream hook could change
+// the descriptor before the runtime sees it, so its call takes the original path.
+bool CacheCall(ID3D12Device* device, const void* original, const void* caller) noexcept
+{
+    const auto address = reinterpret_cast<uintptr_t>(original);
+    if (!gActive.load(std::memory_order_acquire) || address < gRuntimeBegin || address >= gRuntimeEnd || !ProviderCall(caller))
+        return false;
+    ComPtr<IUnknown> identity;
+    return SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&identity))) && identity.Get() == gDeviceIdentity;
+}
+
+using CreateRootFn = HRESULT (STDMETHODCALLTYPE*)(ID3D12Device*, UINT, const void*, SIZE_T, REFIID, void**);
+HRESULT STDMETHODCALLTYPE HookCreateRootSignature(ID3D12Device* self, UINT nodeMask, const void* bytes, SIZE_T size, REFIID iid, void** out)
+{
+    const void* caller = _ReturnAddress();
+    const auto original = DeviceOriginal<CreateRootFn>(self, kCreateRootSignature);
+    const HRESULT result = original(self, nodeMask, bytes, size, iid, out);
+    if (SUCCEEDED(result) && out && *out && iid == __uuidof(ID3D12RootSignature)
+        && CacheCall(self, reinterpret_cast<const void*>(original), caller))
+        RecordPipelineRootSignature(static_cast<ID3D12RootSignature*>(*out), nodeMask, bytes, size);
+    return result;
+}
+
 HRESULT STDMETHODCALLTYPE HookCreateComputePipelineState(ID3D12Device* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID iid, void** out)
 {
-    void* caller = _ReturnAddress();
-    const HRESULT result = DeviceOriginal<CreateComputeFn>(self, kCreateComputePipelineState)(self, desc, iid, out);
+    const void* caller = _ReturnAddress();
+    const auto original = DeviceOriginal<CreateComputeFn>(self, kCreateComputePipelineState);
+    const HRESULT result = CacheCall(self, reinterpret_cast<const void*>(original), caller)
+        ? gPipelineBlobs.CreateCompute(desc, iid, out, [&](const D3D12_COMPUTE_PIPELINE_STATE_DESC* input, void** output)
+            { return original(self, input, iid, output); })
+        : original(self, desc, iid, out);
     if (SUCCEEDED(result) && desc && out && *out && gActive.load(std::memory_order_acquire))
         Recognize(self, *desc, iid, *out, caller);
     return result;
@@ -1123,10 +1226,11 @@ bool PatchDevice(ID3D12Device* device, std::string& reason)
     // ID3D12Device2 adds CreatePipelineState (streams), ID3D12Device4 CreateCommandList1.
     const Hook hooks[] = {{kCreateComputePipelineState, reinterpret_cast<void*>(&HookCreateComputePipelineState)},
         {kCreateCommandList, reinterpret_cast<void*>(&HookCreateCommandList)},
+        {kCreateRootSignature, reinterpret_cast<void*>(&HookCreateRootSignature)},
         {kCreatePipelineState, reinterpret_cast<void*>(&HookCreatePipelineState)},
         {kCreateCommandList1, reinterpret_cast<void*>(&HookCreateCommandList1)}};
     for (const auto& [vtable, level] : vtables)
-        if (!ApplyDevice(vtable, std::span<const Hook>(hooks, level >= 4 ? 4 : level >= 2 ? 3 : 2)))
+        if (!ApplyDevice(vtable, std::span<const Hook>(hooks, level >= 4 ? 5 : level >= 2 ? 4 : 3)))
         { reason = "device_patch"; return false; }
     return true;
 }
@@ -1193,7 +1297,7 @@ bool Install(ID3D12Device* device, HMODULE providerModule, std::span<const unsig
         }
         if (state != State::NotAttempted) { reason = gReason; return false; }
         if (!device) { MarkUnavailable("no_device"); reason = gReason; return false; }
-        if (!ResolveNative(device, native, owner, how))
+        if (!ResolveNative(device, native, owner, how, &gWrappers))
         {
             Log("cuda_route_device", "\"owner\":\"" + owner + "\",\"native\":\"unresolved\"");
             MarkUnavailable("wrapped_device");
@@ -1202,13 +1306,20 @@ bool Install(ID3D12Device* device, HMODULE providerModule, std::span<const unsig
         }
         if (native.Get() != device)
         {
-            // The provider's runtime calls arrive from the wrapper's image (kept mapped: its device lives on).
-            HMODULE wrapper{};
-            if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                    static_cast<LPCWSTR>(*reinterpret_cast<void**>(device)), &wrapper)
-                || !ProviderRange(wrapper, gWrapperBegin, gWrapperEnd))
-            { MarkUnavailable("wrapper_image"); reason = gReason; return false; }
-            Log("cuda_route_device", "\"owner\":\"" + owner + "\",\"native\":\"" + how + "\"");
+            // A fence identifies only the native device. In that case retain the
+            // original single-wrapper rule. Never infer intermediate modules.
+            if (!gWrappers.count)
+            {
+                HMODULE wrapper{};
+                auto& outer = gWrappers.images[0];
+                if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                        static_cast<LPCWSTR>(*reinterpret_cast<void**>(device)), &wrapper)
+                    || !ProviderRange(wrapper, outer.begin, outer.end))
+                { MarkUnavailable("wrapper_image"); reason = gReason; return false; }
+                gWrappers.count = 1;
+            }
+            Log("cuda_route_device", "\"owner\":\"" + owner + "\",\"native\":\"" + how +
+                "\",\"wrappers\":" + std::to_string(gWrappers.count));
         }
         device = native.Get(); // from here on, the runtime's device
         // The runtime's image (kept mapped: the device lives on), whose class tables a list may keep.
@@ -1254,8 +1365,9 @@ bool Install(ID3D12Device* device, HMODULE providerModule, std::span<const unsig
             gKernels[i] = handle;
         }
         ComPtr<IUnknown> identity;
-        if (FAILED(device->QueryInterface(IID_PPV_ARGS(&identity)))) { MarkUnavailable("device_identity"); reason = gReason; return false; }
+        if (FAILED(device->QueryInterface(IID_PPV_ARGS(&identity))) || !identity) { MarkUnavailable("device_identity"); reason = gReason; return false; }
         gIncrement = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        if (!gIncrement) { MarkUnavailable("descriptor_increment"); reason = gReason; return false; }
         // The hooks check the device identity: it is published before they are installed.
         gDeviceIdentity = identity.Detach();
         gDevice = device;
@@ -1299,6 +1411,7 @@ void ForgetLayers() noexcept
     gLayerCount.store(0, std::memory_order_relaxed);
     // The provider's lists' own tables get their originals back and the lists are released.
     for (auto& table : gTables) Retire(table);
+    gPipelineBlobs.ContextRetired();
 }
 
 Status Snapshot() noexcept
@@ -1375,32 +1488,69 @@ bool CanRecord(ID3D12GraphicsCommandList* real, std::string& reason) noexcept
     }
     catch (...) { return false; }
 }
+ID3D12GraphicsCommandList* NativeList(ID3D12GraphicsCommandList* list) noexcept
+{
+    try
+    {
+        ComPtr<ID3D12GraphicsCommandList> native;
+        if (!list || !gActive.load(std::memory_order_acquire) ||
+            !wrapped::UnwrapList(list, reinterpret_cast<HMODULE>(gRuntimeBegin), native) ||
+            !native || native.Get() == list) return nullptr;
+        return native.Detach();
+    }
+    catch (...) { return nullptr; }
+}
+ID3D12DescriptorHeap* NativeHeap(ID3D12DescriptorHeap* heap) noexcept
+{
+    try
+    {
+        ComPtr<ID3D12DescriptorHeap> native;
+        ComPtr<IUnknown> owner;
+        if (!heap || !gActive.load(std::memory_order_acquire) ||
+            !single_overlay::native::Unwrap(heap, native) || !native ||
+            FAILED(native->GetDevice(IID_PPV_ARGS(&owner))) || !owner || owner.Get() != gDeviceIdentity)
+            return nullptr;
+        return native.Detach();
+    }
+    catch (...) { return nullptr; }
+}
+std::string ListOwner(ID3D12GraphicsCommandList* list) noexcept
+{
+    try { return list ? Where(*reinterpret_cast<void**>(list)) : std::string("null"); }
+    catch (...) { return {}; }
+}
 bool AdapterCapability(const LUID& luid, int& major, int& minor, std::string& name) noexcept
 {
     try { return Capability(luid, major, minor, name); } catch (...) { return false; }
 }
 uint64_t NewPipelineToken() noexcept { return gNextPipelineToken.fetch_add(1, std::memory_order_relaxed); }
-PipelineScope::PipelineScope(uint64_t token) noexcept : previous_(tPipelineToken) { tPipelineToken = token; }
+PipelineScope::PipelineScope(uint64_t token) noexcept : previous_(tPipelineToken)
+{
+    tPipelineToken = token;
+    // cudaheld.1: also for the threads XeFG creates this context's pipelines on. It stays set after the scope, since
+    // those threads may still be compiling, and is cleared when this context's pipelines are forgotten.
+    if (token) gLatestPipelineToken.store(token, std::memory_order_release);
+}
 PipelineScope::~PipelineScope() { tPipelineToken = previous_; }
 void ForgetPipelines(uint64_t token) noexcept
 {
     if (!token) return;
     std::lock_guard lock(gMutex);
-    gPipelineGeneration.fetch_add(1, std::memory_order_acq_rel);
-    gAnyLayer.store(false, std::memory_order_release);
-    for (auto& key : gKeys) key.store(nullptr, std::memory_order_release);
-    std::array<ID3D12PipelineState*, kSlots/2> removed{};
-    size_t count{};
-    auto out = gHeld.begin();
-    for (auto it = gHeld.begin(); it != gHeld.end(); ++it)
-        if (it->token == token) removed[count++] = it->state;
-        else *out++ = *it;
-    gHeld.erase(out, gHeld.end());
-    for (const auto& held : gHeld) Insert(held.state, held.layer);
-    gLayerCount.store(uint32_t(gHeld.size()), std::memory_order_relaxed);
-    gAnyLayer.store(!gHeld.empty(), std::memory_order_release);
-    gPipelineGeneration.fetch_add(1, std::memory_order_release);
-    for (size_t i = 0; i < count; ++i) removed[i]->Release();
+    // A later unscoped pipeline no longer belongs to this context (a newer context's token is left alone).
+    uint64_t latest = token;
+    gLatestPipelineToken.compare_exchange_strong(latest, 0, std::memory_order_acq_rel);
+    const size_t before = gHeld.size();
+    const size_t removed = DropHeld([token](const HeldLayer& held) { return held.token == token; });
+    // One line per context: "removed":0 with a nonzero "held" is issue 174's signature.
+    if (before)
+    {
+        try
+        {
+            Log("cuda_layers_forgotten", "\"removed\":" + std::to_string(removed) + ",\"held\":" +
+                std::to_string(gHeld.size()));
+        }
+        catch (...) {}
+    }
 }
 void ReportVulkan(State state, int major, int minor, uint32_t layers, const char* reason) noexcept
 {

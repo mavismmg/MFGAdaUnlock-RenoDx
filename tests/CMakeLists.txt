@@ -90,6 +90,16 @@ add_executable(live_switch_tests live_switch_tests.cpp)
 target_compile_definitions(live_switch_tests PRIVATE NOMINMAX)
 target_compile_features(live_switch_tests PRIVATE cxx_std_20)
 add_test(NAME live_switch COMMAND live_switch_tests)
+# 1.13.1: the frame generation preset changed while the game runs.
+add_executable(live_settings_tests live_settings_tests.cpp)
+target_compile_features(live_settings_tests PRIVATE cxx_std_20)
+add_test(NAME live_settings COMMAND live_settings_tests)
+# 1.13.1: the depth and motion view, drawn on Windows' software D3D12 device.
+add_executable(layer_view_tests layer_view_tests.cpp)
+target_compile_definitions(layer_view_tests PRIVATE NOMINMAX)
+target_compile_features(layer_view_tests PRIVATE cxx_std_20)
+target_link_libraries(layer_view_tests PRIVATE d3d12 dxgi dxguid)
+add_test(NAME layer_view COMMAND layer_view_tests)
 # 1.10.0 (dashdogy A1): NGX frame generation requirements failures.
 add_executable(ngx_requirements_tests ngx_requirements_tests.cpp)
 target_compile_features(ngx_requirements_tests PRIVATE cxx_std_20)

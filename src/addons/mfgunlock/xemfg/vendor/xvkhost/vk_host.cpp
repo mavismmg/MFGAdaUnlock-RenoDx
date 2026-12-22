@@ -378,6 +378,7 @@ std::unordered_map<VkSwapchainKHR, std::shared_ptr<FakeChain>> gFakes;
 std::unordered_map<VkSwapchainKHR, NativeChain> gNatives;
 std::atomic<uint64_t> gBasePresents{0};
 std::string gLastReason;
+std::string gDeviceRefusal;   // vkdeclined.1: why the game's last device was declined (gMutex)
 
 // The host's low-latency output (hosted::SetLatency), and the modes it asked for before PrepareDevice (their
 // device extensions are added there), one bit per MfgXeFGVkLatencyMode.
@@ -949,6 +950,14 @@ bool ReplacesFrameGeneration() noexcept
     return false;
 }
 
+std::string DeviceRefusal() noexcept
+{
+    try {
+        std::lock_guard lock(gMutex);
+        return gDeviceRefusal;
+    } catch (...) { return {}; }
+}
+
 // ---------------------------------------------------------------- readiness (xemfglive.1)
 namespace
 {
@@ -1135,6 +1144,17 @@ std::string Refuse(const char* reason)
     return reason;
 }
 
+// vkdeclined.1: how PrepareDevice ended for the game's device, so the provider's refusal can name it.
+DeviceEditPtr NoteDeviceResult(DeviceEditPtr edit) noexcept
+{
+    try {
+        const std::string why = edit ? std::string() : tLastRefusal.empty() ? std::string("device_refused") : tLastRefusal;
+        std::lock_guard lock(gMutex);
+        gDeviceRefusal = why;
+    } catch (...) {}
+    return edit;
+}
+
 struct HostedInstance
 {
     VkInstance instance = VK_NULL_HANDLE;
@@ -1149,15 +1169,16 @@ DeviceEditPtr PrepareDeviceImpl(VkPhysicalDevice physical, const VkDeviceCreateI
 DeviceEditPtr PrepareDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo* info) noexcept
 {
     if (!physical || !info) return nullptr;
+    tLastRefusal.clear();
     if (!gProvider.load() && xess_vulkan_provider::ShimInstalled()) SetProvider(true);
     // vkprov.1 + xemfglive.1: with the standalone switch off, a wanted provider gets its features-only edit (the only
     // edit it records its device from); otherwise a device is prepared while XeMFG could start live.
     if (!(gEnabled.load() || (!gProvider.load() && Prepared()))) {
         gDeviceWhileOff = true;
-        if (gProvider.load()) return PrepareDeviceImpl(physical, info, nullptr, true);
+        if (gProvider.load()) return NoteDeviceResult(PrepareDeviceImpl(physical, info, nullptr, true));
         return nullptr;
     }
-    return PrepareDeviceImpl(physical, info, nullptr);
+    return NoteDeviceResult(PrepareDeviceImpl(physical, info, nullptr));
 }
 
 bool RuntimeFilesFound() noexcept
@@ -1518,6 +1539,14 @@ bool DeviceCreatedImpl(DeviceEditPtr edit, VkDevice device, hosted::OriginalProc
 void DeviceDestroying(VkDevice device) noexcept
 {
     try {
+        // Provider devices never enter gDevices. Invalidate the record before the native
+        // handle can be reused. Do not take the provider's device lock under gProviderMutex.
+        bool recorded = false;
+        {
+            std::lock_guard lock(gProviderMutex);
+            recorded = gProviderDevices.erase(device) != 0;
+        }
+        if (recorded) xess_vulkan_provider::DeviceDestroying(device);
         std::shared_ptr<HostDevice> host;
         std::vector<std::shared_ptr<FakeChain>> chains;
         {

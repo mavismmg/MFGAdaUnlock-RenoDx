@@ -502,7 +502,10 @@ SwapChain::~SwapChain()
         }
     if (pool_) vk.vkDestroyCommandPool(device, pool_, nullptr);
     if (threadPool_) vk.vkDestroyCommandPool(device, threadPool_, nullptr);
-    if (timeline_) vk.vkDestroySemaphore(device, timeline_, nullptr);
+    if (timeline_) {
+        device_->RetireWaits(timeline_);
+        vk.vkDestroySemaphore(device, timeline_, nullptr);
+    }
     if (presentTimeline_) vk.vkDestroySemaphore(device, presentTimeline_, nullptr);
     if (latency_) CloseHandle(latency_);
     surface_.reset();
@@ -715,6 +718,7 @@ void SwapChain::PresentThread()
             if (vk.vkQueueSubmit2(slot->queue, 1, &submit, frame.fence) != VK_SUCCESS) {
                 device_->Fault("present thread submit");
             } else {
+                slot->submitted = signals[2].value;   // 1.13.1 (dashdogy v1.8.0): Progress() only prepares the value
                 VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
                 present.waitSemaphoreCount = 1;
                 present.pWaitSemaphores = &renderDone_[image];

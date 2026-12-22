@@ -9,6 +9,7 @@
 
 namespace mfgunlock::drsoverride {
 constexpr uint32_t kGetSettingId = 0x73bf8338;            // NvAPI_DRS_GetSetting
+constexpr uint32_t kGetGlobalProfileId = 0x617bff9f;      // NvAPI_DRS_GetCurrentGlobalProfile
 constexpr uint32_t kDynamicMaxFrameCount = 0x10562D0F;    // max generated frames, Dynamic
 constexpr uint32_t kDlssgMode = 0x10308298;
 constexpr uint32_t kDlssgMultiFrameCount = 0x104D6667;
@@ -56,14 +57,25 @@ struct Answer {
 // panel's frame generation preset (0 = the game's or driver's); sl_override:
 // the Streamline runtime selection's override (0 = untouched, 1 = on for Force
 // NVIDIA OTA, 2 = off for Prefer local).
+// driver_value: what the driver has for this game (its profile's, else the global one's; 0: nothing).
+// ceiling_live (1.13.1): with Auto the ceiling is answered too, with the driver's
+// value or 5 (no limit: the most sl.dlss_g generates), so its copy is marked as
+// set and a later choice can change it (addon_live_settings.inl).
 // The ceiling is answered whatever GetSetting returned (1.8.5, unchanged). The
 // preset and the override only over a setting that is there or missing (OK,
 // SETTING_NOT_FOUND): any other failure (no session, wrong profile) is left to the caller.
+constexpr uint32_t kNoCeiling = 5;
+constexpr uint32_t CeilingValue(uint32_t multiplier, uint32_t driver_value) {
+  if (multiplier != 0 && IsSelectable(multiplier)) return DrsValueFor(multiplier);
+  return driver_value != 0 && driver_value < kNoCeiling ? driver_value : kNoCeiling;
+}
 constexpr Answer Decide(uint32_t setting_id, int result, uint32_t multiplier, uint32_t fg_preset,
-                        uint32_t sl_override = 0) {
+                        uint32_t sl_override = 0, bool ceiling_live = false, uint32_t driver_value = 0) {
   const bool readable = result == kNvapiOk || result == kNvapiSettingNotFound;
   if (setting_id == kDynamicMaxFrameCount && multiplier != 0 && IsSelectable(multiplier))
     return {true, DrsValueFor(multiplier)};
+  if (setting_id == kDynamicMaxFrameCount && multiplier == 0 && ceiling_live && readable)
+    return {true, CeilingValue(0, driver_value)};
   if (setting_id == kFgPresetSelection && fg_preset != 0 && IsSelectableFgPreset(fg_preset) && readable)
     return {true, fg_preset};
   if (setting_id == kSlDlssOverride && (sl_override == 1 || sl_override == 2) && readable)

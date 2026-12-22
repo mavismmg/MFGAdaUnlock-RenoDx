@@ -60,9 +60,12 @@ inline bool PinBorrowedInterface(IUnknown* object,size_t last) noexcept {
 // NVIDIA, ReShade and Special K's public COM unwrapping contracts. No private
 // object offsets, no replacement of an application's interface, and bounded
 // cycle detection.
-template<class T,bool Borrowed=false> bool Unwrap(IUnknown* input, Microsoft::WRL::ComPtr<T>& output) noexcept {
+inline constexpr GUID kStreamlineBase = {0xadec44e2,0x61f0,0x45c3,{0xad,0x9f,0x1b,0x37,0x37,0x92,0x84,0xff}};
+// A consumer may record the pinned wrappers on a successful walk. A non-image
+// terminal is considered only for an AddRef'd public base, never the initial object.
+template<class T,bool Borrowed=false,class Wrapper,class Terminal>
+bool WalkBases(IUnknown* input, Microsoft::WRL::ComPtr<T>& output, Wrapper wrapper, Terminal terminal) noexcept {
     using Microsoft::WRL::ComPtr;
-    constexpr GUID baseGuid = {0xadec44e2,0x61f0,0x45c3,{0xad,0x9f,0x1b,0x37,0x37,0x92,0x84,0xff}};
     // ReShade 6.8.0 source/com_utils.hpp: IID_UnwrappedObject. The returned
     // original owns an AddRef, as with any successful QueryInterface call.
     constexpr GUID reshadeGuid = {0x7f2c9a11,0x3b4e,0x4d6a,{0x81,0x2f,0x5e,0x9c,0xd3,0x7a,0x1b,0x42}};
@@ -77,10 +80,11 @@ template<class T,bool Borrowed=false> bool Unwrap(IUnknown* input, Microsoft::WR
     std::array<ComPtr<IUnknown>, 4> visited;
     for (size_t i = 0; current && i < visited.size(); ++i) {
         const bool callable=Borrowed?PinBorrowedInterface(current.Get(),2):PinInterface(current.Get(),2);
-        if (!callable || FAILED(current.As(&visited[i]))) return false;
+        if (!callable) return i != 0 && terminal(current.Get(), output);
+        if (FAILED(current.As(&visited[i])) || !visited[i]) return false;
         for (size_t j = 0; j < i; ++j) if (visited[j].Get() == visited[i].Get()) return false;
         ComPtr<IUnknown> base;
-        HRESULT hr = current->QueryInterface(baseGuid, reinterpret_cast<void**>(base.GetAddressOf()));
+        HRESULT hr = current->QueryInterface(kStreamlineBase, reinterpret_cast<void**>(base.GetAddressOf()));
         for (const GUID& next : {reshadeGuid, specialKGuid}) {
             if (hr != E_NOINTERFACE) break;
             if (base) return false;
@@ -89,9 +93,14 @@ template<class T,bool Borrowed=false> bool Unwrap(IUnknown* input, Microsoft::WR
         if (hr == E_NOINTERFACE && base) return false;
         if (hr == E_NOINTERFACE) return SUCCEEDED(current.As(&output)) && output;
         if (hr != S_OK || !base) return false;
+        wrapper(current.Get());
         current = base;
     }
     return false;
+}
+template<class T,bool Borrowed=false> bool Unwrap(IUnknown* input, Microsoft::WRL::ComPtr<T>& output) noexcept {
+    return WalkBases<T,Borrowed>(input, output, [](IUnknown*) noexcept {},
+        [](IUnknown*, Microsoft::WRL::ComPtr<T>&) noexcept { return false; });
 }
 inline bool UnwrapProducerCommand(IUnknown* input,Microsoft::WRL::ComPtr<ID3D12CommandList>& output) noexcept {
     return Unwrap<ID3D12CommandList,true>(input,output);

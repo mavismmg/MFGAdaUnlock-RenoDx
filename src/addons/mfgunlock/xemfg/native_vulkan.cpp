@@ -1207,11 +1207,12 @@ void SetGameFrameGeneration(bool on) noexcept {
 // 1.10.0 (item 3): the host-module calls dashdogy's provider makes (upstream's xess_mod, here on the XMX path).
 namespace xess_mod {
 namespace { std::atomic<bool> gProviderPort{}; std::atomic<uint64_t> gProviderBatches{}, gProviderMissed{}; }
-HMODULE PrepareProvider(ID3D12Device*, std::string& reason) noexcept {
+HMODULE PrepareProvider(ID3D12Device*, HMODULE expected, std::string& reason, bool) noexcept {
   try {
     std::string why;
     const HMODULE fg=xess_vulkan::ProviderRuntime(why);
     if(!fg) { reason="runtime_"+why; return nullptr; }
+    if(fg!=expected) { reason="pair_changed"; return nullptr; }
     wchar_t path[MAX_PATH]{};
     if(!GetModuleFileNameW(fg,path,MAX_PATH)) { reason="runtime_path"; return nullptr; }
     const auto xell=std::filesystem::path(path).parent_path()/L"libxell.dll";

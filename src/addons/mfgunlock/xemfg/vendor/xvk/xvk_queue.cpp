@@ -71,7 +71,10 @@ Fence::~Fence()
 {
     Device* device = device_;
     const VkSemaphore semaphore = semaphore_;
-    if (semaphore) device->DeferDestroy([device, semaphore] { device->vk().vkDestroySemaphore(device->vkDevice(), semaphore, nullptr); });
+    if (semaphore) device->DeferDestroy([device, semaphore] {
+        device->RetireWaits(semaphore);
+        device->vk().vkDestroySemaphore(device->vkDevice(), semaphore, nullptr);
+    });
 }
 
 HRESULT Fence::Init(UINT64 initial)
@@ -90,16 +93,18 @@ HRESULT STDMETHODCALLTYPE Fence::QueryInterface(REFIID riid, void** out)
 UINT64 STDMETHODCALLTYPE Fence::GetCompletedValue()
 {
     uint64_t value = 0;
-    device_->vk().vkGetSemaphoreCounterValue(device_->vkDevice(), semaphore_, &value);
+    if (device_->vk().vkGetSemaphoreCounterValue(device_->vkDevice(), semaphore_, &value) != VK_SUCCESS) {
+        device_->Fault("fence counter");
+        return UINT64_MAX;
+    }
     return value;
 }
 
 HRESULT STDMETHODCALLTYPE Fence::SetEventOnCompletion(UINT64 value, HANDLE event)
 {
-    if (GetCompletedValue() >= value) {
-        if (event) SetEvent(event);
-        return S_OK;
-    }
+    const uint64_t completed = GetCompletedValue();
+    if (completed == UINT64_MAX && FAILED(device_->GetDeviceRemovedReason())) return DXGI_ERROR_DEVICE_REMOVED;
+    if (completed >= value) return !event || SetEvent(event) ? S_OK : E_FAIL;
     if (!event) {
         VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, 1, &semaphore_, &value};
         return device_->vk().vkWaitSemaphores(device_->vkDevice(), &wait, UINT64_MAX) == VK_SUCCESS ? S_OK : E_FAIL;
@@ -108,8 +113,7 @@ HRESULT STDMETHODCALLTYPE Fence::SetEventOnCompletion(UINT64 value, HANDLE event
         static std::atomic<int> logged{0};
         if (logged++ < 12) Log("SetEventOnCompletion: fence %p value %llu event %p", static_cast<void*>(this), value, event);
     }
-    device_->WaitAsync(semaphore_, value, event);
-    return S_OK;
+    return device_->WaitAsync(semaphore_, value, event) ? S_OK : E_FAIL;
 }
 
 HRESULT STDMETHODCALLTYPE Fence::Signal(UINT64 value)
@@ -177,7 +181,6 @@ HRESULT CommandQueue::Submit(const std::vector<VkCommandBuffer>& buffers, VkSema
     if (signal) signals.push_back({VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, signal, signalValue, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT});
     std::unique_lock lock(slot_->mutex);
     signals.push_back(device_->Progress(*slot_));
-    if (progress) *progress = signals.back().value;
     VkSubmitInfo2 submit{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
     submit.waitSemaphoreInfoCount = uint32_t(waits.size());
     submit.pWaitSemaphoreInfos = waits.data();
@@ -186,6 +189,10 @@ HRESULT CommandQueue::Submit(const std::vector<VkCommandBuffer>& buffers, VkSema
     submit.signalSemaphoreInfoCount = uint32_t(signals.size());
     submit.pSignalSemaphoreInfos = signals.data();
     const VkResult result = device_->vk().vkQueueSubmit2(slot_->queue, 1, &submit, fence);
+    if (result == VK_SUCCESS) {
+        slot_->submitted = signals.back().value;
+        if (progress) *progress = slot_->submitted;
+    }
     lock.unlock();
     device_->Collect();
     if (result != VK_SUCCESS) {

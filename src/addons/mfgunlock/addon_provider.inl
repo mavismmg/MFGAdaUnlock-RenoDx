@@ -198,8 +198,11 @@ using NgxReleaseFn = NVSDK_NGX_Result(NVSDK_CONV*)(NVSDK_NGX_Handle*);
 // each NVIDIA frame-generation evaluation makes (addon_framewarp.inl sets the observer).
 bool FrameWarpOrNrWanted() {
   return mfgunlock::framecount::internal::g_nr_wanted.load(std::memory_order_relaxed) ||
-         mfgunlock::framecount::internal::g_framewarp_wanted.load(std::memory_order_relaxed);
+         mfgunlock::framecount::internal::g_framewarp_wanted.load(std::memory_order_relaxed) ||
+         mfgunlock::layerview::Wanted();  // 1.13.1: the depth and motion view, once turned on
 }
+// 1.13.1 (addon_layer_view.inl): the inputs of frame generation's call, for the view.
+std::atomic<void (*)(ID3D12GraphicsCommandList*, const NVSDK_NGX_Parameter*)> g_layer_view_evaluate{nullptr};
 // Who needs the Evaluate and Release hooks. 1.13.1: RTX 20/30 too, to say whether NVIDIA's generator runs.
 bool CoreHooksWanted() {
   return XmxSkipsNvidiaFeature() || LiveSwitchWanted() || mfgunlock::slhost::Wanted() || FrameWarpOrNrWanted() ||
@@ -220,6 +223,7 @@ NVSDK_NGX_Result NVSDK_CONV HookedCoreEvaluate(ID3D12GraphicsCommandList* list, 
   const mfgunlock::hook::Nesting nest(t_evaluate_depth);
   const auto real = reinterpret_cast<NgxEvaluateFn>(mfgunlock::hook::Trampoline(g_core_evaluate_hook, nest.level));
   if (nest.level > 0) return real != nullptr ? real(list, handle, params, callback) : NVSDK_NGX_Result_Fail;
+  if (const auto view = g_layer_view_evaluate.load(std::memory_order_acquire)) view(list, params);  // 1.13.1
   mfgunlock::nr::upscaler::BeforeEvaluate(list, handle, params);  // 1.12.0 (DLSS 5): NR before frame generation
   if (handle == XmxHandle()) {
     const NVSDK_NGX_Result result = mfgunlock::xmx::EvaluateWithoutNvidia(list, params);

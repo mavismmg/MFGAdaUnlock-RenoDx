@@ -12,6 +12,7 @@
 #include "xess/xemfg_host_common.h"
 #include "xess/ngx_provider.h"
 #include "xess/ngx_provider_policy.h"
+#include "adapter_vendor_kmt.h"
 #include "optiscaler_host.h"
 #include "single_module.h"
 #include <nvsdk_ngx_vk.h>
@@ -49,12 +50,13 @@ constexpr VkImageLayout kGameLayout = VK_IMAGE_LAYOUT_GENERAL;   // prototype: t
     X(vkCmdDispatch) X(vkCreateSampler) X(vkDestroySampler) X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) \
     X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) X(vkCreateShaderModule) X(vkDestroyShaderModule)              \
     X(vkCreateComputePipelines) X(vkDestroyPipeline) X(vkCreateQueryPool) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp) \
-    X(vkGetQueryPoolResults)
+    X(vkGetQueryPoolResults) X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences)
 
 struct Device
 {
     std::mutex mutex;
     bool initialized = false;   // VulkanInit ran (and named a device)
+    bool retired = false;       // no later calls into the game's destroyed VkDevice
     bool ready = false;         // the xvk device, XeFG's entry points and the copy pipelines exist
     std::string reason = "not_initialized";
     VkInstance instance = VK_NULL_HANDLE;
@@ -113,7 +115,15 @@ struct Feature
     uint32_t lastIndex = 0;                   // the previous evaluation's DLSSG.MultiFrameIndex
     uint32_t batchCount = 0;
     bool batchReady = false;
-    bool cameraLogged = false, realFormatLogged = false;
+
+    void DiscardBatch() noexcept
+    {
+        havePrevious = batchReady = false;
+        generatedThrough = batchCount = lastIndex = 0;
+    }
+
+    bool cameraLogged = false, realSkippedLogged = false;
+    uint64_t invalidOutputs = 0, ignoredPlanes = 0, compositionChanges = 0;
     uint64_t batches = 0, failures = 0, evaluations = 0, realCopies = 0;
     std::string fault;
     // pluginprov.2: the batch's XeFG call, kept for its later evaluations, which each record their own output
@@ -142,14 +152,30 @@ DXGI_FORMAT ToDxgi(VkFormat format, bool& srgb)
     }
 }
 
-const NVSDK_NGX_Resource_VK* ImageParameter(NVSDK_NGX_Parameter* parameters, const char* name)
+const NVSDK_NGX_Resource_VK* ImageParameter(NVSDK_NGX_Parameter* parameters, const char* name,
+                                            bool* supplied = nullptr, bool depth = false)
 {
     void* value = nullptr;
+    if (supplied) *supplied = false;
     if (NVSDK_NGX_FAILED(parameters->Get(name, &value)) || !value) return nullptr;
+    if (supplied) *supplied = true;
     const auto* resource = static_cast<const NVSDK_NGX_Resource_VK*>(value);
-    if (resource->Type != NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW || !resource->Resource.ImageViewInfo.Image ||
-        !resource->Resource.ImageViewInfo.Width || !resource->Resource.ImageViewInfo.Height) return nullptr;
+    if (resource->Type != NVSDK_NGX_RESOURCE_VK_TYPE_VK_IMAGEVIEW) return nullptr;
+    const auto& view = resource->Resource.ImageViewInfo;
+    const auto& range = view.SubresourceRange;
+    if (!view.Image || !view.Width || !view.Height || !view.Format ||
+        (range.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT && !(depth && range.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT)) ||
+        !ngx_provider::FirstImageSlice(range.baseMipLevel, range.levelCount, range.baseArrayLayer, range.layerCount))
+        return nullptr;
     return resource;
+}
+
+ngx_provider::ColorImage ColorImageOf(const NVSDK_NGX_Resource_VK* resource)
+{
+    if (!resource) return {};
+    const auto& view = resource->Resource.ImageViewInfo;
+    bool srgb = false;
+    return {view.Image, view.Width, view.Height, ToDxgi(view.Format, srgb)};
 }
 
 template <class T> T Number(NVSDK_NGX_Parameter* parameters, const char* name, T fallback)
@@ -304,6 +330,26 @@ std::string TimingFields(Device& d)
     return text;
 }
 
+// vkstage.1 (V1.7.3): whether the game's device is lost, from a fresh fence (a wait of no time answers
+// VK_ERROR_DEVICE_LOST on a lost device, VK_TIMEOUT otherwise). World War Z (V1.7.2 rc.1, RTX 3080 Ti) lost its device
+// right after the provider's preparation: Streamline's next submit answered -4, and no line said at which step.
+// Logged for every stage that finds the device lost. Under gDevice.mutex.
+bool DeviceLost(Device& d, const char* stage)
+{
+    if (!d.device || !d.vkCreateFence || !d.vkDestroyFence || !d.vkWaitForFences) return false;
+    const VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence = VK_NULL_HANDLE;
+    VkResult result = d.vkCreateFence(d.device, &info, nullptr, &fence);
+    if (result == VK_SUCCESS && fence != VK_NULL_HANDLE)
+    {
+        result = d.vkWaitForFences(d.device, 1, &fence, VK_TRUE, 0);
+        d.vkDestroyFence(d.device, fence, nullptr);
+    }
+    if (result != VK_ERROR_DEVICE_LOST) return false;
+    Log("vk_provider_device_lost", std::string("\"stage\":\"") + stage + "\"");
+    return true;
+}
+
 // The xvk device, XeFG's internal entry points on the route's pair (unlocked, ported model) and the copy pipelines.
 // Under gDevice.mutex. ngxprov.1: a refusal is final for the device and, the game having one device, for the
 // process: it is noted for the shim's Refusal and MaxGeneratedFrames.
@@ -320,7 +366,15 @@ bool EnsureDevice(Device& d)
 bool PrepareDevice(Device& d)
 {
     xess_vulkan::ProviderDevice record;
-    if (!xess_vulkan::FindProviderDevice(d.device, record)) { d.reason = "device_not_prepared"; return false; }
+    if (!xess_vulkan::FindProviderDevice(d.device, record)) {
+        // vkdeclined.1: the layer's own refusal of the game's device says why ("intel_adapter", an API version, ...).
+        const std::string why = xess_vulkan::DeviceRefusal();
+        d.reason = why.empty() ? "device_not_prepared" : "device_not_prepared_" + why;
+        return false;
+    }
+    if (record.intelDevice && (d.physical != record.physical || d.instance != record.instance)) {
+        d.reason = "intel_recorded_owner"; return false;
+    }
     d.physical = record.physical;
     d.instance = record.instance;
     d.gipa = record.gipa;
@@ -332,9 +386,11 @@ bool PrepareDevice(Device& d)
     MFG_PROVIDER_FNS(MFG_LOAD)
 #undef MFG_LOAD
     if (!complete) { d.reason = "device_functions"; return false; }
+    // vkstage.1: the device's health before and after each step that creates objects on it.
+    if (DeviceLost(d, "before_preparation")) { d.reason = "device_lost_before_preparation"; return false; }
     std::string why;
     const HMODULE fg = xess_vulkan::ProviderRuntime(why);
-    if (!fg) { d.reason = "runtime_" + why; return false; }
+    if (!fg) { d.reason = ngx_provider::RuntimeReason(why); return false; }
     xvk::DeviceDesc desc;
     desc.instance = d.instance;
     desc.physicalDevice = d.physical;
@@ -345,11 +401,29 @@ bool PrepareDevice(Device& d)
     desc.recordedFamily = d.family;
     desc.tensorExtensions = record.tensorExtensions; desc.binaryImportSpec = record.binaryImportSpec; desc.imageViewHandleSpec = record.imageViewHandleSpec;
     if (FAILED(xvk::CreateDevice(desc, IID_PPV_ARGS(&d.d3d))) || !d.d3d) { d.reason = "xvk_device"; return false; }
-    if (!xess_mod::PrepareProvider(d.d3d.Get(), why)) { d.reason = "route_" + why; return false; }
-    xess_vulkan::InstallConfiguredTensorCores(d.d3d.Get());
+    if (DeviceLost(d, "xvk_device")) { d.reason = "device_lost_at_xvk_device"; return false; }
     if (!xefg_internal::Resolve(fg, d.api, why)) { d.reason = "xefg_" + why; return false; }
+    if (record.intelDevice) {
+        const auto* layer = xvk::Own<xvk::Device>(static_cast<ID3D12Device1*>(d.d3d.Get()));
+        const auto luid = d.d3d->GetAdapterLuid();
+        uint64_t packed = 0;
+        std::memcpy(&packed, &luid, sizeof(luid));
+        adapter_vendor_kmt::Ids ids{};
+        if (!adapter_vendor_kmt::Query(luid, ids) || ids.vendor != 0x8086 ||
+            !ngx_provider::SameIntelRecording(record.intelDevice, record.intelLuid, ids.device, packed,
+                layer->recorded(), layer->vkDevice() == d.device, layer->physical() == d.physical,
+                layer->queueFamily() == d.family, xvk::EmbeddedProgramCount(desc.programModule) != 0)) {
+            d.reason = "intel_recorded_device"; return false;
+        }
+    }
+    if (xess_mod::PrepareProvider(d.d3d.Get(), fg, why, record.intelDevice) != fg) {
+        d.reason = why.empty() ? "route_pair_changed" : "route_" + why; return false;
+    }
+    if (!record.intelDevice) xess_vulkan::InstallConfiguredTensorCores(d.d3d.Get());
+    if (DeviceLost(d, "tensor_cores")) { d.reason = "device_lost_at_tensor_cores"; return false; }
     if (!CreatePipelines(d)) { d.reason = "copy_pipelines"; return false; }
     PrepareTiming(d);
+    if (DeviceLost(d, "copy_pipelines")) { d.reason = "device_lost_at_copy_pipelines"; return false; }
     d.ready = true;
     d.reason.clear();
     Log("vk_provider_ready", "\"family\":" + std::to_string(d.family) + ",\"xefg\":\"" + d.api.family + "\",\"generated\":" +
@@ -383,8 +457,20 @@ struct Inputs
     const NVSDK_NGX_Resource_VK* ui = nullptr;
 };
 
-// The images of one feature: back buffer size and format, depth size (motion vectors are resampled to it). Destroys
-// and recreates XeFG's context when any of them changes. Inside the recording (XeFG creates and uploads at Init).
+// The auxiliary copies have the display extent, including after an input disappears and later comes back.
+// Keep an unused plane for its next appearance. XeFG's AUTO mode uses only the ones described for this batch.
+bool PreparePlane(ID3D12Device* d3d, ComPtr<ID3D12Resource>& plane, DXGI_FORMAT format, uint32_t width, uint32_t height)
+{
+    if (format == DXGI_FORMAT_UNKNOWN) return true;
+    if (plane) {
+        const auto desc = plane->GetDesc();
+        if (desc.Width == width && desc.Height == height && desc.Format == format) return true;
+    }
+    return SUCCEEDED(CreateTexture(d3d, width, height, format, plane));
+}
+
+// The context and mandatory copies follow back buffer size and format, depth direction and the resampled inputs.
+// Optional HUD-less/UI changes break temporal pairing without tearing down the XeFG context.
 bool EnsureFeature(Device& d, Feature& f, const Inputs& in, bool inverted)
 {
     bool srgb = false;
@@ -395,14 +481,21 @@ bool EnsureFeature(Device& d, Feature& f, const Inputs& in, bool inverted)
     const auto& motion = in.motion->Resource.ImageViewInfo;
     const DXGI_FORMAT motionFormat = (motion.Format == VK_FORMAT_R32G32_SFLOAT || motion.Format == VK_FORMAT_R32G32B32A32_SFLOAT)
                                          ? DXGI_FORMAT_R32G32_FLOAT : DXGI_FORMAT_R16G16_FLOAT;
-    DXGI_FORMAT hudlessFormat = DXGI_FORMAT_UNKNOWN, uiFormat = DXGI_FORMAT_UNKNOWN;
-    bool ignored = false;
-    if (in.hudless) hudlessFormat = ToDxgi(in.hudless->Resource.ImageViewInfo.Format, ignored);
-    if (in.ui) uiFormat = ToDxgi(in.ui->Resource.ImageViewInfo.Format, ignored);
+    const DXGI_FORMAT hudlessFormat = ColorImageOf(in.hudless).format;
+    const DXGI_FORMAT uiFormat = ColorImageOf(in.ui).format;
     const bool same = f.context && f.width == bb.Width && f.height == bb.Height && f.format == format && f.depthWidth == depth.Width &&
-                      f.depthHeight == depth.Height && f.motionFormat == motionFormat && f.hudlessFormat == hudlessFormat &&
-                      f.uiFormat == uiFormat && f.inverted == inverted;
-    if (same) return true;
+                      f.depthHeight == depth.Height && f.motionFormat == motionFormat && f.inverted == inverted;
+    if (same) {
+        if (f.hudlessFormat != hudlessFormat || f.uiFormat != uiFormat) {
+            f.havePrevious = false;
+            f.hudlessFormat = hudlessFormat;
+            f.uiFormat = uiFormat;
+            if (++f.compositionChanges <= 8 || f.compositionChanges % 600 == 0)
+                Log("vk_provider_composition", "\"hudless\":" + std::to_string(int(hudlessFormat)) +
+                    ",\"ui\":" + std::to_string(int(uiFormat)) + ",\"changes\":" + std::to_string(f.compositionChanges));
+        }
+        return true;
+    }
     if (f.context) {
         d.api.Destroy(f.context);
         f.context = nullptr;
@@ -422,10 +515,7 @@ bool EnsureFeature(Device& d, Feature& f, const Inputs& in, bool inverted)
         slot = {};
         if (FAILED(CreateTexture(d3d, f.width, f.height, format, slot.backbuffer)) ||
             FAILED(CreateTexture(d3d, f.depthWidth, f.depthHeight, DXGI_FORMAT_R32_FLOAT, slot.depth)) ||
-            FAILED(CreateTexture(d3d, f.depthWidth, f.depthHeight, motionFormat, slot.motion)) ||
-            (hudlessFormat && FAILED(CreateTexture(d3d, in.hudless->Resource.ImageViewInfo.Width, in.hudless->Resource.ImageViewInfo.Height,
-                                                   hudlessFormat, slot.hudless))) ||
-            (uiFormat && FAILED(CreateTexture(d3d, in.ui->Resource.ImageViewInfo.Width, in.ui->Resource.ImageViewInfo.Height, uiFormat, slot.ui))))
+            FAILED(CreateTexture(d3d, f.depthWidth, f.depthHeight, motionFormat, slot.motion)))
         { f.fault = "input_images"; return false; }
         slot.depthView = StorageView(slot.depth.Get(), VK_FORMAT_R32_SFLOAT);
         slot.motionView = StorageView(slot.motion.Get(), motionFormat == DXGI_FORMAT_R32G32_FLOAT ? VK_FORMAT_R32G32_SFLOAT : VK_FORMAT_R16G16_SFLOAT);
@@ -496,8 +586,9 @@ bool RecordOutputs(Device& d, Feature& f, VkCommandBuffer command, const ngx_pro
         { f.fault = "command_list"; return false; }
     } else if (FAILED(f.allocator->Reset()) || FAILED(f.list->Reset(f.allocator.Get(), nullptr))) { f.fault = "command_list_reset"; return false; }
     const int32_t result = d.api.Execute(f.context, f.list.Get(), f.exec);
-    f.list->Close();
+    const HRESULT closed = f.list->Close();
     FullBarrier(d, command);
+    if (FAILED(closed)) { f.fault = "command_list_close"; return false; }
     if (result != 0) { f.fault = "execute_" + std::to_string(result); return false; }
     f.generatedThrough = range.through;
     return true;
@@ -506,31 +597,42 @@ bool RecordOutputs(Device& d, Feature& f, VkCommandBuffer command, const ngx_pro
 // The batch's first evaluation: inputs into the current slot, XeFG's call for the batch, then the outputs `range` names
 // (ngx_provider::ExecuteRange). Inside the recording.
 bool GenerateBatch(Device& d, Feature& f, VkCommandBuffer command, NVSDK_NGX_Parameter* parameters, uint32_t count,
-                   const ngx_provider::OutputRange& range)
+                   const ngx_provider::OutputRange& range, const NVSDK_NGX_Resource_VK* backbuffer)
 {
     Inputs in;
-    in.backbuffer = ImageParameter(parameters, "DLSSG.Backbuffer");
-    in.depth = ImageParameter(parameters, "DLSSG.Depth");
+    in.backbuffer = backbuffer;
+    in.depth = ImageParameter(parameters, "DLSSG.Depth", nullptr, true);
     in.motion = ImageParameter(parameters, "DLSSG.MVecs");
-    in.hudless = ImageParameter(parameters, "DLSSG.HUDLess");
-    in.ui = ImageParameter(parameters, "DLSSG.UI");
-    if (!in.backbuffer || !in.depth || !in.motion) { f.fault = "inputs_missing"; return false; }
+    if (!in.backbuffer || !in.depth || !in.motion || !in.depth->Resource.ImageViewInfo.ImageView ||
+        !in.motion->Resource.ImageViewInfo.ImageView) { f.fault = "inputs_missing"; return false; }
+    const auto& bb = in.backbuffer->Resource.ImageViewInfo;
+    const auto optionalPlane = [&](const char* name) -> const NVSDK_NGX_Resource_VK* {
+        bool supplied = false;
+        const auto* plane = ImageParameter(parameters, name, &supplied);
+        const auto color = ColorImageOf(plane);
+        if (ngx_provider::DisplaySized(color, bb.Width, bb.Height)) return plane;
+        if (supplied && (++f.ignoredPlanes <= 8 || f.ignoredPlanes % 600 == 0))
+            Log("vk_provider_plane_skipped", "\"input\":\"" + std::string(name) + "\",\"size\":[" +
+                std::to_string(color.width) + "," + std::to_string(color.height) + "],\"display\":[" +
+                std::to_string(bb.Width) + "," + std::to_string(bb.Height) + "]");
+        return nullptr;
+    };
+    in.hudless = optionalPlane("DLSSG.HUDLess");
+    in.ui = optionalPlane("DLSSG.UI");
     const bool inverted = Number<int>(parameters, "DLSSG.DepthInverted", 0) != 0;
     if (!EnsureFeature(d, f, in, inverted)) return false;
     const bool reset = Number<int>(parameters, "DLSSG.Reset", 0) != 0;
     Slot& slot = f.slots[f.current];
-    // The frame's inputs.
+    if (!PreparePlane(d.d3d.Get(), slot.hudless, f.hudlessFormat, f.width, f.height) ||
+        !PreparePlane(d.d3d.Get(), slot.ui, f.uiFormat, f.width, f.height)) { f.fault = "composition_images"; return false; }
     FullBarrier(d, command);
-    const auto& bb = in.backbuffer->Resource.ImageViewInfo;
     CopyColor(d, command, bb.Image, xvk::ImageOf(slot.backbuffer.Get()), f.width, f.height);
     slot.hasHudless = in.hudless && slot.hudless;
     if (slot.hasHudless)
-        CopyColor(d, command, in.hudless->Resource.ImageViewInfo.Image, xvk::ImageOf(slot.hudless.Get()),
-                  std::min(in.hudless->Resource.ImageViewInfo.Width, f.width), std::min(in.hudless->Resource.ImageViewInfo.Height, f.height));
+        CopyColor(d, command, in.hudless->Resource.ImageViewInfo.Image, xvk::ImageOf(slot.hudless.Get()), f.width, f.height);
     slot.hasUi = in.ui && slot.ui;
     if (slot.hasUi)
-        CopyColor(d, command, in.ui->Resource.ImageViewInfo.Image, xvk::ImageOf(slot.ui.Get()),
-                  std::min(in.ui->Resource.ImageViewInfo.Width, f.width), std::min(in.ui->Resource.ImageViewInfo.Height, f.height));
+        CopyColor(d, command, in.ui->Resource.ImageViewInfo.Image, xvk::ImageOf(slot.ui.Get()), f.width, f.height);
     const auto& depth = in.depth->Resource.ImageViewInfo;
     const auto& motion = in.motion->Resource.ImageViewInfo;
     RecordSampledCopy(d, command, d.pipelines[0], depth.ImageView, slot.depthView, f.depthWidth, f.depthHeight, depth.Width, depth.Height);
@@ -590,14 +692,18 @@ int32_t VulkanInit(VkInstance instance, VkPhysicalDevice physical, VkDevice devi
 {
     try {
         std::lock_guard lock(gDevice.mutex);
-        if (gDevice.initialized && gDevice.device != device) return Ngx(NVSDK_NGX_Result_FAIL_PlatformError);   // one device
-        gDevice.initialized = device != VK_NULL_HANDLE;
+        if (gDevice.retired || (gDevice.initialized && (gDevice.device != device ||
+            (instance && gDevice.instance && instance != gDevice.instance) ||
+            (physical && gDevice.physical && physical != gDevice.physical))))
+            return Ngx(NVSDK_NGX_Result_FAIL_PlatformError);   // one device, including handle reuse
+        if (!device) return Ngx(NVSDK_NGX_Result_FAIL_InvalidParameter);
+        gDevice.initialized = true;
         gDevice.device = device;
-        gDevice.instance = instance;
-        gDevice.physical = physical;
+        if (instance) gDevice.instance = instance;
+        if (physical) gDevice.physical = physical;
         if (gDevice.reason == "not_initialized") gDevice.reason = "pending";
-        Log("vk_provider_init", std::string("\"device\":") + (device ? "true" : "false"));
-        return Ngx(device ? NVSDK_NGX_Result_Success : NVSDK_NGX_Result_FAIL_InvalidParameter);
+        Log("vk_provider_init", "\"device\":true");
+        return Ngx(NVSDK_NGX_Result_Success);
     } catch (...) {
         return Ngx(NVSDK_NGX_Result_Fail);
     }
@@ -611,7 +717,9 @@ int32_t VulkanCreateFeature(VkDevice device, VkCommandBuffer, NVSDK_NGX_Paramete
         std::lock_guard lock(gDevice.mutex);
         if (device && gDevice.device && device != gDevice.device) return Ngx(NVSDK_NGX_Result_FAIL_PlatformError);
         if (!EnsureDevice(gDevice)) {
-            Log("vk_provider_refused", "\"reason\":\"" + Escape(gDevice.reason) + "\"");
+            static ngx_provider::RefusalLog refused;
+            if (refused.Record(gDevice.reason))
+                Log("vk_provider_refused", "\"reason\":\"" + Escape(gDevice.reason) + "\",\"calls\":" + std::to_string(refused.calls));
             return Ngx(NVSDK_NGX_Result_FAIL_FeatureNotSupported);
         }
         *feature = new Feature();   // XeFG's context comes with the first evaluation, once the inputs are known
@@ -629,30 +737,59 @@ int32_t VulkanEvaluate(VkCommandBuffer command, void* handle, NVSDK_NGX_Paramete
         std::lock_guard lock(gDevice.mutex);
         Device& d = gDevice;
         if (!d.ready) return Ngx(NVSDK_NGX_Result_FAIL_NotInitialized);
-        const uint32_t count = std::clamp<uint32_t>(Number<unsigned int>(parameters, "DLSSG.MultiFrameCount", 1u), 1u, kMaxGenerated);
-        const uint32_t index = std::clamp<uint32_t>(Number<unsigned int>(parameters, "DLSSG.MultiFrameIndex", 1u), 1u, count);
-        const NVSDK_NGX_Resource_VK* output = ImageParameter(parameters, "DLSSG.OutputInterpolated");
-        if (!output) return Ngx(NVSDK_NGX_Result_FAIL_InvalidParameter);
-        const NVSDK_NGX_Resource_VK* real = ImageParameter(parameters, "DLSSG.OutputReal");
-        const NVSDK_NGX_Resource_VK* backbuffer = ImageParameter(parameters, "DLSSG.Backbuffer");
-        if (!xvk::BeginRecording(d.d3d.Get(), command)) return Ngx(NVSDK_NGX_Result_FAIL_PlatformError);
+        const bool interpolate = Number<int>(parameters, "DLSSG.EnableInterp", 1) != 0;
+        const uint32_t count = interpolate ? Number<unsigned int>(parameters, "DLSSG.MultiFrameCount", 1u) : 1u;
+        const uint32_t index = interpolate ? Number<unsigned int>(parameters, "DLSSG.MultiFrameIndex", 1u) : 1u;
+        bool hasReal = false;
+        const auto* output = ImageParameter(parameters, "DLSSG.OutputInterpolated");
+        const auto* real = ImageParameter(parameters, "DLSSG.OutputReal", &hasReal);
+        const auto* backbuffer = ImageParameter(parameters, "DLSSG.Backbuffer");
+        const auto source = ColorImageOf(backbuffer);
+        const auto target = ColorImageOf(output);
+        const auto realTarget = ColorImageOf(real);
+        if (!ngx_provider::ValidOutputIndex(index, count) ||
+            !ngx_provider::ValidOutputs(source, target, hasReal ? &realTarget : nullptr, interpolate)) {
+            f.DiscardBatch();
+            if (hasReal && !f.realSkippedLogged && (!source.image ||
+                !ngx_provider::FullColorCopy(realTarget, source.width, source.height, source.format) ||
+                (interpolate && realTarget.image == target.image))) {
+                f.realSkippedLogged = true;
+                Log("vk_provider_real_skipped", "\"backbuffer_format\":" + std::to_string(backbuffer ? int(backbuffer->Resource.ImageViewInfo.Format) : 0) +
+                    ",\"real_format\":" + std::to_string(real ? int(real->Resource.ImageViewInfo.Format) : 0));
+            }
+            if (++f.invalidOutputs <= 8 || f.invalidOutputs % 600 == 0)
+                Log("vk_provider_output_refused", "\"index\":" + std::to_string(index) + ",\"count\":" + std::to_string(count) +
+                    ",\"interpolate\":" + (interpolate ? "true" : "false") + ",\"backbuffer\":[" +
+                    std::to_string(source.width) + "," + std::to_string(source.height) + "," + std::to_string(int(source.format)) +
+                    "],\"output\":[" + std::to_string(target.width) + "," + std::to_string(target.height) + "," +
+                    std::to_string(int(target.format)) + "],\"real\":[" + std::to_string(realTarget.width) + "," +
+                    std::to_string(realTarget.height) + "," + std::to_string(int(realTarget.format)) + "]");
+            return Ngx(NVSDK_NGX_Result_FAIL_InvalidParameter);
+        }
+        if (!xvk::BeginRecording(d.d3d.Get(), command)) { f.DiscardBatch(); return Ngx(NVSDK_NGX_Result_FAIL_PlatformError); }
+        // Complete only a recording we actually started, before the device mutex is
+        // released even on exceptional exits. DeviceDestroying waits on that mutex.
+        struct Recording {
+            ID3D12Device* device;
+            ~Recording() { xvk::EndRecording(device); }
+        } recording{d.d3d.Get()};
         ++f.evaluations;
+        // vkstage.1: once the host has submitted this feature's first evaluations (XeFG's context, then a batch).
+        if (f.evaluations == 2 || f.evaluations == 8) DeviceLost(d, f.evaluations == 2 ? "after_first_evaluation" : "after_evaluations");
         Stamp(d, command, 0);
         // vkprov.3: batches start as ngx_provider::NewBatch says. pluginprov.2: DLSSG.EnableInterp 0 pauses generation
         // for this frame (a menu, a loading screen): no XeFG work, the next batch starts without a previous frame. Each
         // later evaluation of a batch records its own output.
-        const bool interpolate = Number<int>(parameters, "DLSSG.EnableInterp", 1) != 0;
         if (!interpolate) {
-            f.batchReady = false;
-            f.havePrevious = false;
-            f.generatedThrough = 0;
+            f.DiscardBatch();
             ++f.paused;
-        } else if (ngx_provider::NewBatch(index, f.lastIndex, count, f.batchCount, f.batches)) {
+        } else if (!f.batchReady || !ngx_provider::FullColorCopy(source, f.width, f.height, f.format) ||
+                   ngx_provider::NewBatch(index, f.lastIndex, count, f.batchCount, f.batches)) {
             f.batchCount = count;
             f.fault.clear();
             f.generatedThrough = 0;
             f.batchReady = GenerateBatch(d, f, command, parameters, count,
-                                         ngx_provider::ExecuteRange(true, index, count, ngx_provider::WholeBatch()));
+                                         ngx_provider::ExecuteRange(true, index, count, ngx_provider::WholeBatch()), backbuffer);
             ++f.batches;
             xess_mod::NoteProviderBatch(f.batchReady);
             if (!f.batchReady && ++f.failures <= 16)
@@ -674,52 +811,30 @@ int32_t VulkanEvaluate(VkCommandBuffer command, void* handle, NVSDK_NGX_Paramete
             }
         }
         f.lastIndex = index;
-        const bool copied = f.batchReady && index <= f.generatedThrough && index <= f.batchCount && f.outputs[index - 1];
+        const bool copied = f.batchReady && index <= f.generatedThrough && index <= f.batchCount && f.outputs[index - 1] &&
+                            ngx_provider::FullColorCopy(target, f.width, f.height, f.format);
+        const auto& bb = backbuffer->Resource.ImageViewInfo;
+        const auto& out = output->Resource.ImageViewInfo;
+        // A failed evaluation can still leave a queued present. Fill it with the real image and report the failure.
+        FullBarrier(d, command);
         if (copied) {
-            const auto& out = output->Resource.ImageViewInfo;
-            FullBarrier(d, command);
             VkImageCopy region{};
             region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            region.extent = {std::min(out.Width, f.width), std::min(out.Height, f.height), 1};
+            region.extent = {f.width, f.height, 1};
             d.vkCmdCopyImage(command, xvk::ImageOf(f.outputs[index - 1].Get()), VK_IMAGE_LAYOUT_GENERAL, out.Image, kGameLayout, 1, &region);
-            FullBarrier(d, command);
-        } else if (!interpolate && backbuffer && output->Resource.ImageViewInfo.Image != backbuffer->Resource.ImageViewInfo.Image &&
-                   output->Resource.ImageViewInfo.Format == backbuffer->Resource.ImageViewInfo.Format) {
-            // pluginprov.2: paused: the real frame takes the output's place, never its stale content.
-            const auto& source = backbuffer->Resource.ImageViewInfo;
-            const auto& target = output->Resource.ImageViewInfo;
-            FullBarrier(d, command);
-            VkImageCopy region{};
-            region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            region.extent = {std::min(source.Width, target.Width), std::min(source.Height, target.Height), 1};
-            d.vkCmdCopyImage(command, source.Image, kGameLayout, target.Image, kGameLayout, 1, &region);
-            FullBarrier(d, command);
+        } else {
+            f.DiscardBatch();
+            if (bb.Image != out.Image) CopyColor(d, command, bb.Image, out.Image, bb.Width, bb.Height);
         }
-        // vkprov.3: Streamline presents DLSSG.OutputReal as the real frame after the generated ones; left unwritten,
-        // the real frame on screen is a stale one.
-        if (real && backbuffer && real->Resource.ImageViewInfo.Image != backbuffer->Resource.ImageViewInfo.Image &&
-            real->Resource.ImageViewInfo.Format != backbuffer->Resource.ImageViewInfo.Format && !f.realFormatLogged) {
-            f.realFormatLogged = true;
-            Log("vk_provider_real_skipped", "\"backbuffer_format\":" + std::to_string(int(backbuffer->Resource.ImageViewInfo.Format)) +
-                ",\"real_format\":" + std::to_string(int(real->Resource.ImageViewInfo.Format)));
-        }
-        if (real && backbuffer && real->Resource.ImageViewInfo.Image != backbuffer->Resource.ImageViewInfo.Image &&
-            real->Resource.ImageViewInfo.Format == backbuffer->Resource.ImageViewInfo.Format) {
-            const auto& source = backbuffer->Resource.ImageViewInfo;
-            const auto& target = real->Resource.ImageViewInfo;
-            FullBarrier(d, command);
-            VkImageCopy region{};
-            region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            region.extent = {std::min(source.Width, target.Width), std::min(source.Height, target.Height), 1};
-            d.vkCmdCopyImage(command, source.Image, kGameLayout, target.Image, kGameLayout, 1, &region);
-            FullBarrier(d, command);
+        // Streamline presents OutputReal after the generated frames. A paused alias was already filled above.
+        if (real && realTarget.image != source.image && realTarget.image != target.image) {
+            CopyColor(d, command, bb.Image, real->Resource.ImageViewInfo.Image, bb.Width, bb.Height);
             ++f.realCopies;
         }
+        FullBarrier(d, command);
         Stamp(d, command, 2);
-        xvk::EndRecording(d.d3d.Get());
         return Ngx(copied || !interpolate ? NVSDK_NGX_Result_Success : NVSDK_NGX_Result_Fail);
     } catch (...) {
-        xvk::EndRecording(gDevice.d3d.Get());
         return Ngx(NVSDK_NGX_Result_Fail);
     }
 }
@@ -730,6 +845,7 @@ int32_t ReleaseFeature(void* handle)
     auto* f = static_cast<Feature*>(handle);
     try {
         std::lock_guard lock(gDevice.mutex);
+        if (gDevice.retired) return Ngx(NVSDK_NGX_Result_FAIL_NotInitialized);
         // xvk keeps the released images and XeFG's objects until the GPU has run the recordings that used them.
         if (f->context) gDevice.api.Destroy(f->context);
         f->context = nullptr;
@@ -740,11 +856,21 @@ int32_t ReleaseFeature(void* handle)
     }
 }
 
+void DeviceDestroying(VkDevice device) noexcept
+{
+    std::lock_guard lock(gDevice.mutex);
+    if (!device || device != gDevice.device) return;
+    // The provider supports one application device for the process. A late release
+    // must never destroy resources through pointers into a retired dispatch table.
+    gDevice.retired = true;
+    gDevice.initialized = gDevice.ready = false;
+}
+
 int32_t Shutdown()
 {
     try {
         std::lock_guard lock(gDevice.mutex);
-        if (gDevice.d3d) xvk::WaitRecordedIdle(gDevice.d3d.Get(), 2'000'000'000ull);
+        if (!gDevice.retired && gDevice.d3d) xvk::WaitRecordedIdle(gDevice.d3d.Get(), 2'000'000'000ull);
         return Ngx(NVSDK_NGX_Result_Success);
     } catch (...) {
         return Ngx(NVSDK_NGX_Result_Fail);

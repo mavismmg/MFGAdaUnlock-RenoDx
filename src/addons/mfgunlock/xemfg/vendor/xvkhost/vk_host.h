@@ -39,6 +39,9 @@ void SetStandaloneDynamic(bool enabled, uint32_t targetFps, int rounding, bool a
 void SetGameFrameGeneration(bool on) noexcept;
 // A chain presents through XeFG under XeMFG standalone (the game's DLSS-G is then held at Off).
 bool ReplacesFrameGeneration() noexcept;
+// vkdeclined.1: why the layer declined the game's last device ("subgroup_operations",
+// "swapchain_extension_VK_KHR_present_wait2", ...), empty when it did not.
+std::string DeviceRefusal() noexcept;
 // vkprov.1: the XeMFG DLSS-G provider is wanted (its shim sits in OptiScaler's custom DLSSG folder): instances and
 // devices created from now on get the layer's API version, extensions and features, never its queues.
 void SetProvider(bool on) noexcept;
@@ -51,6 +54,8 @@ struct ProviderDevice
     PFN_vkGetInstanceProcAddr gipa = nullptr;
     uint32_t family = 0;
     bool tensorExtensions = false; uint32_t binaryImportSpec = 0, imageViewHandleSpec = 0;
+    uint32_t intelDevice = 0;   // always 0 here: Intel adapters are recorded only under OptiScaler
+    uint64_t intelLuid = 0;
 };
 void InstallConfiguredTensorCores(ID3D12Device*) noexcept;
 bool FindProviderDevice(VkDevice device, ProviderDevice& out) noexcept;

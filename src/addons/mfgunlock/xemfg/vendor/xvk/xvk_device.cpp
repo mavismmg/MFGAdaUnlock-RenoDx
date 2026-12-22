@@ -320,10 +320,10 @@ void Device::InitializeResource(VkImage image, VkImageAspectFlags aspect, VkBuff
         if (vk_.vkAllocateCommandBuffers(device_, &allocate, &command) != VK_SUCCESS) { Fault("init command buffer"); return; }
     }
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT};
-    vk_.vkBeginCommandBuffer(command, &begin);
+    if (vk_.vkBeginCommandBuffer(command, &begin) != VK_SUCCESS) { Fault("init begin"); return; }
     RecordInitialization(vk_, command, image, aspect, buffer);
-    vk_.vkEndCommandBuffer(command);
-    const uint64_t value = ++initValue_;
+    if (vk_.vkEndCommandBuffer(command) != VK_SUCCESS) { Fault("init end"); return; }
+    const uint64_t value = initValue_ + 1;
     VkCommandBufferSubmitInfo commandInfo{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, nullptr, command};
     QueueSlot& slot = *slots_[0];
     std::lock_guard queueLock(slot.mutex);
@@ -335,6 +335,8 @@ void Device::InitializeResource(VkImage image, VkImageAspectFlags aspect, VkBuff
     submit.signalSemaphoreInfoCount = 2;
     submit.pSignalSemaphoreInfos = signals;
     if (vk_.vkQueueSubmit2(slot.queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS) { Fault("init submit"); return; }
+    slot.submitted = signals[1].value;
+    initValue_ = value;
     initBatches_.push_back({command, value});
 }
 
@@ -382,7 +384,7 @@ void Device::InitWait(VkSemaphore& semaphore, uint64_t& value)
     value = initValue_;
 }
 
-bool Device::WaitIdle(uint64_t timeoutNs)
+VkResult Device::WaitIdleResult(uint64_t timeoutNs)
 {
     if (recorded_) {
         const ULONGLONG deadline = GetTickCount64() + timeoutNs / 1000000;
@@ -390,9 +392,9 @@ bool Device::WaitIdle(uint64_t timeoutNs)
             PollRecordings();
             {
                 std::lock_guard lock(recordMutex_);
-                if (epochs_.empty()) return true;
+                if (epochs_.empty()) return VK_SUCCESS;
             }
-            if (GetTickCount64() >= deadline) return false;
+            if (GetTickCount64() >= deadline) return VK_TIMEOUT;
             Sleep(1);
         }
     }
@@ -406,7 +408,7 @@ bool Device::WaitIdle(uint64_t timeoutNs)
     VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, 0, uint32_t(semaphores.size()), semaphores.data(), values.data()};
     const VkResult result = vk_.vkWaitSemaphores(device_, &wait, timeoutNs);
     Collect();
-    return result == VK_SUCCESS;
+    return result;
 }
 
 void Device::Fault(const char* what)
@@ -491,9 +493,41 @@ void Device::PollRecordings()
     Collect();
 }
 
-void Device::WaitAsync(VkSemaphore semaphore, uint64_t value, HANDLE event)
+bool Device::WaitAsync(VkSemaphore semaphore, uint64_t value, HANDLE event)
 {
-    WaitAsync(semaphore, value, [event] { SetEvent(event); });
+    // The application may close and reuse its handle while our waiter is still waking up.
+    HANDLE copy = nullptr;
+    if (!DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS)) return false;
+    try {
+        std::shared_ptr<void> owned(copy, [](void* handle) { CloseHandle(handle); });
+        WaitAsync(semaphore, value, [owned] { SetEvent(owned.get()); });
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+// Remove a timeline before destroying it. Erasing only from waits_ misses a worker
+// already inside vkWaitSemaphores with a private snapshot. Wake that exact snapshot
+// and wait for the worker to leave it before the caller frees the semaphore.
+void Device::RetireWaits(VkSemaphore semaphore)
+{
+    std::unique_lock lock(waitMutex_);
+    const uint64_t epoch = waitEpoch_;
+    bool found = false;
+    uint64_t completed = 0;
+    bool valid = false;
+    for (auto it = waits_.begin(); it != waits_.end();) {
+        if (it->semaphore != semaphore) { ++it; continue; }
+        if (!found) valid = vk_.vkGetSemaphoreCounterValue(device_, semaphore, &completed) == VK_SUCCESS;
+        found = true;
+        if (valid && completed >= it->value) it->done();
+        it = waits_.erase(it);
+    }
+    if (!found || !(epoch & 1)) return;
+    VkSemaphoreSignalInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, nullptr, wakeSemaphore_, ++wakeValue_};
+    vk_.vkSignalSemaphore(device_, &signal);
+    waitChanged_.wait(lock, [&] { return waitEpoch_ != epoch; });
 }
 
 void Device::WaitAsync(VkSemaphore semaphore, uint64_t value, std::function<void()> done)
@@ -523,14 +557,20 @@ void Device::WaiterThread()
             for (const auto& w : waits_) { semaphores.push_back(w.semaphore); values.push_back(w.value); }
             semaphores.push_back(wakeSemaphore_);
             values.push_back(wakeValue_ + 1);
+            ++waitEpoch_;
         }
         VkSemaphoreWaitInfo wait{VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO, nullptr, VK_SEMAPHORE_WAIT_ANY_BIT, uint32_t(semaphores.size()),
                                  semaphores.data(), values.data()};
         if (vk_.vkWaitSemaphores(device_, &wait, 100'000'000ull) == VK_ERROR_DEVICE_LOST) Fault("vkWaitSemaphores: device lost");
         std::lock_guard lock(waitMutex_);
+        ++waitEpoch_;
+        waitChanged_.notify_all();
         for (auto it = waits_.begin(); it != waits_.end();) {
             uint64_t current = 0;
-            vk_.vkGetSemaphoreCounterValue(device_, it->semaphore, &current);
+            if (vk_.vkGetSemaphoreCounterValue(device_, it->semaphore, &current) != VK_SUCCESS) {
+                it = waits_.erase(it);
+                continue;
+            }
             LARGE_INTEGER now{}, frequency{};
             QueryPerformanceCounter(&now);
             QueryPerformanceFrequency(&frequency);

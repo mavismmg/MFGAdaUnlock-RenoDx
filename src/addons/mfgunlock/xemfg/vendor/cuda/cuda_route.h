@@ -57,6 +57,15 @@ struct ListState
 uint8_t LayerOf(ID3D12PipelineState*) noexcept;
 bool LaunchOn(ID3D12GraphicsCommandList*, const ListState&, UINT x, UINT y, UINT z) noexcept;
 bool CanRecord(ID3D12GraphicsCommandList*, std::string& reason) noexcept;
+// cudawrap.1: a host list another module wraps (ReShade, Special K, Streamline) answers GetDevice with the wrapper's
+// device, so CanRecord refuses it ("list_device") although it forwards every call to a list of the route's device.
+// NativeList: that runtime list, by the wrappers' public unwrapping interfaces (overlay_native.h); null when `list` is
+// no such wrapper or cannot be seen through. NativeHeap: the runtime's heap behind `heap` (ReShade with add-on support
+// wraps descriptor heaps too), `heap` itself when it is not wrapped; null when it cannot be seen through. Both return a
+// reference the caller releases. ListOwner: where a list's table lies ("image.dll+0xRVA protect"), for a refusal's log.
+ID3D12GraphicsCommandList* NativeList(ID3D12GraphicsCommandList* list) noexcept;
+ID3D12DescriptorHeap* NativeHeap(ID3D12DescriptorHeap* heap) noexcept;
+std::string ListOwner(ID3D12GraphicsCommandList* list) noexcept;
 bool AdapterCapability(const LUID&, int& major, int& minor, std::string& name) noexcept;
 void SetLayerMask(uint32_t mask) noexcept;
 bool LayerEnabled(uint8_t layerId) noexcept;

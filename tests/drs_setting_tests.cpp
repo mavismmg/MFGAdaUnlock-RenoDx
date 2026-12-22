@@ -43,6 +43,16 @@ int main() {
   CHECK(!Decide(kDynamicMaxFrameCount, kNvapiOk, 7, 0).answer);  // not selectable
   CHECK(!Decide(kDynamicMaxFrameCount, kNvapiOk, 0, 2).answer);  // the preset does not touch the ceiling
 
+  // 1.13.1, the live ceiling: Auto answers too, with the driver's value or 5 (no limit); a failed read stays.
+  CHECK(Decide(kDynamicMaxFrameCount, kNvapiSettingNotFound, 0, 0, 0, true, 0).value == 5);
+  CHECK(Decide(kDynamicMaxFrameCount, kNvapiOk, 0, 0, 0, true, 2).value == 2);
+  CHECK(Decide(kDynamicMaxFrameCount, kNvapiSettingNotFound, 0, 0, 0, true, 2).value == 2);  // the global profile's
+  CHECK(Decide(kDynamicMaxFrameCount, kNvapiOk, 0, 0, 0, true, 0).value == 5);
+  CHECK(Decide(kDynamicMaxFrameCount, kNvapiOk, 4, 0, 0, true, 2).value == 3);
+  CHECK(!Decide(kDynamicMaxFrameCount, -1, 0, 0, 0, true, 2).answer);
+  CHECK(!Decide(kFgPresetSelection, kNvapiOk, 0, 0, 0, true, 2).answer);
+  CHECK(CeilingValue(0, 9) == 5 && CeilingValue(6, 2) == 5 && CeilingValue(2, 0) == 1);
+
   // The frame generation preset: only its own setting, only over OK or SETTING_NOT_FOUND.
   for (uint32_t preset = 1; preset <= 3; ++preset) {
     const Answer ok = Decide(kFgPresetSelection, kNvapiOk, 0, preset);

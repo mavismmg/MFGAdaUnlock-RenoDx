@@ -713,7 +713,8 @@ public:
     void InitWait(VkSemaphore& semaphore, uint64_t& value);
     void Fault(const char* what);   // device-removed style failure
     // Waits (bounded) until every queue finished the work submitted so far; false on timeout or device loss.
-    bool WaitIdle(uint64_t timeoutNs);
+    VkResult WaitIdleResult(uint64_t timeoutNs);
+    bool WaitIdle(uint64_t timeoutNs) { return WaitIdleResult(timeoutNs) == VK_SUCCESS; }
     // Runs `destroy` once every queue has finished the work submitted before this call.
     void DeferDestroy(std::function<void()> destroy);
     void Collect();
@@ -725,13 +726,15 @@ public:
     void EndRecording();
     // Marks recordings the GPU has run as finished on the progress timeline (their events are set), then collects.
     void PollRecordings();
-    // Adds this queue's progress signal to a submission (caller holds slot.mutex).
+    // Prepare the next signal. Publish its value to slot.submitted only after a successful
+    // vkQueueSubmit2, while still holding slot.mutex. A rejected batch cannot signal anything.
     VkSemaphoreSubmitInfo Progress(QueueSlot& slot)
     {
-        return {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, slot.timeline, ++slot.submitted, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
+        return {VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, nullptr, slot.timeline, slot.submitted + 1, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
     }
     // Fence waits that signal Win32 events.
-    void WaitAsync(VkSemaphore semaphore, uint64_t value, HANDLE event);
+    bool WaitAsync(VkSemaphore semaphore, uint64_t value, HANDLE event);
+    void RetireWaits(VkSemaphore semaphore);
     void WaitAsync(VkSemaphore semaphore, uint64_t value, std::function<void()> done);
     PFN_vkGetInstanceProcAddr gipa() const { return gipa_; }
     VkInstance instance() const { return instance_; }
@@ -836,6 +839,7 @@ private:
     std::condition_variable waitChanged_;
     struct PendingWait { VkSemaphore semaphore; uint64_t value; std::function<void()> done; int64_t since = 0; bool reported = false; };
     std::vector<PendingWait> waits_;
+    uint64_t waitEpoch_ = 0;   // odd while the worker has a snapshot outside waitMutex_
     VkSemaphore wakeSemaphore_ = VK_NULL_HANDLE;
     uint64_t wakeValue_ = 0;
     bool stopping_ = false;

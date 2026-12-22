@@ -124,11 +124,17 @@
       // once the provider is loaded the read may already have happened unseen: a change needs a restart.
       const bool provider_loaded =
           mfgunlock::framecount::g_dlssg_version_seen.load(std::memory_order_acquire);
-      const bool restart = selected != startup && (read != UINT32_MAX || provider_loaded);
+      // 1.13.1: with the live change, only when it could not be made (addon_live_settings.inl).
+      const bool restart = selected != startup &&
+                           (drs::g_ceiling_live.load(std::memory_order_relaxed)
+                                ? mfgunlock::livesettings::g_preset_needs_restart.load(std::memory_order_acquire)
+                                : read != UINT32_MAX || provider_loaded);
       // The summary describes this session; the restart note, a change for the next one.
       std::string summary;
       if (selected != 0 && drs::g_install_failed.load(std::memory_order_acquire))
         summary = T(Str::kDlssgPresetUnavailable_n116);
+      else if (selected != startup && !restart)
+        summary = T(Str::kDlssgPresetPending_n115);
       else if (read == UINT32_MAX)
         summary = selected != 0 && !restart ? T(Str::kDlssgPresetPending_n115) : T(Str::kDlssgPresetProvider_n111);
       else if (startup != 0 && read == startup)
@@ -443,3 +449,5 @@
     ImGui::EndDisabled();
   }
   }
+
+  if (page == UiPage::Quality) layerviewdrive::DrawSection();  // 1.13.1

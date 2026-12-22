@@ -2,6 +2,7 @@
 // ngxprov.1: the XeMFG Nvngx replacement provider's API-free decisions (xess/ngx_provider.cpp,
 // xess/vulkan/vk_provider.cpp, xess/d3d12_provider.cpp). Header only, so tests/xemfg_standalone checks them on the CPU.
 #include <dxgiformat.h>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cwctype>
@@ -13,6 +14,50 @@ namespace ngx_provider
 {
 // Generated frames per real frame: 6x.
 constexpr uint32_t kMaxGenerated = 5;
+
+inline std::string RuntimeReason(const std::string& reason)
+{
+    if (reason.empty()) return "runtime_not_ready";
+    return reason.starts_with("runtime_") ? reason : "runtime_" + reason;
+}
+
+// The plugin resolver can run under the loader lock. Publish just the first result of
+// each kind for the worker. The worker never waits for a writer and the text is immutable.
+class ExportProbe
+{
+    std::atomic_flag claimed_ = ATOMIC_FLAG_INIT;
+    std::atomic<bool> pending_{false};
+    char text_[96]{};
+
+public:
+    void Record(const char* reason) noexcept
+    {
+        if (claimed_.test_and_set(std::memory_order_relaxed)) return;
+        for (size_t i = 0; reason && i + 1 < sizeof(text_) && reason[i]; ++i) text_[i] = reason[i];
+        pending_.store(true, std::memory_order_release);
+    }
+
+    const char* Take() noexcept
+    {
+        if (!pending_.load(std::memory_order_acquire)) return nullptr;
+        return pending_.exchange(false, std::memory_order_acquire) ? text_ : nullptr;
+    }
+};
+
+// Some hosts repeat CreateFeature every frame even after a permanent refusal.
+// Call under the device mutex. Preserve changes immediately and a periodic total.
+struct RefusalLog
+{
+    std::string last;
+    uint64_t calls = 0;
+    bool Record(const std::string& reason)
+    {
+        ++calls;
+        if (calls != 1 && last == reason && calls % 600 != 0) return false;
+        last = reason;
+        return true;
+    }
+};
 
 // DLSS-G asks for a real frame's generated frames in turn, DLSSG.MultiFrameIndex 1..count, one evaluation each. A batch
 // starts at index 1; an index that doesn't follow the previous one, or a new count, also starts one, so a skipped first
@@ -28,6 +73,44 @@ inline bool SameName(std::wstring_view a, std::wstring_view b) noexcept
     for (size_t i = 0; i < a.size(); ++i)
         if (std::towlower(a[i]) != std::towlower(b[i])) return false;
     return true;
+}
+
+// A different device interface may reuse a prepared model only on the same single-node adapter.
+// This never permits sharing a live feature or its resources between devices.
+struct ProviderAdapter
+{
+    uint64_t luid{};
+    uint32_t nodes{};
+
+    constexpr bool Accepts(ProviderAdapter next, bool samePair) const noexcept
+    {
+        return samePair && luid && luid == next.luid && nodes == 1 && next.nodes == 1;
+    }
+};
+
+// Device removal with driver graphics exceptions was reported on the D3D12 replacement provider
+// in Miles Morales. Prefer the existing shader path for that adapter in auto mode. The breadcrumbs
+// do not identify a specific CUDA kernel. The adapter IDs come from the kernel for the device LUID.
+inline bool PreferDxil(std::wstring_view executable, uint32_t vendor, uint32_t device, bool forcedOn) noexcept
+{
+    return !forcedOn && vendor == 0x10DE && device == 0x2208 && SameName(executable, L"MilesMorales.exe");
+}
+
+// Intel's public swap-chain API chooses its own native driver path. Only the internal
+// generator recording into an existing Vulkan command buffer can use the portable model.
+// A kernel query of the Vulkan physical device's LUID is compulsory for this route.
+constexpr bool RecordedIntel(bool featuresOnly, bool optiScaler, bool validLuid, uint32_t nodeMask,
+    uint32_t kernelVendor, uint32_t kernelDevice) noexcept
+{
+    return featuresOnly && optiScaler && validLuid && nodeMask == 1 &&
+        kernelVendor == 0x8086 && kernelDevice && kernelDevice < 0xffff;
+}
+
+constexpr bool SameIntelRecording(uint32_t expectedDevice, uint64_t expectedLuid, uint32_t device,
+    uint64_t luid, bool recorded, bool sameDevice, bool samePhysical, bool sameFamily, bool programs) noexcept
+{
+    return expectedDevice && expectedDevice == device && expectedLuid && expectedLuid == luid &&
+        recorded && sameDevice && samePhysical && sameFamily && programs;
 }
 
 inline bool IsDll(std::wstring_view name) noexcept
@@ -79,6 +162,46 @@ inline bool SameColorGroup(DXGI_FORMAT a, DXGI_FORMAT b) noexcept
 {
     const DXGI_FORMAT group = ColorFormat(a);
     return group != DXGI_FORMAT_UNKNOWN && group == ColorFormat(b);
+}
+
+// XeFG copies complete display images. A smaller top-left overlap would leave pixels from an older frame.
+struct ColorImage
+{
+    const void* image = nullptr;
+    uint64_t width = 0;
+    uint32_t height = 0;
+    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+};
+
+inline bool DisplaySized(const ColorImage& plane, uint64_t width, uint32_t height) noexcept
+{
+    return plane.image && width && height && plane.width == width && plane.height == height &&
+           ColorFormat(plane.format) != DXGI_FORMAT_UNKNOWN;
+}
+
+inline bool FullColorCopy(const ColorImage& target, uint64_t width, uint32_t height, DXGI_FORMAT format) noexcept
+{
+    return DisplaySized(target, width, height) && SameColorGroup(target.format, format);
+}
+
+// The optional real target can be the back buffer itself. During a pause all outputs may name the same image.
+// A generated frame must never replace the real one. A supplied but unusable real target is not an absent target.
+inline bool ValidOutputs(const ColorImage& source, const ColorImage& output, const ColorImage* real, bool interpolate) noexcept
+{
+    if (!source.image || !FullColorCopy(output, source.width, source.height, source.format)) return false;
+    if (real && !FullColorCopy(*real, source.width, source.height, source.format)) return false;
+    return !interpolate || (output.image != source.image && (!real || output.image != real->image));
+}
+
+// Vulkan color copies use mip 0 of layer 0. The NGX descriptor can expose all remaining mips or layers.
+inline bool FirstImageSlice(uint32_t baseMip, uint32_t levels, uint32_t baseLayer, uint32_t layers) noexcept
+{
+    return !baseMip && levels && !baseLayer && (layers == 1 || layers == UINT32_MAX);
+}
+
+inline bool ValidOutputIndex(uint32_t index, uint32_t count) noexcept
+{
+    return count && count <= kMaxGenerated && index && index <= count;
 }
 
 // Depth-stencil formats: copied whole (CopyResource), into a texture of the same format that allows depth-stencil.

@@ -171,7 +171,11 @@ public:
     void SetBufferFraction(double fraction) noexcept { fraction_ = fraction >= 0.0 && fraction <= 1.0 ? fraction : 0.5; }
     int64_t Interval() const noexcept { return effective_; }
     int64_t Target() const noexcept { return target_; }
+    // Signed phase at the start of a batch (legacy latency_ms), possibly negative
+    // after a hitch. The estimated first flip uses the actual release rule below.
     int64_t Latency() const noexcept { return latency_; }
+    bool HasSlotSample() const noexcept { return hasSlotSample_; }
+    int64_t FirstFlipDelay() const noexcept { return firstFlipDelay_; } // -1 without a valid hand-over
     uint64_t LateFirsts() const noexcept { return lateFirsts_; }
     uint64_t Hitches() const noexcept { return hitches_; }
     uint64_t Coupled() const noexcept { return coupled_; }
@@ -205,6 +209,8 @@ public:
         if (first)
         {
             result.batchStart = true;
+            latency_ = 0;
+            hasSlotSample_ = false;
             const bool evidence = gameWaitNs >= 0;
             const int64_t delta = submit-lastSubmit_;
             // A live count change (Dynamic MFG) keeps the batch period: the per-output interval is rescaled, so the
@@ -296,6 +302,7 @@ public:
                 if (slot && submit > 0 && effective_ > 0)
                 {
                     latency_ = slot-submit;
+                    hasSlotSample_ = submit <= ready;
                     double error = double(latency_-target_)/batch;
                     error = error > 1.0 ? 1.0 : error < -1.0 ? -1.0 : error;
                     double correction = kPhaseGain*error;
@@ -352,6 +359,7 @@ public:
         }
         // pacerfix.1: the flip, not the signal: an output not held is signalled at readiness and flips pass_ later.
         released_ = true; last_ = result.held ? release : release+pass_; lastHold_ = release-ready;
+        if (first) firstFlipDelay_ = submit > 0 && submit <= ready && last_ >= submit ? last_-submit : -1;
         result.ns = release; result.interval = effective_; result.latency = latency_; result.target = target_;
         return result;
     }
@@ -396,6 +404,8 @@ private:
     uint32_t sinceLong_{kHitchSpacing+1};
     // The last output's hold (release - ready, >= 0), batches at the floor, and the two counters.
     int64_t lastHold_{};
+    int64_t firstFlipDelay_{-1};
+    bool hasSlotSample_{};
     uint32_t floorRun_{};
     uint64_t deepRefused_{}, floorResets_{};
     bool released_{}, unmetered_{}, firstReady_{};
@@ -450,6 +460,23 @@ private:
     uint64_t samples_{};
     int64_t median_{};
 };
+
+// The automatic raise is optional. The pixel payload alone can consume more than
+// the local budget left before XeFG even asks for its internal working heaps.
+// Unknown dimensions, layout or budget are not evidence of memory pressure.
+constexpr uint64_t BufferPayload(uint32_t width, uint32_t height, uint32_t bytes, uint32_t buffers) noexcept
+{
+    if (!width || !height || width > 16384 || height > 16384 || (bytes != 4 && bytes != 8)
+        || buffers < 2 || buffers > 16) return 0;
+    return uint64_t(width)*height*bytes*buffers;
+}
+
+constexpr bool SkipBufferRaise(bool automatic, uint32_t original, uint32_t wanted, uint64_t payload,
+    uint64_t budget, uint64_t usage) noexcept
+{
+    return automatic && original >= 2 && wanted > original && payload && budget
+        && (usage >= budget || payload > budget-usage);
+}
 
 // pacerfix.1: the gated Presents XeFG's native swap chain can hold: its maximum frame latency once raised to buffers - 1,
 // which StartQueue does when the chain has more than baseLatency + 1 back buffers (NativeBuffersScope); otherwise XeFG's

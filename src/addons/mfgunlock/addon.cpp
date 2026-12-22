@@ -150,6 +150,12 @@
 #include "preada_admission.hpp"
 #include "swapchain_format_guard.hpp"
 #include "drs_override.hpp"
+#include "live_settings.hpp"  // 1.13.1
+#include "layer_view.hpp"     // 1.13.1
+#if defined(MFGUNLOCK_NATIVE_XEMFG)
+#include "xemfg/vendor/dlssg/dynamic_max_live.h"
+#include "xemfg/vendor/dlssg/preset_reader.h"
+#endif
 #include "drs_report.hpp"
 #include "advanced_settings.hpp"
 #include "streamline_log.hpp"
@@ -711,6 +717,9 @@ void RestoreParameterVTable() {
 #include "./addon_provider.inl"
 
 #include "./addon_live_switch.inl"  // 1.12.2 (item 3)
+#if defined(MFGUNLOCK_NATIVE_XEMFG)
+#include "./addon_live_settings.inl"  // 1.13.1
+#endif
 
 #include "./addon_streamline.inl"
 
@@ -1110,6 +1119,7 @@ using mfgunlock::i18n::T;
 #include "./perf_overlay.inl"  // 1.11.0 (O); before the panel, which draws its settings
 #include "./addon_dlss5.inl"   // 1.12.0 (DLSS 5); before the panel, which draws its page
 #include "./addon_framewarp.inl"  // 1.13.0 (Frame Warp); before the panel, which draws its section
+#include "./addon_layer_view.inl"  // 1.13.1; before the panel, which draws its section
 namespace panelwin { inline void DrawSettings(); }  // 1.12.2: the General page draws its section
 #include "./standalone_card.inl"  // 1.12.2 (item 4, stage 3): the Diagnostics page draws it
 #include "./addon_overlay.inl"
@@ -1409,6 +1419,9 @@ void LoadConfig() {
   if (!safe_mode && reshade::get_config_value(nullptr, kConfigSection, "DynamicMaxMultiplier", value) &&
       value >= 0 && mfgunlock::drsoverride::IsSelectable(static_cast<uint32_t>(value)))
     mfgunlock::drsoverride::g_max_multiplier.store(static_cast<uint32_t>(value), std::memory_order_relaxed);
+#if defined(MFGUNLOCK_NATIVE_XEMFG)
+  mfgunlock::drsoverride::g_ceiling_live.store(!safe_mode, std::memory_order_relaxed);  // 1.13.1
+#endif
   if (reshade::get_config_value(nullptr, kConfigSection, "DynamicTargetFPS", value)) {
     if (value < 0 || value > 1000) value = 0;
     mfgunlock::framecount::g_dynamic_target_fps.store(
@@ -1823,6 +1836,11 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       // 1.12.2 (item 3): the live switch's steps, from the game's slSetConstants (addon_live_switch.inl).
       if (mfgunlock::liveswitch::SettingOn())
         mfgunlock::framecount::internal::g_live_switch_step.store(&LiveSwitchStep, std::memory_order_release);
+#if defined(MFGUNLOCK_NATIVE_XEMFG)
+      // 1.13.1: the same steps, plus the Dynamic MFG ceiling and the frame generation preset.
+      if (!mfgunlock::support::g_safe_mode.load(std::memory_order_relaxed))
+        mfgunlock::framecount::internal::g_live_switch_step.store(&LiveSettingsStep, std::memory_order_release);
+#endif
       // 1.10.0 (dashdogy A3): Off once NVIDIA's runtime keeps refusing on RTX 20/30.
       mfgunlock::framecount::internal::g_hold_off.store(&mfgunlock::xmx::preada::HoldOff, std::memory_order_release);
       // 1.8.5: RTX 20/30 with XMX. Streamline keeps or drops sl.dlss_g inside
@@ -1882,6 +1900,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       panelwin::Register();  // 1.12.2 (item 4, stage 1)
       dlss5::Register();    // 1.12.0 (DLSS 5)
       framewarp::Register();  // 1.13.0 (Frame Warp); after DLSS 5, so it warps NR's frame
+      layerviewdrive::Register();  // 1.13.1; after both, so it is the last over the game's frame
       reshade::register_event<reshade::addon_event::finish_present>(OnFinishPresent);
       break;
     }
@@ -1910,6 +1929,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       perfosd::Unregister();
       panelwin::Unregister();
       dlss5::Unregister();
+      layerviewdrive::Unregister();  // 1.13.1
       framewarp::Unregister();
       reshade::unregister_event<reshade::addon_event::init_command_queue>(OnInitCommandQueue);
       reshade::unregister_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);
