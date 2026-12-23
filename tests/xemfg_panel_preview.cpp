@@ -116,6 +116,7 @@ int wmain(int argc,wchar_t** argv) {
       const ImWchar* ranges=lang==mfgunlock::i18n::Language::kJapanese?io.Fonts->GetGlyphRangesJapanese():
           lang==mfgunlock::i18n::Language::kKorean?io.Fonts->GetGlyphRangesKorean():
           lang==mfgunlock::i18n::Language::kChineseSimplified?io.Fonts->GetGlyphRangesChineseFull():
+          mfgunlock::i18n::IsCyrillic(lang)?io.Fonts->GetGlyphRangesCyrillic():
           io.Fonts->GetGlyphRangesDefault();
       io.Fonts->AddFontFromFileTTF(font_file,font.SizePixels,&font,ranges);
     } else {

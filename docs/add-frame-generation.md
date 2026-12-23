@@ -67,7 +67,7 @@ XeMFG DLSS-G when it is selected.
   port and restart, so MFG Unlock's own Streamline can start. When another frame
   generation mod is loaded (OptiScaler, dlssg-to-fsr3, DLSS Enabler, Uniscaler),
   the General page names it.
-- Since 1.13.1 the game's FSR or XeSS works in the place of its DLSS, in Direct3D 12.
+- Since 2.0.0 the game's FSR or XeSS works in the place of its DLSS, in Direct3D 12.
 - Direct3D 12 and Vulkan. Vulkan needs ReShade installed as the Vulkan layer;
   `[DLSSG] HostVulkan=0` turns off the Vulkan route alone.
 - **HUD fix** (on by default, Direct3D 12 only): the addon gives DLSS frame
@@ -101,7 +101,7 @@ XeMFG DLSS-G when it is selected.
 
 ### Games without DLSS
 
-Since 1.13.1, experimental. Direct3D 11, Direct3D 12 and Vulkan games, 64-bit, with no DLSS at all, and Direct3D 11 games
+Since 2.0.0, experimental. Direct3D 11, Direct3D 12 and Vulkan games, 64-bit, with no DLSS at all, and Direct3D 11 games
 whose DLSS has no frame generation (the addon reads what the game gives its own DLSS, which keeps running).
 It works with NVIDIA's generator, XeMFG DLSS-G and XeMFG (CUDA). The code that
 finds the data comes from [dashdogy's MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker).
@@ -126,6 +126,8 @@ DLSS, with NVIDIA's generator and XeMFG DLSS-G only (XeMFG CUDA adds frame gener
   renders at the screen's resolution. **DLSS mode** asks for a smaller internal
   resolution in games made with Unity and Unreal Engine, by FromSoftware, and in Fallout 4. **Performance** is the default.
   A Direct3D 12 game in full screen at a lower resolution is upscaled to the screen's.
+- FSR 1 enlarges the finished picture and takes no depth or motion, so DLSS cannot take its place: frame generation runs,
+  DLSS stays off and the panel says why. Turn FSR 1 off in the game to use DLAA.
 - **DLSS in this game** turns it off while playing. Without `sl.dlss.dll` and
   `nvngx_dlss.dll` in the folder, frame generation runs and DLSS does not.
 

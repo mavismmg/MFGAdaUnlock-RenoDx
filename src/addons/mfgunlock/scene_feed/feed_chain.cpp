@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// 1.13.1: the swap chains of the scene feed's DLSS-G route.
+// 2.0.0: the swap chains of the scene feed's DLSS-G route.
 //
 // The game's swap chain creation is taken over in ReShade's own factory class, as sl_host.hpp does: the game's chain is
 // Streamline's (created on ReShade's factory, so ReShade presents every frame, generated ones included), and the game

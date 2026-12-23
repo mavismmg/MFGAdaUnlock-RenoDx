@@ -1355,3 +1355,4 @@
 /* kDiagRuntime_u46 */ "游戏加载的内容",
 /* kDiagMfg_u47 */ "帧生成读数",
 /* kDiagPatches_u48 */ "已应用的补丁",
+/* kFeedSpatial_u49 */ "游戏自行放大画面（FSR 1 或低于 100% 的渲染比例），因此 DLSS 无法运行。请在游戏中将其关闭以使用 DLAA。",

@@ -454,7 +454,7 @@ inline float SizedTextWidth(float design_px, const char* text) {
   return ImGui::CalcTextSize(text).x * ui::TextPx(design_px) / ImGui::GetFontSize();
 }
 
-// 1.13.1: the panel's size in the footer, always at hand: the usual ones, the chosen one marked. The slider in
+// 2.0.0: the panel's size in the footer, always at hand: the usual ones, the chosen one marked. The slider in
 // General > floating panel takes any other. Returns its right edge.
 inline float FooterScale(float left, float center_y, float right) {
   using ui::Px;
@@ -608,7 +608,7 @@ inline bool DrawWindow(reshade::api::effect_runtime* runtime, reshade::api::reso
     ImGui::SetNextWindowSize(size, ImGuiCond_Always);
     ImGui::SetNextWindowPos(ImVec2(display.x * .5f, display.y * .5f), ImGuiCond_Always, ImVec2(.5f, .5f));
   }
-  // 1.13.1: another panel size: the window grows or shrinks with its text, about its center and inside the screen.
+  // 2.0.0: another panel size: the window grows or shrinks with its text, about its center and inside the screen.
   static float em = 0.f;
   static ImVec2 last_pos, last_size;
   if (em > 0.f && em != ui::FloatingEm() && last_size.x > 0.f) {
@@ -727,7 +727,7 @@ inline bool DrawWindow(reshade::api::effect_runtime* runtime, reshade::api::reso
     ImGui::PopStyleColor();
 
     // Footer, 40 px: the language and the panel's size at the left; the keys at the right, 12 px, where they fit
-    // (1.13.1: the header already has the name and the version).
+    // (2.0.0: the header already has the name and the version).
     {
       const float top = max.y - footer;
       draw->AddLine(ImVec2(min.x, top), ImVec2(max.x, top), ImGui::GetColorU32(ui::Glass(1.f, .10f)));
@@ -1093,6 +1093,8 @@ inline const wchar_t* LocaleFor(mfgunlock::i18n::Language language) {
     case mfgunlock::i18n::Language::kKorean: return L"ko-KR";
     case mfgunlock::i18n::Language::kChineseSimplified: return L"zh-CN";
     case mfgunlock::i18n::Language::kRussian: return L"ru-RU";
+    case mfgunlock::i18n::Language::kUkrainian: return L"uk-UA";
+    case mfgunlock::i18n::Language::kFrench: return L"fr-FR";
     default: return L"en-US";
   }
 }

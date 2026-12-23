@@ -35,7 +35,7 @@ PATCHES = [
     ("source/dll_main.cpp",
      "g_target_executable_path.parent_path() / L\"ReShade.ini\"",
      "g_target_executable_path.parent_path() / L\"MFGUnlock-Core.ini\""),
-    # 1.13.1: the start before keeps its log, as MFGUnlock-Core.log.prev: the next start erased what told of a crash.
+    # 2.0.0: the start before keeps its log, as MFGUnlock-Core.log.prev: the next start erased what told of a crash.
     # It fails, and nothing is lost, while another process of the game writes the log.
     ("source/dll_main.cpp",
      "\t\t\t\tif (!reshade::log::open_log_file(log_path, ec))\n\t\t\t\t{",

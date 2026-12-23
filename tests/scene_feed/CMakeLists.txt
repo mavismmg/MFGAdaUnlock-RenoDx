@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# 1.13.1: the tests of src/addons/mfgunlock/scene_feed/vendor, from MFG-Unlocker (dashdogy, MIT) with it: the decisions
+# 2.0.0: the tests of src/addons/mfgunlock/scene_feed/vendor, from MFG-Unlocker (dashdogy, MIT) with it: the decisions
 # on the CPU, and the observers, the composer, the layer view and the DirectX 11 bridge on WARP. Built on its own:
 #   cmake -S tests/scene_feed -B build/scene-feed-tests [-DXEMFG_FXC=<x64 fxc.exe>] [-DNGX_INCLUDE=<ngx-sdk/include>]
 cmake_minimum_required(VERSION 3.24)
@@ -33,7 +33,7 @@ foreach(test live_policy d3d12_bindings driver_cache engine_fingerprint game_inp
   add_test(NAME scenefeed-${test} COMMAND ${test}_tests)
 endforeach()
 target_sources(fromsoft_screen_tests PRIVATE "${NATIVE}/scene_feed/fromsoft_screen.cpp")
-# 1.13.1: XeMFG's Dynamic count on Vulkan ("At least" returns from 3x to 2x under V-Sync).
+# 2.0.0: XeMFG's Dynamic count on Vulkan ("At least" returns from 3x to 2x under V-Sync).
 add_executable(xemfg_dynamic_count_tests xemfg_dynamic_count_tests.cpp)
 target_compile_features(xemfg_dynamic_count_tests PRIVATE cxx_std_20)
 target_include_directories(xemfg_dynamic_count_tests PRIVATE "${FEED}/../xemfg/vendor/xvkhost")

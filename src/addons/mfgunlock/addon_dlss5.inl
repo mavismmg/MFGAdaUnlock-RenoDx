@@ -996,7 +996,7 @@ inline void DrawLooks() {
   ui::Setting("##dlss5_look_save", T(Str::kDlss5LookName_n75), T(Str::kDlss5LookPresetDesc_n72), [&] {
     const float button = ImGui::CalcTextSize(T(Str::kDlss5SaveLook_n73)).x + ImGui::CalcTextSize(T(Str::kDlss5DeleteLook_n74)).x +
                          ImGui::GetStyle().FramePadding.x * 4.f + ImGui::GetStyle().ItemSpacing.x * 2.f;
-    ImGui::SetNextItemWidth((std::max)(80.f, ImGui::GetContentRegionAvail().x - button));
+    ImGui::SetNextItemWidth((std::max)(ImGui::GetFontSize() * 4.f, ImGui::GetContentRegionAvail().x - button));
     ImGui::InputTextWithHint("##dlss5_look_name", current.c_str(), name_buffer, sizeof(name_buffer));
     ImGui::SameLine();
     const std::string typed = name_buffer;
@@ -1014,7 +1014,7 @@ inline void DrawLooks() {
     ImGui::EndDisabled();
   });
 }
-// 1.13.1: the resolution NR runs at: three common choices, and the slider for any other.
+// 2.0.0: the resolution NR runs at: three common choices, and the slider for any other.
 inline void DrawResolution() {
   static constexpr int kScales[]{100, 75, 50};
   const char* labels[]{T(Str::kNrNative_u23), T(Str::kNrBalanced_u24), T(Str::kNrPerformance_u25)};

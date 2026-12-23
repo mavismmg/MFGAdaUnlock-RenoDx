@@ -80,7 +80,7 @@
         SelectRelevantThinGeometryResult(g_thin_geometry_modules);
     ReleaseSRWLockShared(&g_provider_maintenance_lock);
 
-    // 1.13.1: the readings start closed; the report above has them all.
+    // 2.0.0: the readings start closed; the report above has them all.
     const bool show_runtime_diagnostics = mfgunlock::ui::SectionHeader(T(Str::kDiagRuntime_u46), false);
     if (show_runtime_diagnostics && ImGui::BeginTable("##runtime_diagnostics", 2,
                           ImGuiTableFlags_SizingStretchProp |

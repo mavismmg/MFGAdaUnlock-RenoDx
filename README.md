@@ -18,6 +18,19 @@
 >   `dxgi.dll` (or `winmm.dll`, `dinput8.dll`, `version.dll`). It has ReShade's core and MFG Unlock inside.
 
 > [!NOTE]
+> ### New in 2.0.0
+>
+> - **Frame generation and DLSS in games without DLSS** (experimental, off by default): 64-bit Direct3D 11, Direct3D 12
+>   and Vulkan games, without anti-cheat. Tested in Resident Evil 2 and 4 Remake and Rise of the Tomb
+>   Raider. See [Games without DLSS](docs/add-frame-generation.md#games-without-dlss).
+> - **Reviewed panel:** options that do nothing in the current game are locked and say why; panel size in the bottom bar.
+> - **The panel in Ukrainian and French.**
+> - **No restart** for Dynamic MFG's limit and, in most Direct3D 12 games, the DLSS Frame Generation preset.
+> - **RTX 20/30:** fixes for games stuck at start and for a crash as DLSS Frame Generation starts.
+>
+> See the [2.0.0 release notes](docs/releases/2.0.0.md).
+
+> [!NOTE]
 > ### New in 1.13.0
 >
 > - **NVIDIA Reflex 2 Frame Warp (WIP, off by default):** each frame is turned to your latest mouse movement just
@@ -372,6 +385,7 @@ through [my Ko-fi](https://ko-fi.com/mavismmg).
   - [Reporting an XeMFG problem](docs/xemfg.md#reporting-an-xemfg-problem)
 - [XeMFG DLSS-G mode](docs/xemfg.md#xemfg-dlss-g-mode)
 - [Using with RenoDX DLSS5](docs/xemfg.md#using-with-renodx-dlss5)
+- [Resident Evil and other Capcom games: REFramework](#resident-evil-and-other-capcom-games-reframework)
 - [Selecting the Streamline Runtime](docs/add-frame-generation.md#selecting-the-streamline-runtime)
 - [Verifying Operation](docs/add-frame-generation.md#verifying-operation)
 - [Experimental Vulkan Support](docs/add-frame-generation.md#experimental-vulkan-support)
@@ -515,6 +529,20 @@ Running MFG Unlock beside the RenoDX DLSS5 addon. See [docs/xemfg.md](docs/xemfg
 
 Add frame generation: DLSS-G in games that only have DLSS Super Resolution. See [docs/add-frame-generation.md](docs/add-frame-generation.md#dlss-frame-generation-in-games-without-it).
 
+## Resident Evil and other Capcom games: REFramework
+
+MFG Unlock does not use REFramework to generate frames, so a Resident Evil or other Capcom (RE Engine) game does not
+necessarily need it. Some of these games do crash with ReShade, or with the standalone, which has ReShade's core inside,
+when REFramework is missing. Test each game on its own: try it without REFramework (`dinput8.dll` beside the game's exe),
+and add REFramework if the game does not start.
+
+| Game | REFramework |
+|---|---|
+| Resident Evil 2 Remake | Not needed (tested with 2.0.0) |
+| Resident Evil 4 Remake | Not needed (tested with 2.0.0). With it, the first start may crash; start the game again |
+| Resident Evil Requiem | Keep it when you use ReShade |
+| Others | Not tested without it |
+
 ## Selecting the Streamline Runtime
 
 Choosing the game's or the OTA Streamline runtime. See [docs/add-frame-generation.md](docs/add-frame-generation.md#selecting-the-streamline-runtime).
@@ -618,7 +646,7 @@ Building the addon and the XeMFG backend. See [docs/architecture.md](docs/archit
   (the camera taken from the game's Streamline calls, the learned world up, the check against the game's
   clipToPrevClip, the generated frames told apart by DLSS-G's own frame index) is written for any game.
   Thanks to chasmlol.
-- Thanks to **Edward** for the RTX 30 fix in 1.13.1: with recent drivers, NVIDIA's frame generation crashed on
+- Thanks to **Edward** for the RTX 30 fix in 2.0.0: with recent drivers, NVIDIA's frame generation crashed on
   RTX 30 cards, and his patch moved them to the networks the driver builds from NVIDIA's portable code.
 - Special thanks to [mugensc](https://next.nexusmods.com/profile/mugensc) for the
   RenoDX DLSS5 compatibility testing and known-good runtime combination.

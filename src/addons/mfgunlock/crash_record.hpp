@@ -91,7 +91,7 @@ inline LONG WINAPI Filter(EXCEPTION_POINTERS* pointers) {
       if (!dumped) std::fprintf(f, "dump_error=0x%08lx\n", dump_error);
       std::fclose(f);
     }
-    // 1.13.1: the standalone's log so far, which the second start after this one would replace.
+    // 2.0.0: the standalone's log so far, which the second start after this one would replace.
     CopyFileW((g_directory / L"MFGUnlock-Core.log").c_str(), (g_directory / L"MFGUnlock-Core-crash.log").c_str(), FALSE);
   }
   return g_previous != nullptr ? g_previous(pointers) : EXCEPTION_CONTINUE_SEARCH;

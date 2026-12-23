@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// 1.13.1: a Vulkan game without any upscaler or frame generation, for scene_feed/feed_vulkan.cpp: scene_app.cpp's
+// 2.0.0: a Vulkan game without any upscaler or frame generation, for scene_feed/feed_vulkan.cpp: scene_app.cpp's
 // field of cubes, drawn with dynamic rendering into a float target with its depth (and motion vectors, with
 // --velocity), tone mapped into the swap chain's image, with a bar of interface over it.
 //

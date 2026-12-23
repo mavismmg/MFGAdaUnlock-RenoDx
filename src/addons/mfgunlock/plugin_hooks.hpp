@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-// 1.13.1: another mod's hooks inside MFG Unlock's own copy of sl.dlss_g.dll.
+// 2.0.0: another mod's hooks inside MFG Unlock's own copy of sl.dlss_g.dll.
 //
 // REFramework looks for that file as it loads and hooks a function of its own choosing in it, for games that bring
 // Streamline. Its hook waits until REFramework has started; REFramework starts only once the game runs; and with Add frame

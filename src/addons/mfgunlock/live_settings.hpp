@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-// 1.13.1: NVIDIA's frame generation settings changed while the game runs: the pure steps
+// 2.0.0: NVIDIA's frame generation settings changed while the game runs: the pure steps
 // (tests/live_settings_tests.cpp). addon_live_settings.inl runs them from the game's slSetConstants.
 //
 // The preset. NVIDIA's provider reads it once, into a configuration all its frame generation features copy. A

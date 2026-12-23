@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// 1.13.1: the depth and motion view (layer_view.hpp), drawn on Windows' software device with the debug layer when it
+// 2.0.0: the depth and motion view (layer_view.hpp), drawn on Windows' software device with the debug layer when it
 // is installed: the colours at known depths and motions, each back-buffer format, a compute list, and no errors.
 #include "../src/addons/mfgunlock/layer_view.hpp"
 

@@ -17,7 +17,7 @@ import re
 import sys
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "addons", "mfgunlock", "i18n")
-LANGS = ["pt_br", "es", "ja", "ko", "zh_cn", "ru"]
+LANGS = ["pt_br", "es", "ja", "ko", "zh_cn", "ru", "uk", "fr"]
 LINE = re.compile(r'^/\* (k\w+) \*/ (nullptr|".*"),$')
 HEADER = re.compile(r"^//")
 

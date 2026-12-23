@@ -373,9 +373,9 @@ appears with the **NVIDIA DLSS-G** backend too.
 ### Panel languages
 
 Since 1.10.0 the panel is available in English, Portuguese (Brazil), Spanish, Japanese, Korean and
-Simplified Chinese; since 1.13.0 in Russian too. It follows ReShade's language, then Windows'; the selector at the bottom of the
-panel changes it at once (`[Panel] Language` in `MFGAdaUnlock.ini`: `auto`, `en`, `pt-BR`, `es`,
-`ja`, `ko`, `zh-CN`, `ru`). The translations other than English are machine translations marked `*`;
+Simplified Chinese; since 1.13.0 in Russian, and since 2.0.0 in Ukrainian and French. It follows ReShade's language, then
+Windows'; the selector at the bottom of the panel changes it at once (`[Panel] Language` in `MFGAdaUnlock.ini`: `auto`, `en`, `pt-BR`, `es`,
+`ja`, `ko`, `zh-CN`, `ru`, `uk`, `fr`). The translations other than English are machine translations marked `*`;
 corrections go in `src/addons/mfgunlock/i18n/strings_<language>.inl`. Logs and the support report
 stay in English.
 

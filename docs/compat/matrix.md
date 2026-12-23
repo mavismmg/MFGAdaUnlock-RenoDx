@@ -4,7 +4,7 @@
 One row per report. The same game can appear more than once: per backend, per GPU, per runtime version.
 A row from the README before 1.10.0 was tested on an RTX 40 unless its notes say otherwise.
 
-160 reports; 130 working, 2 partially, 9 not working.
+163 reports; 133 working, 2 partially, 9 not working.
 
 | Game | Backend | API | GPU | Streamline | Frame generation file | Result | Notes | Source | Date |
 |---|---|---|---|---|---|---|---|---|---|
@@ -120,12 +120,15 @@ A row from the README before 1.10.0 was tested on an RTX 40 unless its notes say
 | Red Dead Redemption 2 | XeMFG DLSS-G | DX12 | RTX 4070 SUPER | 2.14.16 |  | Working | Add frame generation (MFG Unlock starts Streamline) | MFG Unlock 1.10.0, maintainer test | 2026-11-16 |
 | Red Dead Redemption 2 | XeMFG DLSS-G | Vulkan | RTX 4070 SUPER | 2.14.16 |  | Working | Add frame generation (MFG Unlock starts Streamline); no HUD fix in Vulkan | MFG Unlock 1.10.0, maintainer test | 2026-11-16 |
 | Red Dead Redemption 2 | XeMFG DLSS-G | DX12, Vulkan | RTX 40 |  |  | Untested | DLSS-SR not supported on XMX | README (before 1.10.0) |  |
+| Resident Evil 2 Remake | DLSS-G | DX12 | RTX 4070 SUPER | 2.14.16 |  | Working | Add frame generation, 2x and Dynamic MFG up to 3x; DLAA; without REFramework | MFG Unlock 2.0.0 test builds, maintainer test | 2026-12-23 |
+| Resident Evil 4 Remake | XeMFG DLSS-G | DX12 | RTX 4070 SUPER | 2.14.16 |  | Working | Add frame generation, 2x; DLSS in the place of FSR 2. May crash on the first start with REFramework; also works without it | MFG Unlock 2.0.0 test builds, maintainer test | 2026-12-23 |
 | Resident Evil Requiem | DLSS-G | DX12 | RTX 40 |  |  | Working |  | README (before 1.10.0) |  |
 | Resident Evil Requiem | XeMFG | DX12 | RTX 40 |  |  | Working |  | README (before 1.10.0) |  |
 | Resident Evil Requiem | XeMFG DLSS-G | DX12 | RTX 40 |  |  | Working |  | README (before 1.10.0) |  |
 | Resonance: A Plague Tale Legacy | DLSS-G | DX12 | RTX 40 |  |  | Working |  | README (before 1.10.0) |  |
 | Resonance: A Plague Tale Legacy | XeMFG | DX12 | RTX 40 |  |  | Working |  | README (before 1.10.0) |  |
 | Resonance: A Plague Tale Legacy | XeMFG DLSS-G | DX12 | RTX 40 |  |  | Working |  | README (before 1.10.0) |  |
+| Rise of the Tomb Raider | DLSS-G | DX11 | RTX 4070 SUPER | 2.14.16 |  | Working | Add frame generation, 2x, with the game's DLSS on or off | MFG Unlock 2.0.0 test builds, maintainer test | 2026-12-23 |
 | RoboCop: Rogue City | XeMFG DLSS-G | DX12 | RTX 3060 Ti | 2.14.16+ |  | Working |  | Calledme_kev's RTX 3060 Ti list (Opti Discord), MFG Unlock 1.9.0 | 2026-11-10 |
 | RoboCop: Rogue City - Unfinished Business | XeMFG DLSS-G | DX12 | RTX 3060 Ti | 2.14.16+ |  | Working |  | Calledme_kev's RTX 3060 Ti list (Opti Discord), MFG Unlock 1.9.0 | 2026-11-10 |
 | S.T.A.L.K.E.R. 2: Heart of Chornobyl | DLSS-G | DX12 | RTX 40 |  |  | Working |  | README (before 1.10.0) |  |

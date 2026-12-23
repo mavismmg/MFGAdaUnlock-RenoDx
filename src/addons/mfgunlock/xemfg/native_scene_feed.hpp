@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-// 1.13.1: games without DLSS (../scene_feed/feed_host.hpp). The feed's depth and vectors, or those of a game's own FSR
+// 2.0.0: games without DLSS (../scene_feed/feed_host.hpp). The feed's depth and vectors, or those of a game's own FSR
 // or XeSS call, as one source frame of the XeMFG output.
 #include "../scene_feed/feed_host.hpp"
 

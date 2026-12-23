@@ -838,7 +838,7 @@ uint32_t FlipQueueNativeBuffers() noexcept { return ConfigureFlipQueue().buffers
 // the swap chain route, for XeFG's own context. Once per process, before its Init.
 bool PublishMultiFrameModel(HMODULE fg,HMODULE ll,HMODULE payload,std::string& error) noexcept {
   try {
-    // 1.13.1: never destroyed, like State. At process exit XeFG may already have freed the
+    // 2.0.0: never destroyed, like State. At process exit XeFG may already have freed the
     // tables a destructor would restore, and ModelPort then ended the game with code 92.
     static auto& shaders=*new auto(std::make_unique<ShaderPort>(fg,payload));
     static auto& model=*new auto(std::make_unique<ModelPort>(fg,true,true));

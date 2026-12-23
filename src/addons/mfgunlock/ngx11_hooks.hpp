@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-// 1.13.1: NGX in a DirectX 11 game. Two uses:
+// 2.0.0: NGX in a DirectX 11 game. Two uses:
 //   - the game's own DLSS Super Resolution calls feed frame generation (scene_feed/feed_host.hpp OnNgxEvaluate11);
 //   - the DLSS preset chosen in the panel, which until now only DirectX 12 games got.
 // Nothing is hooked without either.

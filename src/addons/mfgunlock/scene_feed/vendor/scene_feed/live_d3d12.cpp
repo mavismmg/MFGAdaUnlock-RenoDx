@@ -694,7 +694,7 @@ struct Core
     const uint8_t* copyMapped = nullptr;
     bool copyFailed = false;
     ConstantsPending pending[kConstantsInFlight];
-    // MFG Unlock 1.13.1: what reads a depth without moving it to another state (RecordReadLocked).
+    // MFG Unlock 2.0.0: what reads a depth without moving it to another state (RecordReadLocked).
     ComPtr<ID3D12RootSignature> readRoot;
     ComPtr<ID3D12PipelineState> readPipeline;
     ComPtr<ID3D12DescriptorHeap> readHeap;
@@ -6213,7 +6213,7 @@ bool EarlierSegment(const Tracked& target) noexcept
     return target.kept.object && target.kept.draws && (target.discarded || target.kept.draws > target.tail);
 }
 
-// MFG Unlock 1.13.1: whether a compute shader may read the depth in the state it is in. The copy below moves it to another
+// MFG Unlock 2.0.0: whether a compute shader may read the depth in the state it is in. The copy below moves it to another
 // state, which has to come after every read of it. RE Engine reads its depth on a compute queue, and the fences between
 // its queues tell nothing (Resident Evil 4): the copy was refused in every frame. A read beside other reads needs no order.
 bool ReadableNow(const Tracked& target) noexcept

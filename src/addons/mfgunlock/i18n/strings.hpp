@@ -20,7 +20,7 @@
 #include "string_keys.hpp"
 
 namespace mfgunlock::i18n {
-enum class Language : int { kEnglish = 0, kPortugueseBrazil, kSpanish, kJapanese, kKorean, kChineseSimplified, kRussian, kCount };
+enum class Language : int { kEnglish = 0, kPortugueseBrazil, kSpanish, kJapanese, kKorean, kChineseSimplified, kRussian, kUkrainian, kFrench, kCount };
 
 inline constexpr const char* kEnglish[] = {
 #include "strings_en.inl"
@@ -44,6 +44,14 @@ inline constexpr const char* kChineseSimplified[] = {
 inline constexpr const char* kRussian[] = {
 #include "strings_ru.inl"
 };
+// 2.0.0: Ukrainian.
+inline constexpr const char* kUkrainian[] = {
+#include "strings_uk.inl"
+};
+// 2.0.0: French.
+inline constexpr const char* kFrench[] = {
+#include "strings_fr.inl"
+};
 static_assert(std::size(kEnglish) == static_cast<size_t>(Str::kCount), "strings_en.inl and string_keys.hpp differ");
 static_assert(std::size(kPortugueseBrazil) == static_cast<size_t>(Str::kCount), "strings_pt_br.inl is out of step");
 static_assert(std::size(kSpanish) == static_cast<size_t>(Str::kCount), "strings_es.inl is out of step");
@@ -51,8 +59,11 @@ static_assert(std::size(kJapanese) == static_cast<size_t>(Str::kCount), "strings
 static_assert(std::size(kKorean) == static_cast<size_t>(Str::kCount), "strings_ko.inl is out of step");
 static_assert(std::size(kChineseSimplified) == static_cast<size_t>(Str::kCount), "strings_zh_cn.inl is out of step");
 static_assert(std::size(kRussian) == static_cast<size_t>(Str::kCount), "strings_ru.inl is out of step");
+static_assert(std::size(kUkrainian) == static_cast<size_t>(Str::kCount), "strings_uk.inl is out of step");
+static_assert(std::size(kFrench) == static_cast<size_t>(Str::kCount), "strings_fr.inl is out of step");
 
-inline constexpr const char* const* kTables[] = {kEnglish, kPortugueseBrazil, kSpanish, kJapanese, kKorean, kChineseSimplified, kRussian};
+inline constexpr const char* const* kTables[] = {kEnglish, kPortugueseBrazil, kSpanish, kJapanese, kKorean, kChineseSimplified, kRussian,
+                                                      kUkrainian, kFrench};
 struct Info {
   Language language;
   const char* code;        // the INI value
@@ -67,6 +78,8 @@ inline constexpr Info kInfo[] = {
     {Language::kKorean, "ko", "한국어", true},
     {Language::kChineseSimplified, "zh-CN", "简体中文", true},
     {Language::kRussian, "ru", "Русский", true},
+    {Language::kUkrainian, "uk", "Українська", true},
+    {Language::kFrench, "fr", "Français", true},
 };
 static_assert(std::size(kInfo) == static_cast<size_t>(Language::kCount));
 static_assert(std::size(kTables) == static_cast<size_t>(Language::kCount));
@@ -104,6 +117,8 @@ inline Language FromCode(const char* code) {
   if (prefix("ko")) return Language::kKorean;
   if (prefix("zh")) return Language::kChineseSimplified;
   if (prefix("ru")) return Language::kRussian;
+  if (prefix("uk")) return Language::kUkrainian;
+  if (prefix("fr")) return Language::kFrench;
   return Language::kEnglish;
 }
 inline bool IsAuto(const char* code) { return code == nullptr || code[0] == '\0' || _stricmp(code, "auto") == 0; }
@@ -120,7 +135,8 @@ inline bool NeedsCjkFont(Language language) {
 }
 // Languages whose letters a font may lack: the panel asks the font before it uses them. Cascadia Mono has
 // Cyrillic, but a font the player chose, or ReShade's built-in one, may not.
-inline bool NeedsGlyphCheck(Language language) { return NeedsCjkFont(language) || language == Language::kRussian; }
+inline bool IsCyrillic(Language language) { return language == Language::kRussian || language == Language::kUkrainian; }
+inline bool NeedsGlyphCheck(Language language) { return NeedsCjkFont(language) || IsCyrillic(language); }
 // A glyph the language needs, to ask the font (ImFont::IsGlyphInFont).
 inline unsigned ProbeGlyph(Language language) {
   switch (language) {
@@ -128,6 +144,7 @@ inline unsigned ProbeGlyph(Language language) {
     case Language::kKorean: return 0xD55C;            // 한
     case Language::kChineseSimplified: return 0x4E2D; // 中
     case Language::kRussian: return 0x0416;           // Ж
+    case Language::kUkrainian: return 0x0457;         // ї, which a font with Russian only may lack
     default: return 'A';
   }
 }
@@ -156,10 +173,10 @@ inline bool IsAddonCjkFont(const char* font) {
 template <class Exists>
 inline const char* FontToSet(Language language, const char* current_font, const char* addon_font, Exists exists) {
   if (!NeedsCjkFont(language)) {
-    // Back from a CJK language: the addon's Latin font again. Russian with ReShade's built-in font (no Cyrillic):
+    // Back from a CJK language: the addon's Latin font again. Russian and Ukrainian with ReShade's built-in font (no Cyrillic):
     // the addon's Cascadia Mono, which has it.
     const bool empty = current_font == nullptr || current_font[0] == '\0';
-    return (IsAddonCjkFont(current_font) || (empty && language == Language::kRussian)) && addon_font != nullptr &&
+    return (IsAddonCjkFont(current_font) || (empty && IsCyrillic(language))) && addon_font != nullptr &&
                    exists(addon_font)
                ? addon_font
                : nullptr;

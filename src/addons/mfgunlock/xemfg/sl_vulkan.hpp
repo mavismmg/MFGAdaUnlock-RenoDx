@@ -20,9 +20,9 @@ struct NVSDK_NGX_Parameter;
 namespace mfgunlock::xemfg::native::slvk {
 bool Wanted() noexcept;
 // Loads MFGUnlock-Streamline\sl.interposer.dll and calls slInit (Vulkan); once. True when Streamline runs.
-// With MFG Unlock's own Streamline already started for a D3D12 device (1.13.1), it waits for BeforeDevice.
+// With MFG Unlock's own Streamline already started for a D3D12 device (2.0.0), it waits for BeforeDevice.
 bool Start() noexcept;
-// 1.13.1: the game is about to create this Vulkan device. False: not a device Streamline serves (it has no swap
+// 2.0.0: the game is about to create this Vulkan device. False: not a device Streamline serves (it has no swap
 // chain: a probe). Takes Streamline over from the D3D12 host when it was started for a D3D12 probe device.
 bool BeforeDevice(const VkDeviceCreateInfo* info) noexcept;
 bool Active() noexcept;
@@ -39,7 +39,7 @@ const VkDeviceCreateInfo* Edited(DeviceEdit* edit, const VkDeviceCreateInfo* fal
 void Restore(DeviceEdit* edit) noexcept;
 void DeviceCreated(DeviceEdit* edit, VkInstance instance, VkPhysicalDevice physical, VkDevice device) noexcept;
 
-// 1.13.1: before the game destroys the device Streamline has: slShutdown.
+// 2.0.0: before the game destroys the device Streamline has: slShutdown.
 void DeviceDestroying(VkDevice device) noexcept;
 
 // The game's Win32 surfaces (native_vulkan.cpp's hooks). While Streamline is shown an existing surface,

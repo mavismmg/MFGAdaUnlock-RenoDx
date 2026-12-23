@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// 1.13.1: the frame generation preset changed while the game runs (live_settings.hpp).
+// 2.0.0: the frame generation preset changed while the game runs (live_settings.hpp).
 #include "../src/addons/mfgunlock/live_settings.hpp"
 
 #include <cstdio>

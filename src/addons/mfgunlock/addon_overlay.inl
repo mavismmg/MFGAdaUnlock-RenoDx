@@ -147,7 +147,7 @@ const ImVec4& UserSourceCapColor(
   return kUiWarning;
 }
 
-// 1.13.1: the same for the General page, in the panel's language (the texts above also go to the support report).
+// 2.0.0: the same for the General page, in the panel's language (the texts above also go to the support report).
 const char* UserSourceCapChip(mfgunlock::framecount::internal::UserSourceCapStatus status) {
   using Status = mfgunlock::framecount::internal::UserSourceCapStatus;
   switch (status) {
@@ -1892,7 +1892,7 @@ void DrawPanel(reshade::api::effect_runtime* runtime, bool window) {
           ? advertised_max_generated
           : mfgunlock::framecount::g_runtime_max_generated.load(
                 std::memory_order_relaxed);
-  // 1.13.1: Dynamic MFG stays under the ceiling its runtime holds, which can change while the game runs.
+  // 2.0.0: Dynamic MFG stays under the ceiling its runtime holds, which can change while the game runs.
   if (const uint32_t ceiling = mfgunlock::drsoverride::g_answered_value.load(std::memory_order_relaxed);
       ceiling != 0 && ceiling != UINT32_MAX && (dynamic_max_generated == 0 || ceiling < dynamic_max_generated))
     dynamic_max_generated = ceiling;
@@ -2040,7 +2040,7 @@ void DrawPanel(reshade::api::effect_runtime* runtime, bool window) {
   }
   const char* xmx_waiting=xmx_bypassed?T(Str::kNvidiaIsGenerating_0bf6):xmx_report.evaluating?T(Str::kWaitingForFrames_9c2f):T(Str::kPausedOrOffInThe_52c7);
   const auto xmx_support_report=[&] {
-    std::string report="MFG Unlock 1.13.0\nmethod=";
+    std::string report="MFG Unlock 2.0.0\nmethod=";
 #if defined(MFGUNLOCK_BUILD_LABEL)
     report.insert(0,"Test build " MFGUNLOCK_BUILD_LABEL "\n");
 #endif
@@ -2064,7 +2064,7 @@ void DrawPanel(reshade::api::effect_runtime* runtime, bool window) {
       if(const uint64_t held=mfgunlock::nvapireflex::Blocked()) report+="; game Reflex calls held "+std::to_string(held);
     }
 #if defined(MFGUNLOCK_NATIVE_XEMFG)
-    if(scenefeeddrive::OptionOn()) report+="\nscene_feed="+scenefeeddrive::Describe(); // 1.13.1
+    if(scenefeeddrive::OptionOn()) report+="\nscene_feed="+scenefeeddrive::Describe(); // 2.0.0
 #endif
     // 1.11.0 (R2): other modules hooked into NGX, Streamline or NVAPI.
     report+="\nother_hooks="+mfgunlock::foreignhooks::Describe();
@@ -2079,7 +2079,7 @@ void DrawPanel(reshade::api::effect_runtime* runtime, bool window) {
   PanelNav& nav=window?g_window_nav:g_tab_nav;
   UiPage& page=nav.page;
   bool& show_runtime_info=nav.runtime_info;
-  // 1.13.1: the whole status on General; one line on the window's other pages (in ReShade's tab it is above the page
+  // 2.0.0: the whole status on General; one line on the window's other pages (in ReShade's tab it is above the page
   // tabs, which must not move when the page changes).
   const bool full_status=!window || page==UiPage::General;
   mfgunlock::ui::Hero(multiplier_text.c_str(),xmx_running?mfgunlock::ui::kXemfgDlssgName:"DLSS-G",RenderApiName(render_api),

@@ -86,7 +86,7 @@ if ($tagExists) { Stop-Release "tag $Version already exists" }
 $addonBuild = 'build/tests'
 if (-not (Test-Path (Join-Path $root 'build/tests/xemfg/mfgunlock_native_xemfg.vcxproj')) -and
     (Test-Path (Join-Path $root 'build/native/xemfg/mfgunlock_native_xemfg.vcxproj'))) { $addonBuild = 'build/native' }
-# 1.13.1: a tester build's label stays in the CMake cache; a release must not carry it.
+# 2.0.0: a tester build's label stays in the CMake cache; a release must not carry it.
 $label = Select-String -Path (Join-Path $root "$addonBuild/CMakeCache.txt") -Pattern '^MFGUNLOCK_BUILD_LABEL:STRING=(.+)$' -ErrorAction SilentlyContinue
 if ($label) { Stop-Release "$addonBuild is configured as test build '$($label.Matches[0].Groups[1].Value)'; run: cmake -DMFGUNLOCK_BUILD_LABEL= $addonBuild" }
 $asset = Join-Path $root "$addonBuild/xemfg/Release/renodx-mfgunlock-native.addon64"

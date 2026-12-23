@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-// 1.13.1: the depth and the motion vectors frame generation receives, drawn over the game (D3D12), to see whether
+// 2.0.0: the depth and the motion vectors frame generation receives, drawn over the game (D3D12), to see whether
 // the right ones reach it. The copies are taken on the list that carries frame generation's own call, or, with it
 // off, where the game tags them for Streamline (addon_layer_view.inl); the view is drawn just before the present.
 //

@@ -89,7 +89,7 @@ int main() {
   CHECK(Resolve("ja", "pt-BR", "ko-KR") == Language::kJapanese);           // the saved choice wins
   CHECK(Resolve("auto", "pt-BR", "ko-KR") == Language::kPortugueseBrazil); // then ReShade's
   CHECK(Resolve("", "", "ko-KR") == Language::kKorean);                    // then Windows'
-  CHECK(Resolve("auto", nullptr, "fr-FR") == Language::kEnglish);
+  CHECK(Resolve("auto", nullptr, "de-DE") == Language::kEnglish);
   for (const auto& info : kInfo) CHECK(FromCode(info.code) == info.language);
 
   // T() follows the frame's language; Select() sets both.
@@ -124,6 +124,14 @@ int main() {
   CHECK(NeedsGlyphCheck(Language::kRussian) && !NeedsCjkFont(Language::kRussian) && ProbeGlyph(Language::kRussian) == 0x0416);
   CHECK(std::string(FontToSet(Language::kRussian, "", cascadia, all)) == cascadia);        // ReShade's own font: no Cyrillic
   CHECK(FontToSet(Language::kRussian, "C:\\Windows\\Fonts\\arial.ttf", cascadia, all) == nullptr); // the player's font stays
+  // 2.0.0: Ukrainian.
+  CHECK(FromCode("uk-UA") == Language::kUkrainian && FromCode("uk") == Language::kUkrainian);
+  CHECK(NeedsGlyphCheck(Language::kUkrainian) && !NeedsCjkFont(Language::kUkrainian) && ProbeGlyph(Language::kUkrainian) == 0x0457);
+  CHECK(std::string(FontToSet(Language::kUkrainian, "", cascadia, all)) == cascadia);
+  CHECK(FontToSet(Language::kUkrainian, "C:\\Windows\\Fonts\\arial.ttf", cascadia, all) == nullptr);
+  // 2.0.0: French. Latin script: the font it already has.
+  CHECK(FromCode("fr-FR") == Language::kFrench && FromCode("fr-CA") == Language::kFrench && FromCode("fr") == Language::kFrench);
+  CHECK(!NeedsGlyphCheck(Language::kFrench) && FontToSet(Language::kFrench, "", cascadia, all) == nullptr);
   std::cout << "i18n tests passed: " << count << " strings in " << std::size(kInfo) << " languages\n";
   return 0;
 }

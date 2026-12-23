@@ -47,7 +47,7 @@ std::string Quote(const std::string& text) {
 }
 
 std::atomic<bool> active{};
-// 1.13.1: the D3D12 host has Streamline; the Vulkan host takes it if the game creates a Vulkan device that presents.
+// 2.0.0: the D3D12 host has Streamline; the Vulkan host takes it if the game creates a Vulkan device that presents.
 std::atomic<bool> waitsForDevice{};
 std::atomic<bool> takenFromD3D12{};
 std::mutex reportLock;
@@ -150,7 +150,7 @@ std::string Utf8(const std::wstring& text) {
   return out;
 }
 
-// 1.13.1: a sl.interposer.dll mapped in the process that is not MFG Unlock's (its host's module or its folder).
+// 2.0.0: a sl.interposer.dll mapped in the process that is not MFG Unlock's (its host's module or its folder).
 bool ForeignInterposerLoaded() {
   HMODULE modules[1024]{};
   DWORD bytes = 0;
@@ -179,12 +179,12 @@ void Begin(bool atDevice) {
       const bool ours = slmodule::StartedByUs();
       // 1.10.1 (plan item 1): only a started Streamline (sl.common.dll mapped) is the game's.
       if (!ours && slmodule::StartedByAnother()) { SetReport("the game has its own Streamline; not hosting"); return; }
-      // 1.13.1: at the game's vkCreateDevice a game's own Vulkan Streamline is already mapped (its interposer
+      // 2.0.0: at the game's vkCreateDevice a game's own Vulkan Streamline is already mapped (its interposer
       // makes the instance and the device), so what is loaded decides and the disk is not looked at: a stray
       // sl.interposer.dll left in Red Dead Redemption 2's folder (the game has no Streamline) stopped hosting.
       if (atDevice && ForeignInterposerLoaded()) { SetReport("the game has its own Streamline loaded; not hosting"); return; }
       // ReShade's layer loads before a Vulkan game maps its own Streamline (DOOM: The Dark Ages ships it in
-      // streamline\production\): a game that ships sl.interposer.dll is never hosted. 1.13.1: only with
+      // streamline\production\): a game that ships sl.interposer.dll is never hosted. 2.0.0: only with
       // sl.common.dll beside it, as a Streamline that can start has; a lone interposer is a leftover.
       if (!atDevice) {
         wchar_t exe[MAX_PATH]{};
@@ -360,7 +360,7 @@ DeviceEditPtr EditDevice(VkPhysicalDevice physical, const VkDeviceCreateInfo* in
       Raise(want12, sl::getVkPhysicalDeviceVulkan12Features(r.vkNumFeatures12, r.vkFeatures12));
       Raise(want13, sl::getVkPhysicalDeviceVulkan13Features(r.vkNumFeatures13, r.vkFeatures13));
     }
-    // 1.13.1: Streamline's plugins work out NGX's Vulkan requirements while they load, for the API of that slInit:
+    // 2.0.0: Streamline's plugins work out NGX's Vulkan requirements while they load, for the API of that slInit:
     // after the D3D12 host's they lack these, which the same files ask for when loaded for Vulkan.
     if (takenFromD3D12.load()) {
       for (const char* name : {VK_NV_OPTICAL_FLOW_EXTENSION_NAME, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME}) {

@@ -286,7 +286,7 @@ $script:SlPins=[ordered]@{
   'sl.reflex.dll'=@('bin/x64/sl.reflex.dll','443577e869352436ff7ec8f4d9c90418d3e95368436ce219261e0f4f07a38122')
   'sl.pcl.dll'=@('bin/x64/sl.pcl.dll','5698c38e722318681f215c9fe68e45b9bedd51378acc699d8eee26e961e57770')
   'nvngx_dlssg.dll'=@('bin/x64/nvngx_dlssg.dll','8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7')
-  # 1.13.1: DLSS in games without it. Optional: frame generation runs without them.
+  # 2.0.0: DLSS in games without it. Optional: frame generation runs without them.
   'sl.dlss.dll'=@('bin/x64/sl.dlss.dll','18871eea87c90345da97d8109faa81ea7d5840e8d99b51b55b0e46cfa177f84e')
   'nvngx_dlss.dll'=@('bin/x64/nvngx_dlss.dll','d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e')
   'NVIDIA-Streamline-license.txt'=@('license.txt','7b6f23e7d6f3ad6292f9308d2b42cdc3d82ae4e9b2abb55f230279d83bedd43d')

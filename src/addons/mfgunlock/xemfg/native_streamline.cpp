@@ -714,7 +714,7 @@ void LogTagHistogram(Output& o,const char* phase) {
 // a Streamline presentation proxy: FidelityFX (5.3) or armed DLSS-SR (5.4).
 bool OwnsPresentationHooks() noexcept {
   return (lifecycleApi && (presentationIsolated || missingPluginAccepted) && !stopping) || ffx::CreatingOutput() || synthetic::Owner() || ngx::Armed()
-      || scenefeed::XemfgArmed(); // 1.13.1
+      || scenefeed::XemfgArmed(); // 2.0.0
 }
 // Decided at output creation, never per frame. The isolation's result is read
 // again here: this is the moment the plugins' state has to hold, and it does not

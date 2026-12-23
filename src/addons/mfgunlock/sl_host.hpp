@@ -104,7 +104,7 @@ inline std::atomic<void (*)()> on_game_frame{nullptr};
 inline std::atomic<void (*)(IDXGISwapChain*, ID3D12CommandQueue*)> on_game_frame_nr{nullptr};
 inline ID3D12CommandQueue* game_queue = nullptr;  // kept for the process
 inline std::atomic_bool options_on{false};
-// 1.13.1: who uses the Streamline OnDevice started: nobody yet, the game's D3D12 swap chain (AttachDevice),
+// 2.0.0: who uses the Streamline OnDevice started: nobody yet, the game's D3D12 swap chain (AttachDevice),
 // or the Vulkan host (HandOverToVulkan). Decided once.
 enum : int { kFree = 0, kUsedByD3D12, kGivenToVulkan };
 inline std::atomic<int> user{kFree};
@@ -116,7 +116,7 @@ inline void HookProxyPresent(void* chain);  // Streamline wraps ReShade's factor
 inline std::atomic<uint32_t> backbuffer_width{0}, backbuffer_height{0};
 inline std::atomic<void*> game_chain{nullptr};  // Streamline's proxy swap chain, for the report
 inline thread_local bool inside_creation = false;
-inline std::atomic_bool upscaler_seen{false};  // 1.13.1: BeforeUpscaler has read a call
+inline std::atomic_bool upscaler_seen{false};  // 2.0.0: BeforeUpscaler has read a call
 // 1.11.0 (H4): a swap chain created through Streamline's proxy factory by someone else (RenoDX's
 // DLSS addon upgrades the game's factory itself), on this thread: Streamline's own creation of the
 // real swap chain underneath must not be taken over again.
@@ -574,7 +574,7 @@ inline void OnDevice(ID3D12Device* device) {
   SetReport("Streamline 2 started; the game's device goes to it when the game creates its swap chain");
 }
 
-// 1.13.1: RDR2 in Vulkan creates a D3D12 device first, to look at the GPU. The standalone sees it (it is the
+// 2.0.0: RDR2 in Vulkan creates a D3D12 device first, to look at the GPU. The standalone sees it (it is the
 // game's dxgi/winmm), OnDevice starts Streamline for D3D12, and the Vulkan host took that Streamline for the
 // game's own: no generated frames. Streamline only settles on an API when it gets a device (slSetD3DDevice or
 // slSetVulkanInfo -> initializePlugins), and until then a second slInit is accepted (loadPlugins: "already loaded
@@ -1081,7 +1081,7 @@ inline void AfterEvaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handl
   if (set_constants(c, *current, sl::ViewportHandle{0}) == sl::Result::eOk) tagged.fetch_add(1, std::memory_order_relaxed);
 }
 
-// 1.13.1: the game's FSR or XeSS call on `list` (scene_feed), before that upscaler runs: a game with DLSS set to one of
+// 2.0.0: the game's FSR or XeSS call on `list` (scene_feed), before that upscaler runs: a game with DLSS set to one of
 // those had no inputs before. The output is not written yet, so the image before the HUD is left to the HUD fix.
 inline void BeforeUpscaler(const scenefeed::UpscalerCall& call) {
   using namespace internal;

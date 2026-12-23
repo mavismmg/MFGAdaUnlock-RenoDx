@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// 1.13.1: the Vulkan entry points of a game the scene feed serves (feed_host.hpp): a Vulkan game without DLSS, or a
+// 2.0.0: the Vulkan entry points of a game the scene feed serves (feed_host.hpp): a Vulkan game without DLSS, or a
 // DirectX 8 or 9 game on DXVK. The tags are overlay_vulkan.cpp's of MFG-Unlocker 1.8.1 (dashdogy, MIT; PROVENANCE.md);
 // how they are placed is MFG Unlock's: on vulkan-1's exports from ReShade's create_device event, as native_vulkan.cpp
 // does for the other Vulkan routes. One route has the process: with this one, none of native_vulkan.cpp's hooks go in.

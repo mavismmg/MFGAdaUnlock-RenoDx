@@ -66,7 +66,7 @@ bool Hook(void* entry,void* replacement,void** original) {
   if(init!=MH_OK && init!=MH_ERROR_ALREADY_INITIALIZED) { lastHookFailure=std::string("MH_Initialize ")+MH_StatusToString(init); return false; }
   void* const asked=entry;
   auto created=MH_CreateHook(entry,replacement,original);
-  // 1.13.1: another part of the addon (the scene feed) has it: detour that detour.
+  // 2.0.0: another part of the addon (the scene feed) has it: detour that detour.
   if(created==MH_ERROR_ALREADY_CREATED)
     if(void* ours=mfgunlock::OwnDetour(entry); ours && ours!=replacement) {
       entry=ours; created=MH_CreateHook(entry,replacement,original);
@@ -373,7 +373,7 @@ HRESULT CreateOutput(IDXGIFactory2* factory,IUnknown* source,HWND hwnd,
   *result=Wrap(std::move(chain),o);
   { std::lock_guard guard(s.lock); s.output=o; s.hasOutput=true; s.status.output=true; s.status.xell=true; }
   if(!ffx::CreatingOutput()) {
-    // 1.13.1: a game without DLSS gets its depth and vectors from the scene feed.
+    // 2.0.0: a game without DLSS gets its depth and vectors from the scene feed.
     if(scenefeed::Feeds12(source,hwnd,*desc)) synthetic::Begin(o,synthetic::kSceneFeed);
     else if(!scenefeed::XemfgArmed()) ngx::OutputCreated(o);
   }
@@ -429,7 +429,7 @@ static HRESULT STDMETHODCALLTYPE FactoryHook(IDXGIFactory2* f,IUnknown* d,HWND w
     if(SUCCEEDED(hr) && creatingWindow==w) WrapFinalOutput(d,w,out);
     return hr;
   }
-  // 1.13.1: a DirectX 11 game presents through the scene feed's DirectX 12 bridge, whose own creation comes back here.
+  // 2.0.0: a DirectX 11 game presents through the scene feed's DirectX 12 bridge, whose own creation comes back here.
   if(w && desc && out && scenefeed::XemfgArmed()) {
     ComPtr<IDXGISwapChain> bridged; HRESULT hr=E_FAIL;
     if(scenefeed::Create11(f,d,w,*desc,full,&bridged,hr) && bridged) return bridged->QueryInterface(IID_PPV_ARGS(out));
@@ -478,7 +478,7 @@ static HRESULT STDMETHODCALLTYPE LegacyFactoryHook(IDXGIFactory* factory,IUnknow
   full.RefreshRate=desc->BufferDesc.RefreshRate;
   full.ScanlineOrdering=desc->BufferDesc.ScanlineOrdering;
   full.Scaling=desc->BufferDesc.Scaling; full.Windowed=desc->Windowed;
-  if(scenefeed::XemfgArmed()) { // 1.13.1, as in FactoryHook
+  if(scenefeed::XemfgArmed()) { // 2.0.0, as in FactoryHook
     HRESULT hr=E_FAIL;
     if(scenefeed::Create11(factory,source,desc->OutputWindow,modern,&full,out,hr)) return hr;
   }
@@ -500,7 +500,7 @@ static HRESULT STDMETHODCALLTYPE LegacyFactoryHook(IDXGIFactory* factory,IUnknow
   if(FAILED(hr)) return hr;
   return replacement.CopyTo(out);
 }
-void InstallForScene() noexcept { Install(); }  // 1.13.1: before a Vulkan game's chain
+void InstallForScene() noexcept { Install(); }  // 2.0.0: before a Vulkan game's chain
 bool Install() {
   if(single_overlay::native::InsideLoader() || StreamlineStopping()) return false;
   DiscoverStreamline();
@@ -568,7 +568,7 @@ static void CALLBACK D3D12Message(D3D12_MESSAGE_CATEGORY category,D3D12_MESSAGE_
       +",\"id\":"+std::to_string(int(id))+",\"text\":\""+escape(text?text:"")+"\"");
 }
 static void DeviceEvent(reshade::api::device* device) {
-  // 1.13.1: games without DLSS, DirectX 11 ones included (scene_feed/feed_host.hpp).
+  // 2.0.0: games without DLSS, DirectX 11 ones included (scene_feed/feed_host.hpp).
   if(device->get_api()==reshade::api::device_api::d3d11) scenefeed::OnDevice11();
   else if(device->get_api()==reshade::api::device_api::d3d12) scenefeed::OnDevice12(reinterpret_cast<ID3D12Device*>(device->get_native()));
   if(device->get_api()==reshade::api::device_api::d3d11 && scenefeed::XemfgArmed()) Install();

@@ -8,7 +8,7 @@
   if (page == UiPage::Quality) {
     // 1.12.2: three groups -- NVIDIA's DLSS presets, which Streamline the game loads, and the
     // frame generation image quality settings.
-    // 1.13.1: one row per setting and its state under it, the full width of the card, as on General. A preset
+    // 2.0.0: one row per setting and its state under it, the full width of the card, as on General. A preset
     // that does nothing in this game is locked, with the reason.
     namespace ui = mfgunlock::ui;
     ui::Section(T(Str::kDlssPresets_n128), T(Str::kDlssPresetsDesc_n129));
@@ -80,7 +80,7 @@
         mfgunlock::drsoverride::g_ngx_presets[0].chosen.store(kValues[index] != 0, std::memory_order_relaxed);
         TryInstallPresetHook();
 #if defined(MFGUNLOCK_NATIVE_XEMFG)
-        mfgunlock::scenefeed::DlssPresetChanged();  // 1.13.1
+        mfgunlock::scenefeed::DlssPresetChanged();  // 2.0.0
 #endif
         reshade::set_config_value(nullptr, kConfigSection, "DlssSuperResolutionPreset",
                                   static_cast<int>(kValues[index]));
@@ -99,7 +99,7 @@
         if (kValues[i] == selected) index = i;
       const auto status = static_cast<preset::Status>(preset::g_rr_status.load(std::memory_order_relaxed));
       const bool wrapped = preset::g_rr_wrapped.load(std::memory_order_relaxed);
-      // 1.13.1: not a game with Ray Reconstruction: its Streamline is loaded (or MFG Unlock's own is), and neither
+      // 2.0.0: not a game with Ray Reconstruction: its Streamline is loaded (or MFG Unlock's own is), and neither
       // the plug-in nor the model is loaded or beside it.
       static bool shipped = false, looked = false;
       if (!wrapped && !looked && GetModuleHandleW(L"sl.interposer.dll") != nullptr) {
@@ -158,11 +158,11 @@
       const bool provider_loaded =
           mfgunlock::framecount::g_dlssg_version_seen.load(std::memory_order_acquire);
       const bool live = drs::g_ceiling_live.load(std::memory_order_relaxed);
-      // 1.13.1: where the live change is never made (addon_live_settings.inl, StepPreset), said before the click.
+      // 2.0.0: where the live change is never made (addon_live_settings.inl, StepPreset), said before the click.
       const bool never_live = !live || mfgunlock::framecount::g_force_fg_enabled.load(std::memory_order_relaxed) ||
                               mfgunlock::xmx::preada::Admitted() || strcmp(RenderApiName(render_api), "Vulkan") == 0;
       const bool started = read != UINT32_MAX || provider_loaded;
-      // 1.13.1: with the live change, only when it could not be made (addon_live_settings.inl).
+      // 2.0.0: with the live change, only when it could not be made (addon_live_settings.inl).
       const bool restart = selected != startup &&
                            (never_live ? started
                                        : mfgunlock::livesettings::g_preset_needs_restart.load(std::memory_order_acquire));
@@ -463,4 +463,4 @@
   }
   }
 
-  if (page == UiPage::Quality) layerviewdrive::DrawSection();  // 1.13.1
+  if (page == UiPage::Quality) layerviewdrive::DrawSection();  // 2.0.0

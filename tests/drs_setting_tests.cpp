@@ -43,7 +43,7 @@ int main() {
   CHECK(!Decide(kDynamicMaxFrameCount, kNvapiOk, 7, 0).answer);  // not selectable
   CHECK(!Decide(kDynamicMaxFrameCount, kNvapiOk, 0, 2).answer);  // the preset does not touch the ceiling
 
-  // 1.13.1, the live ceiling: Auto answers too, with the driver's value or 5 (no limit); a failed read stays.
+  // 2.0.0, the live ceiling: Auto answers too, with the driver's value or 5 (no limit); a failed read stays.
   CHECK(Decide(kDynamicMaxFrameCount, kNvapiSettingNotFound, 0, 0, 0, true, 0).value == 5);
   CHECK(Decide(kDynamicMaxFrameCount, kNvapiOk, 0, 0, 0, true, 2).value == 2);
   CHECK(Decide(kDynamicMaxFrameCount, kNvapiSettingNotFound, 0, 0, 0, true, 2).value == 2);  // the global profile's
@@ -84,7 +84,7 @@ int main() {
   CHECK(IsWatched(kFgPresetSelection) && IsWatched(kDynamicMaxFrameCount) && IsWatched(kDlssgTargetFrameRate));
   CHECK(IsWatched(kSlDlssOverride));
   CHECK(IsWatched(kSrPresetSelection) && IsWatched(kRrPresetSelection) && !IsWatched(0x10E41E03));  // not the FG override enable
-  // 1.13.1: the NVIDIA app's Super Resolution or Ray Reconstruction preset gives way only to one chosen in the panel.
+  // 2.0.0: the NVIDIA app's Super Resolution or Ray Reconstruction preset gives way only to one chosen in the panel.
   CHECK(DecideNgxPreset(kNvapiOk, 0xFFFFFF, true).answer && DecideNgxPreset(kNvapiOk, 0xFFFFFF, true).value == 0);
   CHECK(!DecideNgxPreset(kNvapiOk, 0xFFFFFF, false).answer);
   CHECK(!DecideNgxPreset(kNvapiOk, 0, true).answer && !DecideNgxPreset(kNvapiSettingNotFound, 11, true).answer);

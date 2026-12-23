@@ -1,4 +1,4 @@
-"""1.13.1: Add frame generation in a Vulkan game that creates a D3D12 device first (RDR2 in Vulkan, standalone).
+"""2.0.0: Add frame generation in a Vulkan game that creates a D3D12 device first (RDR2 in Vulkan, standalone).
 
 The standalone sees that D3D12 device and starts MFG Unlock's Streamline for D3D12; the Vulkan host then found
 Streamline already there and gave up ("the game has its own Streamline; not hosting"): no generated frames.

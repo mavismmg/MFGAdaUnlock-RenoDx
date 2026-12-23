@@ -160,7 +160,7 @@ void NoteNvidiaFgRelease(const NVSDK_NGX_Handle* handle) {
   g_nvidia_fg_live.store(static_cast<int>(g_nvidia_fg_handles.size()), std::memory_order_release);
   ReleaseSRWLockExclusive(&g_nvidia_fg_lock);
 }
-// 1.13.1 (RTX 20/30): what NVIDIA's generator does there, in the log. The line before the first evaluation
+// 2.0.0 (RTX 20/30): what NVIDIA's generator does there, in the log. The line before the first evaluation
 // tells a crash inside it (RTX 3070, 2026-12-16: the feature was created, then its first evaluation crashed)
 // from one elsewhere; then a count every 10 s. Evaluations recorded, not frames seen on the display.
 void LogPreAdaFgEvaluate(bool before, NVSDK_NGX_Result result) {
@@ -199,11 +199,11 @@ using NgxReleaseFn = NVSDK_NGX_Result(NVSDK_CONV*)(NVSDK_NGX_Handle*);
 bool FrameWarpOrNrWanted() {
   return mfgunlock::framecount::internal::g_nr_wanted.load(std::memory_order_relaxed) ||
          mfgunlock::framecount::internal::g_framewarp_wanted.load(std::memory_order_relaxed) ||
-         mfgunlock::layerview::Wanted();  // 1.13.1: the depth and motion view, once turned on
+         mfgunlock::layerview::Wanted();  // 2.0.0: the depth and motion view, once turned on
 }
-// 1.13.1 (addon_layer_view.inl): the inputs of frame generation's call, for the view.
+// 2.0.0 (addon_layer_view.inl): the inputs of frame generation's call, for the view.
 std::atomic<void (*)(ID3D12GraphicsCommandList*, const NVSDK_NGX_Parameter*)> g_layer_view_evaluate{nullptr};
-// Who needs the Evaluate and Release hooks. 1.13.1: RTX 20/30 too, to say whether NVIDIA's generator runs.
+// Who needs the Evaluate and Release hooks. 2.0.0: RTX 20/30 too, to say whether NVIDIA's generator runs.
 bool CoreHooksWanted() {
   return XmxSkipsNvidiaFeature() || LiveSwitchWanted() || mfgunlock::slhost::Wanted() || FrameWarpOrNrWanted() ||
          mfgunlock::xmx::preada::Admitted();
@@ -223,7 +223,7 @@ NVSDK_NGX_Result NVSDK_CONV HookedCoreEvaluate(ID3D12GraphicsCommandList* list, 
   const mfgunlock::hook::Nesting nest(t_evaluate_depth);
   const auto real = reinterpret_cast<NgxEvaluateFn>(mfgunlock::hook::Trampoline(g_core_evaluate_hook, nest.level));
   if (nest.level > 0) return real != nullptr ? real(list, handle, params, callback) : NVSDK_NGX_Result_Fail;
-  if (const auto view = g_layer_view_evaluate.load(std::memory_order_acquire)) view(list, params);  // 1.13.1
+  if (const auto view = g_layer_view_evaluate.load(std::memory_order_acquire)) view(list, params);  // 2.0.0
   mfgunlock::nr::upscaler::BeforeEvaluate(list, handle, params);  // 1.12.0 (DLSS 5): NR before frame generation
   if (handle == XmxHandle()) {
     const NVSDK_NGX_Result result = mfgunlock::xmx::EvaluateWithoutNvidia(list, params);
@@ -235,7 +235,7 @@ NVSDK_NGX_Result NVSDK_CONV HookedCoreEvaluate(ID3D12GraphicsCommandList* list, 
   if (real == nullptr) return NVSDK_NGX_Result_Fail;
   const bool nvidia_fg = IsNvidiaFg(handle);
   const bool pre_ada_fg = nvidia_fg && mfgunlock::xmx::preada::Admitted() &&
-                          !mfgunlock::xmx::generator::Enabled();  // 1.13.1
+                          !mfgunlock::xmx::generator::Enabled();  // 2.0.0
   if (pre_ada_fg) LogPreAdaFgEvaluate(true, NVSDK_NGX_Result_Success);
   const NVSDK_NGX_Result result = real(list, handle, params, callback);
   if (pre_ada_fg) LogPreAdaFgEvaluate(false, result);
@@ -251,7 +251,7 @@ NVSDK_NGX_Result NVSDK_CONV HookedCoreEvaluate(ID3D12GraphicsCommandList* list, 
   return result;
 }
 NVSDK_NGX_Result NVSDK_CONV HookedCoreRelease(NVSDK_NGX_Handle* handle) {
-  // 1.13.1: NVIDIA's DLSS-G plug-in releases its features while the process ends, after the model's memory is gone:
+  // 2.0.0: NVIDIA's DLSS-G plug-in releases its features while the process ends, after the model's memory is gone:
   // the game crashed as it closed. Nothing needs releasing by then; first, because a lock may never be given back.
   if (process_exit::Underway()) return NVSDK_NGX_Result_Success;
   const mfgunlock::hook::Nesting nest(t_release_depth);
@@ -303,7 +303,7 @@ NVSDK_NGX_Result NVSDK_CONV HookedCreateFeature(ID3D12GraphicsCommandList* list,
     mfgunlock::ampere::provider::g_create_seen.store(true, std::memory_order_release);
     const NVSDK_NGX_Result result = g_real_create_feature(list, feature, parameters, handle);
     mfgunlock::xmx::preada::ObserveCreate(result);
-    // 1.13.1: this return skipped it, so NVIDIA's generated frames were never recognized on RTX 20/30:
+    // 2.0.0: this return skipped it, so NVIDIA's generated frames were never recognized on RTX 20/30:
     // Frame Warp took each for a real frame.
     if (!NgxFailed(result) && handle != nullptr) NoteNvidiaFgCreate(*handle);
     return result;

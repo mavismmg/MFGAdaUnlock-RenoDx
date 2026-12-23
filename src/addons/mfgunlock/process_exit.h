@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// 1.13.1: from MFG-Unlocker 1.8.1 (dashdogy, MIT; scene_feed/PROVENANCE.md).
+// 2.0.0: from MFG-Unlocker 1.8.1 (dashdogy, MIT; scene_feed/PROVENANCE.md).
 #pragma once
 #include <windows.h>
 

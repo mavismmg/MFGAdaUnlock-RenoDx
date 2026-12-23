@@ -516,7 +516,7 @@ inline uint32_t VelocityRank(DXGI_FORMAT viewFormat) noexcept
     case DXGI_FORMAT_R16G16_SNORM: return 5;
     case DXGI_FORMAT_R32G32_FLOAT: return 4;
     case DXGI_FORMAT_R16G16B16A16_UNORM: return 3;   // Unreal 4.26 and later keep depth beside the vector
-    case DXGI_FORMAT_R16G16B16A16_SNORM: return 3;   // MFG Unlock 1.13.1: RE Engine (Resident Evil 4)
+    case DXGI_FORMAT_R16G16B16A16_SNORM: return 3;   // MFG Unlock 2.0.0: RE Engine (Resident Evil 4)
     case DXGI_FORMAT_R8G8_UNORM: return 2;
     case DXGI_FORMAT_R8G8_SNORM: return 2;
     default: return 0;

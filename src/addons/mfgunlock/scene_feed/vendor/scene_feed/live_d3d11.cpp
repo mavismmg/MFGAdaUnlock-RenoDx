@@ -733,7 +733,7 @@ struct State
     ComPtr<ID3D11DeviceContext1> immediate1_;   // the same context, where it has the interface: the discards' table
     ComPtr<ID3D11DeviceContext> recorder_;      // a deferred context of ours: Present's command list is recorded on it
     ComPtr<ID3D11ComputeShader> convert_, convertMs_;
-    // MFG Unlock 1.13.1: vectors of two 32-bit floats (Rise of the Tomb Raider) on their way to the shared texture of two
+    // MFG Unlock 2.0.0: vectors of two 32-bit floats (Rise of the Tomb Raider) on their way to the shared texture of two
     // 16-bit ones: a copy a shader can read, and what it writes.
     ComPtr<ID3D11ComputeShader> narrow_;
     ComPtr<ID3D11Texture2D> wide_;

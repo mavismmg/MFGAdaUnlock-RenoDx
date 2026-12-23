@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-// 1.13.1: DLSS and frame generation in games without DLSS.
+// 2.0.0: DLSS and frame generation in games without DLSS.
 //
 // vendor/ is the scene feed of MFG-Unlocker (dashdogy, MIT; see PROVENANCE.md). It finds the depth, the motion
 // vectors and the camera of a game that never hands them over, or reads them from the game's own FSR or XeSS calls,

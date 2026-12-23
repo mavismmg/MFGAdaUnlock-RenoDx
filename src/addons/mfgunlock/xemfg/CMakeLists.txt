@@ -82,7 +82,7 @@ set(XEMFG_GPU_PASS_SOURCES native_dejitter.cpp native_hud_copy.cpp "${XEMFG_SHAD
   native_ui_mask.cpp "${XEMFG_SHADER_HEADERS}/native_ui_mask_cs.h"
   native_scrgb.cpp "${XEMFG_SHADER_HEADERS}/native_scrgb_vs.h" "${XEMFG_SHADER_HEADERS}/native_scrgb_ps.h")
 
-# 1.13.1: DLSS and frame generation in games without DLSS.
+# 2.0.0: DLSS and frame generation in games without DLSS.
 set(XEMFG_VULKAN_HEADERS "${CMAKE_SOURCE_DIR}/../../../deps/vulkan-headers/include" CACHE PATH
   "Khronos Vulkan-Headers include directory (1.3 or later)")
 set(XEMFG_XVK_PROGRAMS "${CMAKE_SOURCE_DIR}/../../../deps/xvk-programs" CACHE PATH
@@ -95,9 +95,9 @@ add_dependencies(mfgunlock_native_xemfg mfgunlock_panel_shaders)
 target_compile_definitions(mfgunlock_native_xemfg PRIVATE
   $<TARGET_PROPERTY:mfgunlock_release_1_4_5,COMPILE_DEFINITIONS>
   MFGUNLOCK_DUAL_BACKEND MFGUNLOCK_NATIVE_XEMFG UNICODE _UNICODE)
-# 1.13.1: a tester build names itself in the log, the panel and the report. Empty for a release
+# 2.0.0: a tester build names itself in the log, the panel and the report. Empty for a release
 # (tools/Prepare-Release.ps1 refuses one with a label).
-set(MFGUNLOCK_BUILD_LABEL "" CACHE STRING "Test build label, for example 1.13.1-test2; empty for a release")
+set(MFGUNLOCK_BUILD_LABEL "" CACHE STRING "Test build label, for example 2.0.0-test2; empty for a release")
 if(MFGUNLOCK_BUILD_LABEL)
   target_compile_definitions(mfgunlock_native_xemfg PRIVATE "MFGUNLOCK_BUILD_LABEL=\"${MFGUNLOCK_BUILD_LABEL}\"")
 endif()
@@ -179,12 +179,12 @@ target_compile_definitions(ngx_sr_app PRIVATE NOMINMAX UNICODE _UNICODE)
 target_include_directories(ngx_sr_app PRIVATE "${RENODX_SOURCE_DIR}/external/Streamline/external/ngx-sdk/include"
   "${RENODX_SOURCE_DIR}/external/Streamline/include")
 target_link_libraries(ngx_sr_app PRIVATE d3d12 dxgi dxguid d3dcompiler user32 advapi32)
-# 1.13.1: a game with no upscaler, in DirectX 11 or 12 (scene_feed/).
+# 2.0.0: a game with no upscaler, in DirectX 11 or 12 (scene_feed/).
 add_executable(scene_app "${CMAKE_SOURCE_DIR}/scene_app.cpp")
 target_compile_definitions(scene_app PRIVATE NOMINMAX UNICODE _UNICODE)
 target_include_directories(scene_app PRIVATE "${RENODX_SOURCE_DIR}/external/Streamline/external/ngx-sdk/include")
 target_link_libraries(scene_app PRIVATE d3d11 d3d12 dxgi dxguid d3dcompiler user32 advapi32)
-# 1.13.1: a mod that hooks MFG Unlock's sl.dlss_g.dll and waits for the game, as REFramework does.
+# 2.0.0: a mod that hooks MFG Unlock's sl.dlss_g.dll and waits for the game, as REFramework does.
 add_library(stuck_mod SHARED "${CMAKE_SOURCE_DIR}/stuck_mod.cpp")
 target_compile_definitions(stuck_mod PRIVATE NOMINMAX UNICODE _UNICODE)
 target_include_directories(stuck_mod PRIVATE "${RENODX_SOURCE_DIR}/external/Detours/include")
@@ -297,7 +297,7 @@ add_executable(xemfg_latency_pacing_tests "${CMAKE_SOURCE_DIR}/xemfg_latency_pac
 add_test(NAME xemfg_latency_pacing COMMAND xemfg_latency_pacing_tests)
 add_executable(xemfg_pacing_diag_tests "${CMAKE_SOURCE_DIR}/xemfg_pacing_diag_tests.cpp")
 add_test(NAME xemfg_pacing_diag COMMAND xemfg_pacing_diag_tests)
-# 1.13.1 (dashdogy v1.8.0): the wrapped command lists, the pipeline cache and the flip queue's failure record.
+# 2.0.0 (dashdogy v1.8.0): the wrapped command lists, the pipeline cache and the flip queue's failure record.
 add_executable(xemfg_wrapped_list_tests "${CMAKE_SOURCE_DIR}/xemfg_wrapped_list_tests.cpp")
 add_test(NAME xemfg_wrapped_list COMMAND xemfg_wrapped_list_tests)
 add_executable(xemfg_pipeline_blob_cache_tests "${CMAKE_SOURCE_DIR}/xemfg_pipeline_blob_cache_tests.cpp")
@@ -312,7 +312,7 @@ endforeach()
 foreach(target xemfg_wrapped_list_tests xemfg_pipeline_blob_cache_tests xemfg_flip_queue_tests)
   target_compile_definitions(${target} PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
 endforeach()
-# 1.13.1: the decoders of the live Dynamic MFG ceiling and frame generation preset, on NVIDIA's files when this PC
+# 2.0.0: the decoders of the live Dynamic MFG ceiling and frame generation preset, on NVIDIA's files when this PC
 # has them (mapped, never run).
 add_executable(dlssg_live_decode_tests "${CMAKE_SOURCE_DIR}/dlssg_live_decode_tests.cpp"
   vendor/third_party/minhook/src/hde/hde64.c)
@@ -755,7 +755,7 @@ if(EXISTS "${XEMFG_VULKAN_HEADERS}/vulkan/vulkan.h" AND EXISTS "${XEMFG_XVK_PROG
   add_executable(xemfg_vulkan_queue_tests "${CMAKE_SOURCE_DIR}/xemfg_vulkan_queue_tests.cpp")
   set_target_properties(xemfg_vulkan_queue_tests PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
   add_test(NAME xemfg_vulkan_queue COMMAND xemfg_vulkan_queue_tests)
-  # 1.13.1: a Vulkan game with DLSS SR only that looks at the GPU through D3D12 first (RDR2).
+  # 2.0.0: a Vulkan game with DLSS SR only that looks at the GPU through D3D12 first (RDR2).
   add_executable(ngx_sr_vk_app "${CMAKE_SOURCE_DIR}/ngx_sr_vk_app.cpp")
   target_compile_definitions(ngx_sr_vk_app PRIVATE NOMINMAX UNICODE _UNICODE)
   target_include_directories(ngx_sr_vk_app PRIVATE "${XEMFG_VULKAN_HEADERS}"
@@ -764,7 +764,7 @@ if(EXISTS "${XEMFG_VULKAN_HEADERS}/vulkan/vulkan.h" AND EXISTS "${XEMFG_XVK_PROG
   target_compile_features(ngx_sr_vk_app PRIVATE cxx_std_20)
   target_link_libraries(ngx_sr_vk_app PRIVATE d3d12 dxgi dxguid user32 advapi32 winmm)
   target_include_directories(ngx_sr_app PRIVATE "${XEMFG_VULKAN_HEADERS}")  # --vulkan-probe
-  # 1.13.1: a Vulkan game without DLSS (scene_feed/feed_vulkan.cpp).
+  # 2.0.0: a Vulkan game without DLSS (scene_feed/feed_vulkan.cpp).
   add_executable(scene_vk_app "${CMAKE_SOURCE_DIR}/scene_vk_app.cpp")
   target_compile_definitions(scene_vk_app PRIVATE NOMINMAX UNICODE _UNICODE)
   target_include_directories(scene_vk_app PRIVATE "${XEMFG_VULKAN_HEADERS}")

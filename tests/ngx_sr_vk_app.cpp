@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// 1.13.1: a Vulkan game that calls DLSS Super Resolution straight through NGX, without Streamline, and that
+// 2.0.0: a Vulkan game that calls DLSS Super Resolution straight through NGX, without Streamline, and that
 // creates a D3D12 device first to look at the GPU -- what RDR2 does in Vulkan. The Vulkan counterpart of
 // ngx_sr_app.cpp: moving bars at half resolution, NVIDIA's real DLSS SR (nvngx_dlss.dll beside the exe)
 // through the driver's _nvngx.dll, and the upscaled image on a Vulkan swap chain.

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-// 1.13.1: the game ends while MFG Unlock's own Streamline still generates frames.
+// 2.0.0: the game ends while MFG Unlock's own Streamline still generates frames.
 //
 // A game that ends without destroying its swap chain leaves DLSS-G's resources to the plug-in's own clean-up, which
 // Windows runs after sl.common's: sl.dlss_g then read freed state and the game crashed as it closed (access violation in

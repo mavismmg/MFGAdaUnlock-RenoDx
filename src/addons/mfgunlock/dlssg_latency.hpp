@@ -13,7 +13,7 @@ inline void Draw() {
     GetPrivateProfileStringW(L"DLSSG.Latency",L"Output",L"Reflex",text,32,(backend::Directory()/L"MFGAdaUnlock.ini").c_str());
     return std::wstring(text);
   }();
-  // 1.13.1: a readout: Reflex is the only output there is, so there was nothing to choose in the list shown here before.
+  // 2.0.0: a readout: Reflex is the only output there is, so there was nothing to choose in the list shown here before.
   ui::Card card("##dlssg_latency_route");
   ui::Readout("##dlssg_latency_current",T(Str::kActiveLatencyOutput_3ade),T(Str::kNvidiaReflex_dea0),
       T(Str::kPreservesTheGameSNative_8402),ui::Accent);

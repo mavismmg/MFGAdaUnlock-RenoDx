@@ -75,7 +75,7 @@ add_executable(standalone_install_tests standalone_install_tests.cpp)
 target_compile_definitions(standalone_install_tests PRIVATE NOMINMAX)
 target_compile_features(standalone_install_tests PRIVATE cxx_std_20)
 add_test(NAME standalone_install COMMAND standalone_install_tests)
-# 1.13.1: the device interfaces the standalone's core gives out (standalone_device_tests.py, by hand).
+# 2.0.0: the device interfaces the standalone's core gives out (standalone_device_tests.py, by hand).
 add_executable(device_interface_app device_interface_app.cpp)
 target_compile_definitions(device_interface_app PRIVATE NOMINMAX)
 target_compile_features(device_interface_app PRIVATE cxx_std_20)
@@ -90,11 +90,11 @@ add_executable(live_switch_tests live_switch_tests.cpp)
 target_compile_definitions(live_switch_tests PRIVATE NOMINMAX)
 target_compile_features(live_switch_tests PRIVATE cxx_std_20)
 add_test(NAME live_switch COMMAND live_switch_tests)
-# 1.13.1: the frame generation preset changed while the game runs.
+# 2.0.0: the frame generation preset changed while the game runs.
 add_executable(live_settings_tests live_settings_tests.cpp)
 target_compile_features(live_settings_tests PRIVATE cxx_std_20)
 add_test(NAME live_settings COMMAND live_settings_tests)
-# 1.13.1: the depth and motion view, drawn on Windows' software D3D12 device.
+# 2.0.0: the depth and motion view, drawn on Windows' software D3D12 device.
 add_executable(layer_view_tests layer_view_tests.cpp)
 target_compile_definitions(layer_view_tests PRIVATE NOMINMAX)
 target_compile_features(layer_view_tests PRIVATE cxx_std_20)

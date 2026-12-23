@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// 1.13.1: the Dynamic MFG ceiling and the DLSS Frame Generation preset, changed while the game runs
+// 2.0.0: the Dynamic MFG ceiling and the DLSS Frame Generation preset, changed while the game runs
 // (live_settings.hpp), from the game's slSetConstants. Included by addon.cpp after addon_live_switch.inl, only in
 // the native XeMFG build, which carries the instruction decoder; not a standalone file.
 #ifndef MFGUNLOCK_ADDON_FRAGMENTS

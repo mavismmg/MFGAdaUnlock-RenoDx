@@ -1,4 +1,4 @@
-"""1.13.1: frame generation and DLSS in a game without DLSS (scene_feed/), on this machine's GPU.
+"""2.0.0: frame generation and DLSS in a game without DLSS (scene_feed/), on this machine's GPU.
 
 scene_app is a game with no upscaler. Each case runs it with the add-on, "Add frame generation" on, and one backend, and
 reads the log: the depth and vectors were found, the generator took them, DLSS ran where it can.
@@ -42,7 +42,7 @@ BACKENDS = {'dlssg': ['[Backend]', 'Selected=DLSSG', '[DLSSG]', 'AddFrameGenerat
             'xemfg': ['[Backend]', 'Selected=XeMFG', '[XeFG]', f'Multiplier={a.multiplier}', '[DLSSG]', 'AddFrameGeneration=1']}
 CASES = [f'dx{api}-{backend}{more}' for api in (12, 11) for backend in BACKENDS for more in ('-velocity', '')]
 CASES += [f'dx11-{backend}-{more}' for backend in BACKENDS for more in ('dlss11', 'dlss11-low-late', 'dlss11-low-wide', 'ngx11')] if a.updater else []
-CASES += [f'dx{api}-{backend}-velocity-resize' for api in (12, 11) for backend in BACKENDS] + ['dx12-off', 'dx11-off', 'dx12-dlssg-velocity-mod', 'dx11-dlssg-velocity-mod', 'dx12-dlssg-host-mod'] + [f'dx12-{b}-fsr2' for b in BACKENDS]
+CASES += [f'dx{api}-{backend}-velocity-resize' for api in (12, 11) for backend in BACKENDS] + ['dx12-off', 'dx11-off', 'dx12-dlssg-velocity-mod', 'dx11-dlssg-velocity-mod', 'dx12-dlssg-host-mod'] + [f'dx12-{b}-{u}' for b in BACKENDS for u in ('fsr2', 'fsr1')]
 if a.vk_app:  # by hand, as host_vulkan_after_d3d12_tests.py: the Vulkan layer is the standalone's
     CASES = [f'vk-{backend}{more}' for backend in BACKENDS for more in ('-velocity', '', '-velocity-resize')] + ['vk-off']
 NL = '\r\n'
@@ -76,7 +76,7 @@ def run(case):
     ini = [] if backend == 'off' else BACKENDS[backend]
     (d / 'MFGAdaUnlock.ini').write_text(NL.join(ini + a.ini.split(';') + ['']))
     args = [str(d / f'{name}.exe')] + ([] if vulkan else [api]) + [str(a.seconds)]
-    args += [f'--{x}' for x in ('velocity', 'resize', 'abrupt', 'dlss11', 'low', 'late', 'old', 'wide', 'mod', 'ngx11', 'fsr2') if x in parts]
+    args += [f'--{x}' for x in ('velocity', 'resize', 'abrupt', 'dlss11', 'low', 'late', 'old', 'wide', 'mod', 'ngx11', 'fsr2', 'fsr1') if x in parts]
     if 'dlss11' in parts or 'ngx11' in parts or 'host' in parts:  # as the game ships it
         shutil.copy2(a.game_dlss or a.streamline / 'nvngx_dlss.dll', d / 'nvngx_dlss.dll')
     if 'mod' in parts:
@@ -137,6 +137,9 @@ def run(case):
             replaced = [int(n) for n in re.findall(r'status game_inputs .*?replaced=(\d+)', log)]
             if not replaced or replaced[-1] < 60:
                 problems.append(f'DLSS took its place only on {replaced[-1:]} frames')
+        elif 'fsr1' in parts:  # enlarged from the finished picture alone: DLSS has no place there and says so
+            if not dlss or dlss[-1][0] != 'unsupported' or dlss[-1][2] != 'depth_size':
+                problems.append('DLSS did not stay off for the size of the depth')
         elif not dlss or dlss[-1][0] != 'running':
             problems.append('DLSS did not run')
     print(f'{case}: {" | ".join(out.splitlines())[-900:]} -> {"FAIL " + "; ".join(problems) if problems else "ok"}')

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-// 1.13.1: a way out when Add frame generation keeps the game from starting.
+// 2.0.0: a way out when Add frame generation keeps the game from starting.
 //
 // The option is read as the game starts and turned off in the panel, which a game that stops at its first frame never
 // shows: it stopped again at every start (Resident Evil 4). A file beside the game says that its swap chain is being made

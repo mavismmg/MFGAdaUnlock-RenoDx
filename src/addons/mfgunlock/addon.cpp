@@ -150,8 +150,8 @@
 #include "preada_admission.hpp"
 #include "swapchain_format_guard.hpp"
 #include "drs_override.hpp"
-#include "live_settings.hpp"  // 1.13.1
-#include "layer_view.hpp"     // 1.13.1
+#include "live_settings.hpp"  // 2.0.0
+#include "layer_view.hpp"     // 2.0.0
 #if defined(MFGUNLOCK_NATIVE_XEMFG)
 #include "xemfg/vendor/dlssg/dynamic_max_live.h"
 #include "xemfg/vendor/dlssg/preset_reader.h"
@@ -164,10 +164,10 @@
 #include "vram_trace.hpp"
 #include "sl_host.hpp"
 #if defined(MFGUNLOCK_NATIVE_XEMFG)
-#include "scene_feed/feed_host.hpp"        // 1.13.1
+#include "scene_feed/feed_host.hpp"        // 2.0.0
 #include "feed_panel.hpp"
 #include "xemfg/native_scene_feed.hpp"
-#include "./ngx11_hooks.hpp"  // 1.13.1
+#include "./ngx11_hooks.hpp"  // 2.0.0
 #endif
 #include "fg_conflicts.hpp"  // 1.12.2 (item 5)
 #include "streamline_location.hpp"
@@ -191,7 +191,7 @@
 #include "./midpoint.hpp"
 #include "./nvapi_status.hpp"
 #include "./ngx_hook.hpp"
-#include "./process_exit.h"  // 1.13.1
+#include "./process_exit.h"  // 2.0.0
 #include "./ngx_param_vtable.hpp"
 #include "./module_scan.hpp"
 #include "./cuda_temporal.hpp"
@@ -725,7 +725,7 @@ void RestoreParameterVTable() {
 
 #include "./addon_live_switch.inl"  // 1.12.2 (item 3)
 #if defined(MFGUNLOCK_NATIVE_XEMFG)
-#include "./addon_live_settings.inl"  // 1.13.1
+#include "./addon_live_settings.inl"  // 2.0.0
 #endif
 
 #include "./addon_streamline.inl"
@@ -835,7 +835,7 @@ bool PinResident(const char* when) {
 // create_device for Vulkan comes before vkCreateInstance: the vulkan-1 hooks and the provider mode go in there.
 bool OnCreateDeviceXmxVulkan(reshade::api::device_api api, uint32_t& version) {
   if (api != reshade::api::device_api::vulkan) return false;
-  // 1.13.1: a Vulkan game without DLSS presents through DirectX 12 (scene_feed/feed_vulkan.cpp); none of the others then.
+  // 2.0.0: a Vulkan game without DLSS presents through DirectX 12 (scene_feed/feed_vulkan.cpp); none of the others then.
   const uint32_t asked = version;
   if (mfgunlock::scenefeed::BeginVulkan(version)) return version != asked;
   // XMX's provider first (it sets the device's provider edit), then Streamline's hosted mode for games with
@@ -1087,7 +1087,7 @@ void OnInitDevice(reshade::api::device* device) {
     mfgunlock::vramtrace::Install(reinterpret_cast<ID3D12Device*>(device->get_native()));
   }
   // 1.10.0 (sl_host.hpp): Streamline for games that call DLSS SR through NGX only.
-  // 1.13.1: a game without DLSS goes to the scene feed instead (its own Streamline).
+  // 2.0.0: a game without DLSS goes to the scene feed instead (its own Streamline).
   if (SceneFeedOnDevice(device)) {
     if (PinResident("when a game without DLSS created its device")) TryInstallPresetHook();
   } else if (mfgunlock::slhost::Wanted() && device != nullptr && device->get_api() == reshade::api::device_api::d3d12) {
@@ -1133,11 +1133,11 @@ void OnInitCommandQueue(reshade::api::command_queue* /*queue*/) {
 // 1.10.0 (plan 5): the panel's text, by key (i18n/strings.hpp).
 using mfgunlock::i18n::Str;
 using mfgunlock::i18n::T;
-#include "./addon_scene_feed.inl"  // 1.13.1; before the overlay and the panel, which show it
+#include "./addon_scene_feed.inl"  // 2.0.0; before the overlay and the panel, which show it
 #include "./perf_overlay.inl"  // 1.11.0 (O); before the panel, which draws its settings
 #include "./addon_dlss5.inl"   // 1.12.0 (DLSS 5); before the panel, which draws its page
 #include "./addon_framewarp.inl"  // 1.13.0 (Frame Warp); before the panel, which draws its section
-#include "./addon_layer_view.inl"  // 1.13.1; before the panel, which draws its section
+#include "./addon_layer_view.inl"  // 2.0.0; before the panel, which draws its section
 namespace panelwin { inline void DrawSettings(); }  // 1.12.2: the General page draws its section
 #include "./standalone_card.inl"  // 1.12.2 (item 4, stage 3): the Diagnostics page draws it
 #include "./addon_overlay.inl"
@@ -1418,7 +1418,7 @@ void LoadConfig() {
   if (!safe_mode && reshade::get_config_value(nullptr, kConfigSection, "DlssRayReconstructionPreset", value) &&
       value >= 0 && mfgunlock::dlsspreset::IsSelectableRr(static_cast<uint32_t>(value)))
     mfgunlock::dlsspreset::g_rr_selected.store(static_cast<uint32_t>(value), std::memory_order_relaxed);
-  // 1.13.1: with a preset of ours the NVIDIA app's does not win (drs_override.hpp).
+  // 2.0.0: with a preset of ours the NVIDIA app's does not win (drs_override.hpp).
   mfgunlock::drsoverride::g_ngx_presets[0].chosen.store(mfgunlock::dlsspreset::g_selected.load(std::memory_order_relaxed) != 0,
                                                         std::memory_order_relaxed);
   mfgunlock::drsoverride::g_ngx_presets[1].chosen.store(mfgunlock::dlsspreset::g_rr_selected.load(std::memory_order_relaxed) != 0,
@@ -1443,7 +1443,7 @@ void LoadConfig() {
       value >= 0 && mfgunlock::drsoverride::IsSelectable(static_cast<uint32_t>(value)))
     mfgunlock::drsoverride::g_max_multiplier.store(static_cast<uint32_t>(value), std::memory_order_relaxed);
 #if defined(MFGUNLOCK_NATIVE_XEMFG)
-  mfgunlock::drsoverride::g_ceiling_live.store(!safe_mode, std::memory_order_relaxed);  // 1.13.1
+  mfgunlock::drsoverride::g_ceiling_live.store(!safe_mode, std::memory_order_relaxed);  // 2.0.0
 #endif
   if (reshade::get_config_value(nullptr, kConfigSection, "DynamicTargetFPS", value)) {
     if (value < 0 || value > 1000) value = 0;
@@ -1610,7 +1610,7 @@ void LoadConfig() {
 extern "C" __declspec(dllexport) constexpr const char* NAME = "MFG Unlock";
 extern "C" __declspec(dllexport) constexpr const char* DESCRIPTION =
 #if defined(MFGUNLOCK_NATIVE_XEMFG)
-    "MFG Unlock 1.13.0 - DLSS-G and XeMFG backends";
+    "MFG Unlock 2.0.0 - DLSS-G and XeMFG backends";
 #elif defined(MFGUNLOCK_DUAL_BACKEND)
     "Dual Backend Preview X1 - official 1.4.5 base; DLSS-G and XeMFG via OptiScaler; gameplay validation pending";
 #elif defined(MFGUNLOCK_RELEASE_1_4_5)
@@ -1669,7 +1669,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       }
       // 1.10.0 (dashdogy B1): opt-in crash record and dump (crash_record.hpp).
 #if defined(MFGUNLOCK_BUILD_LABEL)
-      // 1.13.1: a tester build records crashes unless [Diagnostics] CrashDump=0: the Frame Warp crash on an
+      // 2.0.0: a tester build records crashes unless [Diagnostics] CrashDump=0: the Frame Warp crash on an
       // RTX 3050 (Miles Morales) ended the log in silence, with nothing to say where.
       if (GetPrivateProfileIntW(L"Diagnostics", L"CrashDump", 1,
                                 (mfgunlock::backend::Directory() / L"MFGAdaUnlock.ini").c_str()) != 0)
@@ -1705,7 +1705,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       }
       const auto saved_backend = mfgunlock::backend::Read();
       mfgunlock::backend::active = mfgunlock::backend::Effective(saved_backend);
-      scenefeeddrive::Startup();  // 1.13.1
+      scenefeeddrive::Startup();  // 2.0.0
 #if defined(MFGUNLOCK_NATIVE_XEMFG) && defined(MFGUNLOCK_XEMFG_VULKAN)
       {
         // 1.10.0: ReShade as the Vulkan layer (ReShade64.dll), not as a D3D/OpenGL proxy DLL.
@@ -1861,7 +1861,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       if (mfgunlock::liveswitch::SettingOn())
         mfgunlock::framecount::internal::g_live_switch_step.store(&LiveSwitchStep, std::memory_order_release);
 #if defined(MFGUNLOCK_NATIVE_XEMFG)
-      // 1.13.1: the same steps, plus the Dynamic MFG ceiling and the frame generation preset.
+      // 2.0.0: the same steps, plus the Dynamic MFG ceiling and the frame generation preset.
       if (!mfgunlock::support::g_safe_mode.load(std::memory_order_relaxed))
         mfgunlock::framecount::internal::g_live_switch_step.store(&LiveSettingsStep, std::memory_order_release);
 #endif
@@ -1924,7 +1924,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       panelwin::Register();  // 1.12.2 (item 4, stage 1)
       dlss5::Register();    // 1.12.0 (DLSS 5)
       framewarp::Register();  // 1.13.0 (Frame Warp); after DLSS 5, so it warps NR's frame
-      layerviewdrive::Register();  // 1.13.1; after both, so it is the last over the game's frame
+      layerviewdrive::Register();  // 2.0.0; after both, so it is the last over the game's frame
       reshade::register_event<reshade::addon_event::finish_present>(OnFinishPresent);
       break;
     }
@@ -1956,7 +1956,7 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
       perfosd::Unregister();
       panelwin::Unregister();
       dlss5::Unregister();
-      layerviewdrive::Unregister();  // 1.13.1
+      layerviewdrive::Unregister();  // 2.0.0
       framewarp::Unregister();
       reshade::unregister_event<reshade::addon_event::init_command_queue>(OnInitCommandQueue);
       reshade::unregister_event<reshade::addon_event::destroy_swapchain>(OnDestroySwapchain);

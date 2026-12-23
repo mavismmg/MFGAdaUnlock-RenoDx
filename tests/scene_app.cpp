@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// 1.13.1: a game without any upscaler or frame generation, for scene_feed/: a field of cubes seen by a moving camera,
+// 2.0.0: a game without any upscaler or frame generation, for scene_feed/: a field of cubes seen by a moving camera,
 // drawn into a float target with its depth (and motion vectors, with --velocity), tone mapped into the back buffer,
 // with a bar of interface over it.
 //
@@ -113,6 +113,21 @@ SamplerState s_linear : register(s0);
   float4 old = r_internal_upscaled_color.SampleLevel(s_linear, uv - m, 0);
   rw_internal_upscaled_color[p.xy] = lerp(old, now, edge < 1 ? 0.5 : 1);
 }
+// FSR 1: the game's own temporal anti-aliasing at the scene's size, and that picture made large from itself alone.
+[numthreads(8, 8, 1)] void TemporalCs(uint3 p : SV_DispatchThreadID) {
+  float2 uv = (p.xy + 0.5) / float2(iRenderSize);
+  float4 now = r_input_color.SampleLevel(s_linear, uv + fJitter / float2(iRenderSize), 0);
+  float2 m = r_input_motion_vectors.SampleLevel(s_linear, uv, 0);
+  float4 old = r_internal_upscaled_color.SampleLevel(s_linear, uv - m, 0);
+  rw_internal_upscaled_color[p.xy] = lerp(old, now, r_input_depth[p.xy] < 1 ? 0.1 : 1);
+}
+[numthreads(64, 1, 1)] void EnlargeCs(uint3 group : SV_GroupID, uint i : SV_GroupIndex) {
+  uint2 p = group.xy * 16 + uint2(i % 8, i / 8);
+  for (uint k = 0; k < 4; ++k) {
+    uint2 at = p + uint2(k & 1, k >> 1) * 8;
+    rw_upscaled_output[at] = r_internal_upscaled_color.SampleLevel(s_linear, (at + 0.5) / float2(iDisplaySize), 0);
+  }
+}
 [numthreads(64, 1, 1)] void SharpenCs(uint3 group : SV_GroupID, uint i : SV_GroupIndex) {
   uint2 p = group.xy * 16 + uint2(i % 8, i / 8);
   for (uint k = 0; k < 4; ++k) { uint2 at = p + uint2(k & 1, k >> 1) * 8; rw_upscaled_output[at] = r_internal_upscaled_color[at]; }
@@ -151,6 +166,7 @@ XMMATRIX View(double t, UINT w, UINT h) {
 struct App {
   bool velocity = false;
   bool fsr2 = false;  // DirectX 12: the scene at two thirds, made large by an upscaler built into the app
+  bool fsr1 = false;  // with fsr2: that upscaler is the app's own anti-aliasing and FSR 1's two passes
   HWND window = nullptr;
   UINT width = 1280, height = 720;
   virtual ~App() = default;
@@ -462,7 +478,26 @@ struct App12 final : App {
     return out;
   }
   // The upscaler's textures, and for each of its two turns five to read and four to write.
+  void SpatialUpscaler() {
+    for (auto& image : upscaled) image = Image(scene_width, scene_height, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    dilated = Image(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT);  // the large image, before its sharpening
+    sharpened = Image(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    const UINT step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    auto at = srvs->GetCPUDescriptorHandleForHeapStart();
+    device->CreateShaderResourceView(sharpened.Get(), nullptr, at);
+    D3D12_SHADER_RESOURCE_VIEW_DESC far_view{DXGI_FORMAT_R32_FLOAT, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING};
+    far_view.Texture2D.MipLevels = 1;
+    const auto table = [&](std::initializer_list<ID3D12Resource*> reads, ID3D12Resource* write) {
+      for (auto* r : reads) { at.ptr += step; device->CreateShaderResourceView(r, r == depth.Get() ? &far_view : nullptr, at); }
+      for (UINT k = 0; k < 4; ++k) { at.ptr += step; device->CreateUnorderedAccessView(write, nullptr, nullptr, at); }
+    };
+    for (UINT t = 0; t < 2; ++t) table({depth.Get(), motion.Get(), color.Get(), color.Get(), upscaled[t ^ 1].Get()}, upscaled[t].Get());
+    for (UINT t = 0; t < 2; ++t) { auto* const r = upscaled[t].Get(); table({r, r, r, r, r}, dilated.Get()); }
+    auto* const large = dilated.Get();
+    table({large, large, large, large, large}, sharpened.Get());
+  }
   void Upscaler() {
+    if (fsr1) return SpatialUpscaler();
     dilated = Image(scene_width, scene_height, DXGI_FORMAT_R16G16_FLOAT);
     for (auto& image : upscaled) image = Image(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT);
     sharpened = Image(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT);
@@ -494,7 +529,7 @@ struct App12 final : App {
     ComPtr<ID3DBlob> blob, errors;
     Check(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors), "serialize the upscaler's");
     Check(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&up_root)), "the upscaler's root");
-    const char* const entries[4]{"DilateCs", "AccumulateCs", "SharpenCs", "MeasureCs"};
+    const char* const entries[4]{fsr1 ? "TemporalCs" : "DilateCs", fsr1 ? "EnlargeCs" : "AccumulateCs", "SharpenCs", "MeasureCs"};
     for (UINT k = 0; k < 4; ++k) {
       const auto code = CompileUpscaler(entries[k]);
       D3D12_COMPUTE_PIPELINE_STATE_DESC d{up_root.Get(), {code->GetBufferPointer(), code->GetBufferSize()}};
@@ -515,10 +550,16 @@ struct App12 final : App {
     Move(depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     list->SetComputeRootSignature(up_root.Get());
     list->SetComputeRootConstantBufferView(1, numbers);
-    pass(3, turn * 2, exposure.Get(), 1, 1);
-    pass(0, turn * 2, dilated.Get(), scene_width, scene_height);
-    pass(1, turn * 2, upscaled[turn].Get(), width, height);
-    pass(2, turn * 2 + 1, sharpened.Get(), width, height, 16);
+    if (fsr1) {
+      pass(0, turn, upscaled[turn].Get(), scene_width, scene_height);
+      pass(1, 2 + turn, dilated.Get(), width, height, 16);
+      pass(2, 4, sharpened.Get(), width, height, 16);
+    } else {
+      pass(3, turn * 2, exposure.Get(), 1, 1);
+      pass(0, turn * 2, dilated.Get(), scene_width, scene_height);
+      pass(1, turn * 2, upscaled[turn].Get(), width, height);
+      pass(2, turn * 2 + 1, sharpened.Get(), width, height, 16);
+    }
     Move(depth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
     turn ^= 1;
   }
@@ -594,7 +635,7 @@ struct App12 final : App {
     };
     heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kFrames + 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, rtvs);
     heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, dsvs);
-    heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 37, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, srvs);
+    heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 46, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, srvs);
     rtv_size = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
     D3D12_ROOT_PARAMETER params[3]{};
@@ -744,12 +785,13 @@ int main(int argc, char** argv) {
   if (argc < 2) Fail("usage: scene_app <11|12> [seconds] [--velocity] [--resize]");
   const int api = std::atoi(argv[1]);
   double seconds = 10;
-  bool velocity = false, resize = false, orderly = true, dlss11 = false, ngx11 = false, low = false, late = false, old = false, wide = false, fsr2 = false;
+  bool velocity = false, resize = false, orderly = true, dlss11 = false, ngx11 = false, low = false, late = false, old = false, wide = false, fsr2 = false, fsr1 = false;
   for (int i = 2; i < argc; ++i) {
     if (!std::strcmp(argv[i], "--velocity")) velocity = true;
     else if (!std::strcmp(argv[i], "--mod")) LoadLibraryW(L"stuck_mod.dll");  // a mod that waits for the game to run
     else if (!std::strcmp(argv[i], "--resize")) resize = true;
     else if (!std::strcmp(argv[i], "--fsr2")) fsr2 = velocity = true;       // DirectX 12: an upscaler built into the app
+    else if (!std::strcmp(argv[i], "--fsr1")) fsr1 = fsr2 = velocity = true;  // the same, with FSR 1 after the app's own anti-aliasing
     else if (!std::strcmp(argv[i], "--dlss11")) dlss11 = velocity = true;  // DirectX 11: the game's own DLSS, in every frame
     else if (!std::strcmp(argv[i], "--ngx11")) ngx11 = true;               // DirectX 11: it only starts and ends NGX
     else if (!std::strcmp(argv[i], "--low")) low = true;                    // with --dlss11: it upscales
@@ -776,6 +818,7 @@ int main(int argc, char** argv) {
   App& app = api == 11 ? static_cast<App&>(app11) : app12;
   app.velocity = velocity;
   app.fsr2 = fsr2;
+  app.fsr1 = fsr1;
   RECT rect{0, 0, LONG(app.width), LONG(app.height)};
   AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE);
   app.window = CreateWindowExW(WS_EX_TOPMOST, c.lpszClassName, L"scene_app", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 60 + int(GetCurrentProcessId() % 16) * 40, 60 + int(GetCurrentProcessId() % 7) * 40, rect.right - rect.left,

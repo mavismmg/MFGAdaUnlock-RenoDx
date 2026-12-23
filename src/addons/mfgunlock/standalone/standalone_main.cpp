@@ -41,7 +41,7 @@ BOOL APIENTRY ReShadeCoreDllMain(HMODULE module, DWORD reason, LPVOID reserved);
 
 // The add-on finds out it runs in the standalone by this export of the module it registered with
 // (the panel's standalone card, standalone_install.hpp). Never "ReShade...": see hide_exports.py.
-extern "C" __declspec(dllexport) const char *MFGUnlockCoreVersion = "1.13.0";
+extern "C" __declspec(dllexport) const char *MFGUnlockCoreVersion = "2.0.0";
 namespace reshade {
 std::filesystem::path mfgunlock_embedded_addon_folder();
 std::vector<std::filesystem::path> mfgunlock_core_addon_files();

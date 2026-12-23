@@ -987,7 +987,7 @@ NVSDK_NGX_Result NVSDK_CONV NgxEvaluate(VkCommandBuffer command,const NVSDK_NGX_
   return ngxEvaluate(command,handle,params,callback);
 }
 NVSDK_NGX_Result NVSDK_CONV NgxRelease(NVSDK_NGX_Handle* handle) {
-  if(process_exit::Underway()) return NVSDK_NGX_Result_Success; // 1.13.1, before any lock
+  if(process_exit::Underway()) return NVSDK_NGX_Result_Success; // 2.0.0, before any lock
   if(auto* provided=handle?FindProvider(handle):nullptr) {
     { std::lock_guard guard(featureLock); providerFeatures.erase(handle); features.erase(handle); }
     const auto released=static_cast<NVSDK_NGX_Result>(xess_vulkan_provider::ReleaseFeature(provided->feature));
@@ -1068,7 +1068,7 @@ bool Enabled() noexcept {
 }
 
 bool BeforeInstance(uint32_t& apiVersion) noexcept {
-  // 1.13.1: a Vulkan game without DLSS presents through DirectX 12 (scene_feed/feed_vulkan.cpp), with XeFG on that chain.
+  // 2.0.0: a Vulkan game without DLSS presents through DirectX 12 (scene_feed/feed_vulkan.cpp), with XeFG on that chain.
   if(const uint32_t asked=apiVersion; scenefeed::BeginVulkan(apiVersion)) return apiVersion!=asked;
   if(!Enabled()) return false;
   xess_vulkan::Configure(false,true,frames.load());

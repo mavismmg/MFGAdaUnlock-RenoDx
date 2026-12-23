@@ -28,7 +28,7 @@
     int force = static_cast<int>(mfgunlock::framecount::g_force_multiplier.load(std::memory_order_relaxed));
     int force_choice = force == 0 ? 0 : force - 1;
     const char* kMultiplierModes[] = {T(Str::kGame_2327), "2x", "3x", "4x", "5x", "6x"};
-    // 1.13.1: only 2x where 3x to 6x are not applied, and nothing to pick while Dynamic MFG picks it.
+    // 2.0.0: only 2x where 3x to 6x are not applied, and nothing to pick while Dynamic MFG picks it.
     const bool only_2x = mfgunlock::forcepolicy::StreamlineBlocksMultiFrame(
         mfgunlock::framecount::g_active_streamline_version.load(std::memory_order_acquire), 2);
     ui::SettingOrLocked("##frame_multiplier_row", T(Str::kFrameMultiplier_4a05), T(Str::kGameControlledPreservesTheMultiplier_c085),
@@ -93,7 +93,7 @@
       int dynamic_target = static_cast<int>(
           mfgunlock::framecount::g_dynamic_target_fps.load(
               std::memory_order_relaxed));
-      // 1.13.1: with the driver's VSync on, Streamline ignores the target.
+      // 2.0.0: with the driver's VSync on, Streamline ignores the target.
       const char* target_locked = driver_vsync_active ? T(Str::kOutputTargetIgnoredFollowsRefresh_c01d) : nullptr;
       ui::SettingOrLocked("##dynamic_target_row", T(Str::kDynamicOutputTarget_dc54), T(Str::kSetsDynamicMfgSRequested_0d45),
                           target_locked, [&] {
@@ -130,7 +130,7 @@
           ceiling_color = ui::Accent;
         } else if (live && answered != UINT32_MAX && !in_use &&
                    !mfgunlock::livesettings::g_ceiling_needs_restart.load(std::memory_order_relaxed)) {
-          ceiling_status = T(Str::kDlssgPresetPending_n115);  // 1.13.1: at the game's next frame
+          ceiling_status = T(Str::kDlssgPresetPending_n115);  // 2.0.0: at the game's next frame
         } else if (answered != UINT32_MAX && !in_use) {
           char restart_text[256]{};
           std::snprintf(restart_text, sizeof(restart_text), T(Str::kCeilingRestart_u12), answered + 1);
@@ -276,7 +276,7 @@
       if (ui::SectionHeader(T(Str::kFeedSection_e36), add_wanted || add_running, T(Str::kExperimentalTag_p3))) {
         ui::Card add_card("##add_fg_card");
         toggle(adv::kRoutes[3], T(Str::kAddFgToggle_p8));
-        // 1.13.1: the route, the data and the files are details; a problem with any of them is said above them.
+        // 2.0.0: the route, the data and the files are details; a problem with any of them is said above them.
         const char* files_folder = nullptr;
         bool files_ok = false, files_from_override = false;
         Str route = Str::kCount, route_help = Str::kCount;
@@ -315,7 +315,7 @@
         using H = mfgunlock::slhost::State;
         bool fed = false;
 #if defined(MFGUNLOCK_NATIVE_XEMFG)
-        // 1.13.1: a game without DLSS, or one with anti-cheat (scene_feed/).
+        // 2.0.0: a game without DLSS, or one with anti-cheat (scene_feed/).
         if (add_wanted == add_running && add_running && vk_host == 0) {
           fed = ui::feed::Draw(true, mfgunlock::slhost::Current() >= mfgunlock::slhost::State::kReady);
         }
@@ -432,7 +432,7 @@
         }
       }
       };
-      // 1.13.1: where frame generation comes from this section, it goes right under the method.
+      // 2.0.0: where frame generation comes from this section, it goes right under the method.
       if (add_wanted || add_running) {
         draw_add_fg();
         draw_frame_rate();

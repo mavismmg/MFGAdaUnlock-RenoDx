@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# 1.13.1: the scene feed (DLSS and frame generation in games without DLSS). feed_host.hpp says what it is.
+# 2.0.0: the scene feed (DLSS and frame generation in games without DLSS). feed_host.hpp says what it is.
 # Its own static library: shim/rename.h renames the helpers it shares with xemfg/vendor.
 set(SCENE_FEED_DIR "${CMAKE_CURRENT_LIST_DIR}")
 add_library(mfgunlock_scene_feed STATIC EXCLUDE_FROM_ALL

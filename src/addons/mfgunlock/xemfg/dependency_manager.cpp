@@ -254,7 +254,7 @@ void RunStreamline(bool repair) noexcept {
       const auto name=entry.at("name").get<std::string>();
       const auto path=folder/std::wstring(name.begin(),name.end());
       if(!std::filesystem::exists(path)) {
-        // 1.13.1: sl.dlss.dll and nvngx_dlss.dll give DLSS to games without it; frame generation runs without them.
+        // 2.0.0: sl.dlss.dll and nvngx_dlss.dll give DLSS to games without it; frame generation runs without them.
         if(entry.at("required").get<bool>()) ++next.missing;
         else if(path.extension()==L".dll") ++next.dlss_missing;
         continue;

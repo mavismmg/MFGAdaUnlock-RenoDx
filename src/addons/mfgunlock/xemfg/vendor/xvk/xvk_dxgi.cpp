@@ -718,7 +718,7 @@ void SwapChain::PresentThread()
             if (vk.vkQueueSubmit2(slot->queue, 1, &submit, frame.fence) != VK_SUCCESS) {
                 device_->Fault("present thread submit");
             } else {
-                slot->submitted = signals[2].value;   // 1.13.1 (dashdogy v1.8.0): Progress() only prepares the value
+                slot->submitted = signals[2].value;   // 2.0.0 (dashdogy v1.8.0): Progress() only prepares the value
                 VkPresentInfoKHR present{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
                 present.waitSemaphoreCount = 1;
                 present.pWaitSemaphores = &renderDone_[image];

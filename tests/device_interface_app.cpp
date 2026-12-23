@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// 1.13.1: asks the D3D12 device it gets for ID3D12Device14 to ID3D12Device17 and for the device behind
+// 2.0.0: asks the D3D12 device it gets for ID3D12Device14 to ID3D12Device17 and for the device behind
 // ReShade's wrapper, and prints what each answered. standalone_device_tests.py runs it with the standalone
 // beside it as dxgi.dll and judges the lines. No window, no presents.
 // Windows' own D3D12 may end at ID3D12Device14: the newer ones come from the Agility SDK in .\D3D12.

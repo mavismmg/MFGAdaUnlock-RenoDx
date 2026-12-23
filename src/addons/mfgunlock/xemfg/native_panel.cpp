@@ -211,7 +211,7 @@ void Draw() {
     }
   }
 #ifndef MFGUNLOCK_UI_PREVIEW
-  // 1.13.1: games without DLSS, the same switch as on the DLSS-G page.
+  // 2.0.0: games without DLSS, the same switch as on the DLSS-G page.
   if(page==PanelPage::General) {
     const auto& option=ui::advanced::kRoutes[3];
     const bool wanted=ui::advanced::Current(option)==L"1";

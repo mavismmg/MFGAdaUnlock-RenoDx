@@ -27,7 +27,7 @@ uint32_t logBudget{};
 bool Enabled() {
   static const bool enabled=[] {
     const auto ini=backend::Directory()/L"MFGAdaUnlock.ini";
-    // 1.13.1: with no choice saved, "Add frame generation" (off by default) turns it on.
+    // 2.0.0: with no choice saved, "Add frame generation" (off by default) turns it on.
     const int chosen=int(GetPrivateProfileIntW(L"Adapters",L"DlssSr",-1,ini.c_str()));
     if(chosen>=0) return chosen!=0;
     return GetPrivateProfileIntW(L"DLSSG",L"AddFrameGeneration",0,ini.c_str())!=0;
@@ -145,7 +145,7 @@ NVSDK_NGX_Result NVSDK_CONV EvaluateHook(ID3D12GraphicsCommandList* list,const N
   return result;
 }
 NVSDK_NGX_Result NVSDK_CONV ReleaseHook(NVSDK_NGX_Handle* handle) {
-  if(process_exit::Underway()) return NVSDK_NGX_Result_Success; // 1.13.1, before any lock
+  if(process_exit::Underway()) return NVSDK_NGX_Result_Success; // 2.0.0, before any lock
   if(handle) { std::lock_guard guard(lock); superSampling.erase(handle); }
   if(handle)
     if(const auto released=nrbridge::g_released.load(std::memory_order_acquire)) released(handle);

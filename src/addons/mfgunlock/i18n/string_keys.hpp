@@ -1265,7 +1265,7 @@ enum class Str : unsigned {
   kPanelWindowScaleDesc_w11,
   // 1.13.0: shortcuts set by pressing them in the panel.
   kKeyCapturePrompt_k1,
-  // 1.13.1: the depth and motion view (addon_layer_view.inl).
+  // 2.0.0: the depth and motion view (addon_layer_view.inl).
   kLayerView_v1,
   kLayerViewDesc_v2,
   kLayerViewDepth_v3,
@@ -1362,6 +1362,7 @@ enum class Str : unsigned {
   kDiagRuntime_u46,
   kDiagMfg_u47,
   kDiagPatches_u48,
+  kFeedSpatial_u49,
   kCount
 };
 }  // namespace mfgunlock::i18n

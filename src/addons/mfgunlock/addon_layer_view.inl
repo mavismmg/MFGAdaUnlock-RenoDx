@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// 1.13.1: the depth and motion view (layer_view.hpp): the inputs from frame generation's own NGX call or, with it
+// 2.0.0: the depth and motion view (layer_view.hpp): the inputs from frame generation's own NGX call or, with it
 // off, from the game's Streamline tags; drawn at ReShade's present, under the panel. Included by addon.cpp; not a
 // standalone file.
 #ifndef MFGUNLOCK_ADDON_FRAGMENTS

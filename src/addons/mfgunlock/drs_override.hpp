@@ -20,7 +20,7 @@
 // "Preset A selected, disabling UIR", "Preset B selected, enabling UIR".
 // The provider caches the read, so a change applies after a restart.
 //
-// 1.13.1: both also change while the game runs (addon_live_settings.inl), when
+// 2.0.0: both also change while the game runs (addon_live_settings.inl), when
 // NVIDIA's files are recognized; what is answered here is where they start.
 #include <windows.h>
 #include <intrin.h>
@@ -57,7 +57,7 @@ inline std::atomic<uint32_t> g_fg_preset{0};
 inline std::atomic<uint32_t> g_fg_preset_driver{UINT32_MAX};
 // What the provider was given at its last read (UINT32_MAX: not read yet).
 inline std::atomic<uint32_t> g_fg_preset_read{UINT32_MAX};
-// The preset in use (the provider reads it once; 1.13.1: or a live change).
+// The preset in use (the provider reads it once; 2.0.0: or a live change).
 inline std::atomic<uint32_t> g_fg_preset_startup{0};
 // 1.12.2: SL_DLSS_OVERRIDE for the Streamline runtime selection (0 = untouched, 1 = on, 2 = off),
 // latched at startup like the selection; read by sl.interposer inside slInit.
@@ -65,7 +65,7 @@ inline std::atomic<uint32_t> g_sl_override{0};
 inline std::atomic<uint32_t> g_sl_override_driver{UINT32_MAX};
 inline std::atomic<uint32_t> g_sl_override_read{UINT32_MAX};
 
-// 1.13.1 (addon_live_settings.inl): the ceiling is answered with Auto too, so it can change later. Set at load.
+// 2.0.0 (addon_live_settings.inl): the ceiling is answered with Auto too, so it can change later. Set at load.
 inline std::atomic_bool g_ceiling_live{false};
 // Every ceiling given to a sl.dlss_g so far (bit n: n generated frames), and how many reads there were.
 inline std::atomic<uint32_t> g_ceiling_given{0};
@@ -86,7 +86,7 @@ inline void NotePresetReader(void* caller) {
   }
 }
 
-// 1.13.1: the NVIDIA app's Super Resolution [0] and Ray Reconstruction [1] presets. `chosen`: the panel has one of its
+// 2.0.0: the NVIDIA app's Super Resolution [0] and Ray Reconstruction [1] presets. `chosen`: the panel has one of its
 // own; `taken`: the model was told there is no override, so the panel's choice reaches it.
 struct NgxPreset {
   std::atomic_bool chosen{false}, taken{false};
@@ -110,7 +110,7 @@ inline GetSettingFn g_real_get_setting = nullptr;
 using GetGlobalProfileFn = int(__cdecl*)(void* session, void** profile);
 inline GetGlobalProfileFn g_get_global_profile = nullptr;
 
-// 1.13.1: a setting the game's profile does not have, in the global profile. Streamline asks there next, and only
+// 2.0.0: a setting the game's profile does not have, in the global profile. Streamline asks there next, and only
 // when the first read finds nothing, which an answer of ours would hide.
 inline bool GlobalValue(void* session, uint32_t setting_id, uint32_t& value) {
   void* profile = nullptr;
@@ -155,7 +155,7 @@ inline void LogRead(uint32_t id, int result, uint32_t value, const Answer& answe
   reshade::log::message(reshade::log::level::info, text.str().c_str());
 }
 
-// 1.13.1 (scene_feed/feed_host.hpp OnDrsRead): NGX's question whether it may take NVIDIA's downloaded DLSS models.
+// 2.0.0 (scene_feed/feed_host.hpp OnDrsRead): NGX's question whether it may take NVIDIA's downloaded DLSS models.
 inline std::atomic<int (*)(uint32_t, int, void*, HMODULE) noexcept> g_feed_read{nullptr};
 inline int __cdecl HookedGetSetting(void* session, void* profile, uint32_t setting_id, void* setting) {
   const int result = g_real_get_setting(session, profile, setting_id, setting);
@@ -195,7 +195,7 @@ inline int __cdecl HookedGetSetting(void* session, void* profile, uint32_t setti
   }
   if (setting_id == kFgPresetSelection) {
     NotePresetReader(_ReturnAddress());
-    g_fg_preset_startup.store(preset, std::memory_order_relaxed);  // 1.13.1: what this session runs with
+    g_fg_preset_startup.store(preset, std::memory_order_relaxed);  // 2.0.0: what this session runs with
     g_fg_preset_answered.store(answer.answer, std::memory_order_relaxed);
     g_fg_preset_driver_found.store(driver_has, std::memory_order_relaxed);
     g_fg_preset_driver.store(driver_value, std::memory_order_relaxed);
@@ -234,7 +234,7 @@ inline void TryInstall(bool may_load = false) {
       reshade::log::message(reshade::log::level::warning, "mfgunlock: NvAPI_DRS_GetSetting not found; the Dynamic MFG ceiling and the frame generation preset are unavailable.");
       return;
     }
-    g_get_global_profile = reinterpret_cast<GetGlobalProfileFn>(query(kGetGlobalProfileId));  // 1.13.1
+    g_get_global_profile = reinterpret_cast<GetGlobalProfileFn>(query(kGetGlobalProfileId));  // 2.0.0
     g_real_get_setting = reinterpret_cast<GetSettingFn>(target);
     if (hook::InstallOne(reinterpret_cast<void**>(&g_real_get_setting), reinterpret_cast<void*>(&HookedGetSetting)))
       g_hooked.store(true, std::memory_order_release);

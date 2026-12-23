@@ -2135,7 +2135,7 @@ int RunTaa(bool checked)
     if (!traced.others) return Fail("TAA: the half-size effect was not met on the way back from the screen");
     if (traced.temporal != 1 || !live12::PassLayout()) return Fail("TAA: a half-size effect was taken for a second anti-aliasing pass");
 
-    // V1.8.1: the scene's depth stays usable while both queues read it at once. MFG Unlock 1.13.1: also where nothing says
+    // V1.8.1: the scene's depth stays usable while both queues read it at once. MFG Unlock 2.0.0: also where nothing says
     // that the presenting queue comes after the compute queue's read (RE Engine): it is read by a shader, in its state.
     if (!capture.depthFresh) return Fail("TAA: no depth before the second queue");
     const auto sameDepth = [&] {

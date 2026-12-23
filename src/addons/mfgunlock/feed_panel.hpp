@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-// 1.13.1: what "Games without frame generation" shows for a game without DLSS (scene_feed/feed_host.hpp). Drawn by the
+// 2.0.0: what "Games without frame generation" shows for a game without DLSS (scene_feed/feed_host.hpp). Drawn by the
 // DLSS-G page (overlay_page_general.inl) and the XeMFG page (xemfg/native_panel.cpp).
 #include <cstdio>
 #include <cstring>
@@ -22,7 +22,7 @@ inline const scenefeed::Status& Current() {
   }
   return status;
 }
-// 1.13.1: how the game is served, for the callers' "Technical details".
+// 2.0.0: how the game is served, for the callers' "Technical details".
 inline void Details() {
   const auto& s = Current();
   if (!s.wanted) return;
@@ -95,6 +95,8 @@ inline bool Draw(bool dlssg, bool hosted = false) {
       StatusChip(line, Accent);
     } else if (std::strncmp(s.dlss_why, "missing_", 8) == 0) {
       StatusChip(T(Str::kFeedDlssFiles_e27), Warning);
+    } else if (seated && s.feeding && std::strcmp(s.dlss_why, "depth_size") == 0) {
+      StatusChip(T(Str::kFeedSpatial_u49), Warning);  // the scene is smaller than the picture it was given
     } else if (seated && s.feeding && s.dlss_why[0] != '\0') {
       std::snprintf(line, sizeof(line), T(Str::kFeedDlssNot_e26), s.dlss_why);
       StatusChip(line, Warning);

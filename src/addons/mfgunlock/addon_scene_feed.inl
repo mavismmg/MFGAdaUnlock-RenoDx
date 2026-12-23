@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// 1.13.1: DLSS and frame generation in games without DLSS (scene_feed/feed_host.hpp): what the feed asks of the addon,
+// 2.0.0: DLSS and frame generation in games without DLSS (scene_feed/feed_host.hpp): what the feed asks of the addon,
 // the device events, and the panel's part in "Games without frame generation". Included by addon.cpp; not a standalone
 // file.
 #ifndef MFGUNLOCK_ADDON_FRAGMENTS

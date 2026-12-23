@@ -71,7 +71,7 @@ inline void Observe(reshade::api::swapchain* swapchain) {
 inline void Draw() {
   const bool requested=Preference();
   std::shared_ptr<WindowControl> value; { std::lock_guard guard(mutex); value=controller; }
-  if(!value && !requested) return;  // 1.13.1: the game's own window: nothing to say
+  if(!value && !requested) return;  // 2.0.0: the game's own window: nothing to say
   const auto state=value?value->Snapshot():WindowStatus{};
   ui::Readout("##dlssg_display_state",T(Str::kDisplayMode_u15),T(state.pending?Str::kDisplayPending_u16:
       state.mode==DisplayMode::ManagedBorderless?Str::kDisplayBorderless_u17:

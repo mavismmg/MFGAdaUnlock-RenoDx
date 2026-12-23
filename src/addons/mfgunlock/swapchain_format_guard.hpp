@@ -23,7 +23,7 @@ namespace mfgunlock::scguard {
 inline std::atomic<uint32_t> g_requested{0};  // reshade::api::format, typeless
 inline std::atomic<uint32_t> g_created{0};
 inline std::atomic<uint64_t> g_created_seq{0};
-inline std::atomic<uint64_t> g_changes{0};  // 1.13.1: swap chains created in another format than requested
+inline std::atomic<uint64_t> g_changes{0};  // 2.0.0: swap chains created in another format than requested
 
 inline uint32_t Typeless(reshade::api::format format) {
   return static_cast<uint32_t>(reshade::api::format_to_typeless(format));

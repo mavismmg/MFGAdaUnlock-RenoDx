@@ -206,18 +206,18 @@ reads it once when it starts. The addon answers that read in the game's process 
 the ceiling chosen in the panel, so NVIDIA's own Dynamic MFG never picks more; the
 driver profile, the NVIDIA app and other games are unchanged. **Auto** keeps the
 driver's value. Streamline reads the value only at startup and keeps a copy. Since
-1.13.1 the addon changes that copy when you change the ceiling during play: it finds
+2.0.0 the addon changes that copy when you change the ceiling during play: it finds
 the place from the plugin's own code, not from its version, and writes only over a
 value it gave itself. If the plugin is not recognized, nothing is written and the
 panel says that a restart is needed.
 
-**DLSS Frame Generation preset, during play** (1.13.1). NVIDIA's runtime reads the
+**DLSS Frame Generation preset, during play** (2.0.0). NVIDIA's runtime reads the
 preset when it starts frame generation. To change it, the addon turns frame generation
 off for a moment, waits for NVIDIA's runtime to release it, and turns it on again so
 the new preset is read. RTX 20/30, Vulkan games, **Add frame generation** and runtime
 files that are not recognized keep the restart.
 
-**Depth and motion view** (1.13.1, end of the Quality page). Draws over the game what
+**Depth and motion view** (2.0.0, end of the Quality page). Draws over the game what
 frame generation receives, in Direct3D 12 games. Depth: red is near, violet far, black
 the sky. Motion: the colour is the direction and the brightness the speed; an object
 that moves and stays black has no motion vectors, which is why it ghosts in generated

@@ -167,7 +167,7 @@ int main(int argc, char** argv) {
   bool allocate = false;
   bool debug = false;
   bool assume = false;
-  bool vulkan_probe = false;  // 1.13.1: a Vulkan instance comes and goes between the device and the swap chain
+  bool vulkan_probe = false;  // 2.0.0: a Vulkan instance comes and goes between the device and the swap chain
   int sl_mode = 0;
   bool abrupt = false;  // ends the process without letting go of anything, as many games do
   bool sl_factory = false;  // 1.11.0 (R4): the swap chain on the hosted Streamline's factory, as RenoDX DLSS does

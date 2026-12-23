@@ -1938,6 +1938,42 @@
    "notes": "4x with the 1.11.0 performance overlay",
    "source": "mavismmg, MFG Unlock 1.11.0",
    "date": "2026-11-22"
+  },
+  {
+   "game": "Resident Evil 4 Remake",
+   "backend": "XeMFG DLSS-G",
+   "api": "DX12",
+   "gpu": "RTX 4070 SUPER",
+   "streamline": "2.14.16",
+   "provider": "",
+   "result": "Working",
+   "notes": "Add frame generation, 2x; DLSS in the place of FSR 2. May crash on the first start with REFramework; also works without it",
+   "source": "MFG Unlock 2.0.0 test builds, maintainer test",
+   "date": "2026-12-23"
+  },
+  {
+   "game": "Rise of the Tomb Raider",
+   "backend": "DLSS-G",
+   "api": "DX11",
+   "gpu": "RTX 4070 SUPER",
+   "streamline": "2.14.16",
+   "provider": "",
+   "result": "Working",
+   "notes": "Add frame generation, 2x, with the game's DLSS on or off",
+   "source": "MFG Unlock 2.0.0 test builds, maintainer test",
+   "date": "2026-12-23"
+  },
+  {
+   "game": "Resident Evil 2 Remake",
+   "backend": "DLSS-G",
+   "api": "DX12",
+   "gpu": "RTX 4070 SUPER",
+   "streamline": "2.14.16",
+   "provider": "",
+   "result": "Working",
+   "notes": "Add frame generation, 2x and Dynamic MFG up to 3x; DLAA; without REFramework",
+   "source": "MFG Unlock 2.0.0 test builds, maintainer test",
+   "date": "2026-12-23"
   }
  ]
 }

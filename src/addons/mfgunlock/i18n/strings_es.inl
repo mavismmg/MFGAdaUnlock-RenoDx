@@ -1355,3 +1355,4 @@
 /* kDiagRuntime_u46 */ "Lo que cargó el juego",
 /* kDiagMfg_u47 */ "Lecturas de la generación de fotogramas",
 /* kDiagPatches_u48 */ "Parches aplicados",
+/* kFeedSpatial_u49 */ "El juego amplía su propia imagen (FSR 1 o una escala de renderizado inferior al 100%), así que DLSS no puede funcionar. Desactívalo en el juego para usar DLAA.",

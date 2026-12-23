@@ -1,4 +1,4 @@
-"""1.13.1: the standalone's D3D12 device refuses the interfaces its core does not wrap.
+"""2.0.0: the standalone's D3D12 device refuses the interfaces its core does not wrap.
 
 ReShade 6.7.3 wraps up to ID3D12Device14 and passed a query for ID3D12Device15 on to the original device. The
 caller then used descriptor handles in ReShade's encoding on it, and the driver crashed. Device15 to 17 must

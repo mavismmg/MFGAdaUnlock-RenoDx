@@ -17,7 +17,7 @@ constexpr uint32_t kDlssgTargetFrameRate = 0x10CF4125;
 // NVAPI's NGX_DLSS_FG_OVERRIDE_RENDER_PRESET_SELECTION_ID: 0 = the provider's
 // choice, 1..3 = presets A..C.
 constexpr uint32_t kFgPresetSelection = 0x10E41DF1;
-// 1.13.1: NVAPI's NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION_ID and the Ray Reconstruction one: the NVIDIA app's
+// 2.0.0: NVAPI's NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION_ID and the Ray Reconstruction one: the NVIDIA app's
 // preset for this game (0 = none, 0xFFFFFF = its latest). NVIDIA's model reads each once and it wins over the preset
 // the game, or the panel, asks for.
 constexpr uint32_t kSrPresetSelection = 0x10E41DF3;
@@ -64,7 +64,7 @@ struct Answer {
 // the Streamline runtime selection's override (0 = untouched, 1 = on for Force
 // NVIDIA OTA, 2 = off for Prefer local).
 // driver_value: what the driver has for this game (its profile's, else the global one's; 0: nothing).
-// ceiling_live (1.13.1): with Auto the ceiling is answered too, with the driver's
+// ceiling_live (2.0.0): with Auto the ceiling is answered too, with the driver's
 // value or 5 (no limit: the most sl.dlss_g generates), so its copy is marked as
 // set and a later choice can change it (addon_live_settings.inl).
 // The ceiling is answered whatever GetSetting returned (1.8.5, unchanged). The
@@ -89,7 +89,7 @@ constexpr Answer Decide(uint32_t setting_id, int result, uint32_t multiplier, ui
   return {};
 }
 
-// 1.13.1: with a preset chosen in the panel the model is told that the NVIDIA app has none for this game; the panel's
+// 2.0.0: with a preset chosen in the panel the model is told that the NVIDIA app has none for this game; the panel's
 // then reaches it through the options, also when it changes. Only over an override that is there.
 constexpr Answer DecideNgxPreset(int result, uint32_t driver_value, bool chosen) {
   return {result == kNvapiOk && driver_value != 0 && chosen, 0};

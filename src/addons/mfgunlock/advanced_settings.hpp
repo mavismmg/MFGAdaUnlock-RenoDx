@@ -104,7 +104,7 @@ inline constexpr Option kHudFix{L"DLSSG",L"HudFix",Str::kHudFix_p15,Str::kHudFix
 inline constexpr Option kXmxHudDebug{L"DLSSG",L"XmxHudDebug",Str::kHudDebug_p17,Str::kHudDebugDesc_p18,L"0",MFGUNLOCK_CHOICES(kOnOff)};
 // 1.10.0 (plan XMX Vulkan pacing): the output limit XeMFG DLSS-G's Vulkan provider applies when the GPU falls behind.
 inline constexpr Option kXmxVulkanPacing{L"DLSSG",L"XmxVulkanPacing",Str::kXmxVulkanPacing_q1,Str::kXmxVulkanPacingDesc_q2,L"1",MFGUNLOCK_CHOICES(kOnOff)};
-// 1.13.1: DLSS in a game without it (scene_feed/); read live. feed_panel.hpp draws them.
+// 2.0.0: DLSS in a game without it (scene_feed/); read live. feed_panel.hpp draws them.
 inline constexpr Choice kFeedDlssModes[]{{Str::kDlaa_e31,L"dlaa"},{Str::kFeedModeQuality_e20,L"quality"},
   {Str::kFeedModeBalanced_e21,L"balanced"},{Str::kFeedModePerformance_e22,L"performance"},{Str::kFeedModeUltra_e23,L"ultra_performance"}};
 inline constexpr Option kFeedDlss{L"SceneFeed",L"Dlss",Str::kFeedDlss_e15,Str::kFeedDlssDesc_e16,L"1",MFGUNLOCK_CHOICES(kOnOff)};

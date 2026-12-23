@@ -97,7 +97,7 @@ inline std::atomic<unsigned int> g_force_failed_for{0};
 // Forced count refused twice; not retried until a reset boundary (1.5.6).
 inline forcepolicy::RefusalMemory g_override_refusal;
 inline std::atomic<unsigned int> g_last_result{0};
-// 1.13.1: Streamline answered eWarnOutOfVRAM (39) to slDLSSGSetOptions: the options were taken, the memory budget is used up.
+// 2.0.0: Streamline answered eWarnOutOfVRAM (39) to slDLSSGSetOptions: the options were taken, the memory budget is used up.
 inline std::atomic<bool> g_vram_warning_logged{false};
 inline std::atomic<unsigned int> g_vram_warnings{0};
 inline std::atomic_bool g_native_request_seen{false};
@@ -1562,7 +1562,7 @@ inline sl::Result CallSetOptions(const sl::ViewportHandle& viewport,
     inputdiag::ObserveOptions(static_cast<uint32_t>(viewport), downstream,
                               true);
     const sl::Result raw = real(viewport, downstream);
-    // 1.13.1: eWarnOutOfVRAM (39) comes after Streamline has taken the options, when DXGI reports the
+    // 2.0.0: eWarnOutOfVRAM (39) comes after Streamline has taken the options, when DXGI reports the
     // video memory budget used up (RTX 3050 6GB, Miles Morales at 3x). It is not a refusal: treating it
     // as one sent the game's 2x back and undid the user's multiplier. For the forced count it is answered
     // as accepted; the game's own request keeps the raw result it would get without the addon.

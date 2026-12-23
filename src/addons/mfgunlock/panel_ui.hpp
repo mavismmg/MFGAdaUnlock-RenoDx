@@ -127,7 +127,7 @@ inline void Description(const char* text) {
   TextSize size(12.f);
   ImGui::PushStyleColor(ImGuiCol_Text,FloatingStyle()?FloatingMuted:Muted); ImGui::TextWrapped("%s",text); ImGui::PopStyleColor();
 }
-// 1.13.1: what a setting does or uses, tight under its row, so it does not read as the next row's.
+// 2.0.0: what a setting does or uses, tight under its row, so it does not read as the next row's.
 inline void Note(const char* text) {
   const float gap=ImGui::GetStyle().ItemSpacing.y;
   ImGui::SetCursorPosY(ImGui::GetCursorPosY()-gap*.8f);
@@ -178,7 +178,7 @@ inline void Notice(const char* text,ImVec4 color=Warning) {
   ImGui::PushStyleColor(ImGuiCol_Text,color); ImGui::TextWrapped("%s",text); ImGui::PopStyleColor();
 }
 // A short choice shown whole, instead of a list to open. Fills the row.
-// 1.13.1: `usable`: the first options that work here; the rest are drawn greyed.
+// 2.0.0: `usable`: the first options that work here; the rest are drawn greyed.
 inline bool Segmented(const char* id,int& value,const char* const* labels,int count,int usable=INT_MAX) {
   ImGui::PushID(id);
   // One item to the caller: a row's tooltip covers every option, not just the last.
@@ -357,7 +357,7 @@ inline void StatusChip(const char* text,ImVec4 dot=Muted) {
   ImGui::SetCursorScreenPos(ImVec2(start.x,bottom));
   ImGui::Dummy(ImVec2(width,0.f));
 }
-// 1.13.1: a setting that does nothing in this game or mode: greyed, with the reason under it (null: usable).
+// 2.0.0: a setting that does nothing in this game or mode: greyed, with the reason under it (null: usable).
 template<class F> void SettingOrLocked(const char* id,const char* title,const char* description,const char* reason,F control) {
   ImGui::BeginDisabled(reason!=nullptr);
   Setting(id,title,description,control);
@@ -365,7 +365,7 @@ template<class F> void SettingOrLocked(const char* id,const char* title,const ch
   if(reason) StatusChip(reason);
 }
 // A collapsible group, with an optional amber tag at the right. Opens once by `openByDefault`; afterwards it keeps
-// what the player chose. 1.13.1: drawn here, exactly as wide as the cards (ImGui's header sticks out of them on both
+// what the player chose. 2.0.0: drawn here, exactly as wide as the cards (ImGui's header sticks out of them on both
 // sides), and a title too long for the row wraps.
 inline bool SectionHeader(const char* title,bool openByDefault,const char* tag=nullptr) {
   const bool glass=FloatingStyle();
@@ -460,7 +460,7 @@ public:
     width=stacked?-FLT_MIN:(avail-spacing*float(count-1))/float(count);
   }
   bool operator()(const char* label,const char* tooltip=nullptr) {
-    // 1.13.1: a label wider than its share takes a row of its own instead of being cut.
+    // 2.0.0: a label wider than its share takes a row of its own instead of being cut.
     if(!stacked && ImGui::CalcTextSize(label,nullptr,true).x+ImGui::GetStyle().FramePadding.x*2.f>width) { stacked=true; width=-FLT_MIN; }
     if(index++ && !stacked) ImGui::SameLine();
     const bool pressed=ImGui::Button(label,ImVec2(width,0)); Tooltip(tooltip); return pressed;
@@ -477,7 +477,7 @@ inline void Centered(const char* text,ImVec4 color) {
   if(width<avail) ImGui::SetCursorPosX(ImGui::GetCursorPosX()+(avail-width)*.5f);
   ImGui::TextColored(color,"%s",text);
 }
-// 1.13.1: `compact` (floating window, pages other than General): one line, "2x · DLSS-G · Direct3D 12" and the state.
+// 2.0.0: `compact` (floating window, pages other than General): one line, "2x · DLSS-G · Direct3D 12" and the state.
 inline void Hero(const char* multiplier,const char* backend,const char* renderer,const char* state,bool active,bool compact=false) {
   const float right=ImGui::GetCursorPosX()+ImGui::GetContentRegionAvail().x;
   // The floating window's header already names it: "Status" there, as in the design.
@@ -729,7 +729,7 @@ inline void SystemCard(const char* sync,bool xmxSelected) {
   if(sync) Readout("##system_sync",T(Str::kSync_1bba),sync,nullptr,Accent);
   if(xmxSelected && scrgb) Notice(T(Str::kXmxHasNotBeenTested_6f96));
 }
-inline constexpr const char* kVersionLine="MFG Unlock | 1.13.0 by mavismmg also known as monet, ayase or woni";
+inline constexpr const char* kVersionLine="MFG Unlock | 2.0.0 by mavismmg also known as monet, ayase or woni";
 // Rests on the bottom of the panel when the page leaves room; otherwise follows the page.
 // 1.10.0 (plan 5.2/5.3): the panel's language. Saved in MFGAdaUnlock.ini under
 // [Panel] Language; auto follows ReShade's language, then Windows'.
@@ -859,7 +859,7 @@ inline void LanguageSelector() {
 #if defined(MFGUNLOCK_BUILD_LABEL)  // a tester build (xemfg/CMakeLists.txt)
 inline constexpr const char* kVersion=MFGUNLOCK_BUILD_LABEL;
 #else
-inline constexpr const char* kVersion="1.13.0";
+inline constexpr const char* kVersion="2.0.0";
 #endif
 inline constexpr const char* kAuthorLine="by mavismmg \xc2\xb7 monet \xc2\xb7 ayase \xc2\xb7 woni";
 inline void Footer(const char* /*note: one hint line now covers restarts*/=nullptr) {

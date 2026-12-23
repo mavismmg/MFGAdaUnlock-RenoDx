@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// 1.13.1: the Dynamic MFG ceiling's and the frame generation preset's places in NVIDIA's own files, decoded from
+// 2.0.0: the Dynamic MFG ceiling's and the frame generation preset's places in NVIDIA's own files, decoded from
 // their code (vendor/dlssg). Each argument is a file; they are mapped, never run. Without arguments, only the
 // checks that need no NVIDIA file run.
 #include <windows.h>

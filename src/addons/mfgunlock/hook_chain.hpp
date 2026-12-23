@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 #pragma once
-// 1.13.1: two parts of the addon want the same entry point (ffxDispatch: the XeMFG FidelityFX adapter and the scene
+// 2.0.0: two parts of the addon want the same entry point (ffxDispatch: the XeMFG FidelityFX adapter and the scene
 // feed). MinHook patches a function once, so the second one detours the first one's detour instead.
 #include <windows.h>
 

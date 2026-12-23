@@ -168,7 +168,7 @@ int main() {
   CHECK(fs::exists(saved.folder / L"MFGAdaUnlock.ini") && fs::exists(saved.folder / L"report.txt"));
   CHECK(!fs::exists(saved.folder / L"save.dat") && !fs::exists(saved.folder / L"ReShade.log1"));
 
-  // 1.13.1: the start before this one stopped with the generator on: this one leaves it out, once.
+  // 2.0.0: the start before this one stopped with the generator on: this one leaves it out, once.
   {
     namespace guard = mfgunlock::startguard;
     const auto starting = folder / guard::kName;

@@ -2515,7 +2515,7 @@ int Run(bool singleThreaded)
             }
             if (live11::OfferGameInput(typed,&why) || std::strcmp(why,"no_open_frame")) return Fail("a late DLSS offer taken");
             live11::EndFrame();
-            // MFG Unlock 1.13.1: vectors of two 32-bit floats (Rise of the Tomb Raider), which DirectX 11 cannot share: they
+            // MFG Unlock 2.0.0: vectors of two 32-bit floats (Rise of the Tomb Raider), which DirectX 11 cannot share: they
             // arrive as two 16-bit ones, and the game's compute stage is as it left it.
             {
                 std::vector<float> wide(size_t(kWidth) * kHeight * 2);

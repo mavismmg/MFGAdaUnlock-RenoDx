@@ -1355,3 +1355,4 @@
 /* kDiagRuntime_u46 */ "O que o jogo carregou",
 /* kDiagMfg_u47 */ "Leituras da geração de quadros",
 /* kDiagPatches_u48 */ "Correções aplicadas",
+/* kFeedSpatial_u49 */ "O jogo amplia a própria imagem (FSR 1 ou escala de renderização abaixo de 100%), então o DLSS não pode rodar. Desligue isso no jogo para usar DLAA.",

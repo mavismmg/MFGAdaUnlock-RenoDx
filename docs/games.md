@@ -61,6 +61,8 @@ necessarily been tested with the other.
 | Phantom Blade Zero | Working |
 | Call of Duty Modern Warfare 4 | Working |
 | Kingdom Come: Deliverance II | Working — DLSS-G added by MFG Unlock (1.10.0, **Add frame generation**; the game has DLSS Super Resolution only) |
+| Resident Evil 2 Remake | Working — DX12, Dynamic MFG included; DLSS-G and DLAA added by MFG Unlock (2.0.0, experimental, **Add frame generation**), without REFramework |
+| Rise of the Tomb Raider | Working — DX11, with the game's DLSS on or off; DLSS-G added by MFG Unlock (2.0.0, experimental, **Add frame generation**) |
 | Red Dead Redemption 2 | Working — DX12 and Vulkan; DLSS-G added by MFG Unlock (1.10.0, **Add frame generation**; the game has DLSS Super Resolution only) |
 | Uncharted: Legacy of Thieves Collection | Working — DLSS-G added by MFG Unlock (1.10.0, **Add frame generation**; the game has DLSS Super Resolution only) |
 | Shadow of the Tomb Raider | Working — DLSS-G added by MFG Unlock (1.10.0, **Add frame generation**; the game has DLSS Super Resolution only) |
@@ -110,6 +112,7 @@ artifact on a HUD/UI element, switch back to **Native**.
 | Elden Ring | DX12 | Working | Maybe | XeMFG: with the DLSS-SR input and the EldenRingDLSS addon, offline with Easy Anti-Cheat off; turn on **Force game VSync off** in the panel for correct frame pacing (see [Elden Ring](xemfg.md#elden-ring)). XeMFG DLSS-G: **Add frame generation** (1.10.0) may work with the DLSS addon; not tested yet |
 | Metro Exodus Enhanced Edition | DX12 | Working | Maybe | XeMFG: with the DLSS-SR input (see [Enabling the DLSS-SR input](xemfg.md#enabling-the-dlss-sr-input)). XeMFG DLSS-G with **Add frame generation** (1.10.0): works per a tester; a dim, flickering image in HDR was fixed in 1.10.0 and awaits the tester's confirmation |
 | Uncharted: Legacy of Thieves Collection | DX12 | Working | Working | XeMFG: with the DLSS-SR input (see [Enabling the DLSS-SR input](xemfg.md#enabling-the-dlss-sr-input)). XeMFG DLSS-G: turn on **Add frame generation** (MFG Unlock starts Streamline for this game) |
+| Resident Evil 4 Remake | DX12 | Not tested | Working | XeMFG DLSS-G since 2.0.0 (experimental): turn on **Add frame generation**. The game has no DLSS; with **FSR 2** on, DLSS runs in its place. REFramework is not needed; with it the game may crash on the first start: start it again |
 | Shadow of the Tomb Raider | DX12 | Working | Working | XeMFG: with the DLSS-SR input (see [Enabling the DLSS-SR input](xemfg.md#enabling-the-dlss-sr-input)). XeMFG DLSS-G: turn on **Add frame generation** (MFG Unlock starts Streamline for this game) |
 | Silent Hill f | DX12 | Not tested | Working |  |
 | Indiana Jones and the Great Circle | Vulkan | Working | Maybe | XeMFG experimental (1.7): turn DLSS on (Super Resolution or Ray Reconstruction); the game's Frame Generation switch turns XeMFG on and off. XeMFG DLSS-G in Vulkan games since 1.10.0; not tested in this game yet. Launch with `+r_allowBlackListedLayers 1` so ReShade can load |

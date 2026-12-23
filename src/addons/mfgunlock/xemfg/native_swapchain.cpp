@@ -100,7 +100,7 @@ class Swapchain final : public IDXGISwapChain4 {
     owner->uiCompositionKnown=false; owner->uiCompositionAvailable=false;
     State().api.xefgSwapChainSetEnabled(owner->fg,0);
   }
-  // 1.13.1: this output's depth and vectors come from the scene feed (games without DLSS).
+  // 2.0.0: this output's depth and vectors come from the scene feed (games without DLSS).
   bool SceneFed() const noexcept { return synthetic::Owner()==synthetic::kSceneFeed; }
   template<class Call> HRESULT SceneResize(Call&& resize) {
     if(!SceneFed()) return resize();
