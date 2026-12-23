@@ -59,7 +59,7 @@ void Draw() {
     const char* waiting=unavailable?T(Str::kXemfgUnavailable_77cc):vk.active && vk.dynamic?T(Str::kDynamicMfgHasPausedGeneration_5b1e):vk.active?T(Str::kFrameGenerationIsOffIn_1fd3)
         :vk.reason=="no_dlss_inputs"?T(Str::kWaitingForDlssTurnDlss_0df4)
         :vk.reason=="game_frame_generation"?T(Str::kWaitingForTheGameS_cdcf):T(Str::kWaitingForTheGame_18de);
-    ui::Hero(multiplier.c_str(),"XeMFG",T(Str::kVulkan_d012),vkGenerating?T(Str::kGeneratingFrames_c5e5):waiting,vkGenerating);
+    ui::Hero(multiplier.c_str(),"XeMFG",T(Str::kVulkan_d012),vkGenerating?T(Str::kGeneratingFrames_c5e5):waiting,vkGenerating,externalPage>0);
     if(vk.active && vk.baseFpsMilli && vk.outputFpsMilli) {
       char line[96];
       snprintf(line,sizeof(line),"%.0f base fps -> %.0f fps output",vk.baseFpsMilli/1000.0,vk.outputFpsMilli/1000.0);
@@ -82,7 +82,7 @@ void Draw() {
   } else
 #endif
   ui::Hero(multiplier.c_str(),generator,"DX12",generating?T(Str::kGeneratingFrames_c5e5):
-      unavailable?T(Str::kXemfgUnavailable_77cc):paused?T(Str::kGameHasPausedFrameGeneration_126c):status.output?T(Str::kWaitingForCompatibleFrameInputs_4ad3):T(Str::kWaitingForTheGame_18de),generating);
+      unavailable?T(Str::kXemfgUnavailable_77cc):paused?T(Str::kGameHasPausedFrameGeneration_126c):status.output?T(Str::kWaitingForCompatibleFrameInputs_4ad3):T(Str::kWaitingForTheGame_18de),generating,externalPage>0);
   const auto ref=reframework::Snapshot();
   if(ref.knownMonitorIssue) ui::Notice(T(Str::kThisReframeworkBuildHasAn_cf1b));
   const auto report=[] { return CompatibilityReport()+"\n"+mfgunlock::system::Report(); };
@@ -225,7 +225,7 @@ void Draw() {
       });
       ui::advanced::Changed()=changed;
       if(wanted!=running) ui::StatusChip(T(Str::kRestartTheGameToApply_r1b),ui::Warning);
-      else if(running) ui::feed::Draw(false);
+      else if(running && ui::feed::Draw(false) && ui::feed::Current().wanted && ui::Expander(T(Str::kDetails_u14))) ui::feed::Details();
     }
   }
 #endif

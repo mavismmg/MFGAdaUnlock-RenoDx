@@ -147,6 +147,22 @@ const ImVec4& UserSourceCapColor(
   return kUiWarning;
 }
 
+// 1.13.1: the same for the General page, in the panel's language (the texts above also go to the support report).
+const char* UserSourceCapChip(mfgunlock::framecount::internal::UserSourceCapStatus status) {
+  using Status = mfgunlock::framecount::internal::UserSourceCapStatus;
+  switch (status) {
+    case Status::kInactiveGameControlled: return T(Str::kCapWaitMfg_u39);
+    case Status::kSleepNotNative: return T(Str::kCapSleepReplaced_u40);
+    case Status::kWaitingForDynamic: return T(Str::kCapWaitDynamic_u41);
+    case Status::kWaitingForReflex: return T(Str::kCapWaitReflex_u42);
+    case Status::kPending: return T(Str::kCapPending_u43);
+    case Status::kActive: return T(Str::kActive_134f);
+    case Status::kNativeLimitStricter: return T(Str::kCapStricter_u44);
+    case Status::kRejected: return T(Str::kCapRejected_u45);
+    default: return T(Str::kCapOff_u38);
+  }
+}
+
 std::string UserSourceCapSummary(
     const mfgunlock::framecount::internal::UserSourceCapState& state) {
   if (state.configured_fps == 0) return "0 is Off.";
@@ -2060,9 +2076,15 @@ void DrawPanel(reshade::api::effect_runtime* runtime, bool window) {
     // the report is saved or copied.
     return report+"\n"+FrameGenChainReport()+mfgunlock::drsreport::Describe()+mfgunlock::system::Report();
   };
+  PanelNav& nav=window?g_window_nav:g_tab_nav;
+  UiPage& page=nav.page;
+  bool& show_runtime_info=nav.runtime_info;
+  // 1.13.1: the whole status on General; one line on the window's other pages (in ReShade's tab it is above the page
+  // tabs, which must not move when the page changes).
+  const bool full_status=!window || page==UiPage::General;
   mfgunlock::ui::Hero(multiplier_text.c_str(),xmx_running?mfgunlock::ui::kXemfgDlssgName:"DLSS-G",RenderApiName(render_api),
       xmx_failed?T(Str::kFrameGenerationStopped_cfe5):xmx_running?(xmx_report.generating?T(Str::kGeneratingFrames_c5e5):xmx_waiting):player_state,
-      xmx_running?xmx_report.generating:mfg_live);
+      xmx_running?xmx_report.generating:mfg_live,!full_status);
   // 1.9.0: another MFG Unlock file beside this one, or an early-loading
   // entry that names a file other than this one.
   if(const auto copies=CheckAddonCopies(); !copies.others.empty() || !copies.stale_early.empty()) {
@@ -2071,13 +2093,17 @@ void DrawPanel(reshade::api::effect_runtime* runtime, bool window) {
     if(!copies.others.empty()) {
       text=T(Str::kReshadeLoadsEveryAddonFile_ba0a);
       for(size_t i=0;i<copies.others.size();++i) text+=(i?", ":"")+copies.others[i];
-      text+=". Keep only "+SelfModuleFileName()+" and delete the others while the game is closed.";
+      std::vector<char> line(text.size()+1024);
+      std::snprintf(line.data(),line.size(),T(Str::kCopiesKeepOne_u33),text.c_str(),SelfModuleFileName().c_str());
+      text=line.data();
     }
     if(!copies.stale_early.empty()) {
       if(!text.empty()) text+="\n";
-      text+="ReShade.ini loads early a file that is not this one: ";
-      for(size_t i=0;i<copies.stale_early.size();++i) text+=(i?", ":"")+copies.stale_early[i];
-      text+=". Replace it with "+SelfModuleFileName()+" under [ADDON] LoadFromDllMain.";
+      std::string names;
+      for(size_t i=0;i<copies.stale_early.size();++i) names+=(i?", ":"")+copies.stale_early[i];
+      std::vector<char> line(names.size()+1024);
+      std::snprintf(line.data(),line.size(),T(Str::kCopiesStaleEarly_u34),names.c_str(),SelfModuleFileName().c_str());
+      text+=line.data();
     }
     ImGui::TextWrapped("%s",text.c_str());
   }
@@ -2126,7 +2152,9 @@ void DrawPanel(reshade::api::effect_runtime* runtime, bool window) {
     }
 #endif
     else if(!xmx_report.hooked && !xmx_report.failure.empty()) {
-      mfgunlock::ui::Notice(("XeMFG DLSS-G could not start, so NVIDIA's generator is producing the frames: "+xmx_report.failure).c_str());
+      std::vector<char> line(xmx_report.failure.size()+512);
+      std::snprintf(line.data(),line.size(),T(Str::kXmxNotStarted_u35),xmx_report.failure.c_str());
+      mfgunlock::ui::Notice(line.data());
 #if defined(MFGUNLOCK_NATIVE_XEMFG)
       mfgunlock::ui::ButtonRow actions(1);
       if(actions(T(Str::kInstallUpdateFiles_73d5),T(Str::kOpensTheExternalHelperWith_d3e3)))
@@ -2151,7 +2179,11 @@ void DrawPanel(reshade::api::effect_runtime* runtime, bool window) {
       else if(xmx_report.idle!=mfgunlock::xmx::policy::Idle::None) mfgunlock::ui::Description((std::string(T(Str::kNotGenerating_7848))+mfgunlock::xmx::policy::IdleText(xmx_report.idle)+".").c_str());
     }
     if(xmx_report.partiallyHooked) mfgunlock::ui::Notice(T(Str::kXmxCouldNotHookEvery_790f));
-    if(xmx_report.framesLimit!=0) mfgunlock::ui::Notice(("This XMX model produces "+std::to_string(xmx_report.framesLimit)+" generated frame(s) per real frame; higher multipliers repeat it.").c_str());
+    if(xmx_report.framesLimit!=0) {
+      char line[512];
+      std::snprintf(line,sizeof(line),T(Str::kXmxFramesLimit_u36),static_cast<unsigned>(xmx_report.framesLimit));
+      mfgunlock::ui::Notice(line);
+    }
   }
   // 1.9.0: RTX 20/30 with XMX or with NVIDIA's own generator.
   if(mfgunlock::xmx::preada::Admitted()) {
@@ -2176,8 +2208,11 @@ void DrawPanel(reshade::api::effect_runtime* runtime, bool window) {
       if(early_state==1) mfgunlock::ui::Description(T(Str::kSavedRestartTheGame_a1f6));
       else if(early_state==2) mfgunlock::ui::Description(T(Str::kReshadeIniCouldNotBe_03d9));
     }
-    if(const uint64_t slow=mfgunlock::xmx::preada::g_slowest_prepare_ms.load(std::memory_order_relaxed); slow>=mfgunlock::xmx::preada::kSlowPrepareMs)
-      mfgunlock::ui::Description(("Preparing NVIDIA's kernels for this GPU took "+std::to_string((slow+500)/1000)+" s during the game's start. This is expected on RTX 20 and happens on every start.").c_str());
+    if(const uint64_t slow=mfgunlock::xmx::preada::g_slowest_prepare_ms.load(std::memory_order_relaxed); slow>=mfgunlock::xmx::preada::kSlowPrepareMs) {
+      char line[512];
+      std::snprintf(line,sizeof(line),T(Str::kSlowPrepare_u37),static_cast<unsigned>((slow+500)/1000));
+      mfgunlock::ui::Description(line);
+    }
     // 1.9.0: no temporal correction in any provider: 3x and above are not smoother than 2x.
     if(!xmx_selected && mfgunlock::xmx::preada::g_temporal_applied.load(std::memory_order_relaxed)==0 &&
        mfgunlock::xmx::preada::g_temporal_missing.load(std::memory_order_relaxed)!=0)
@@ -2192,8 +2227,7 @@ void DrawPanel(reshade::api::effect_runtime* runtime, bool window) {
   mfgunlock::ui::SessionNotice(xmx_support_report);
   mfgunlock::ui::SafeModeNotice();
   if(mfgunlock::startguard::LeftOut()) mfgunlock::ui::Notice(T(Str::kStartLeftOut_e35));
-  if(dynamic_applied) mfgunlock::ui::Description(T(Str::kDynamicMfgIsChoosingThe_bef7));
-  if(sleep_status_available && (driver_vsync_active || gsync_active))
+  if(full_status && sleep_status_available && (driver_vsync_active || gsync_active))
     mfgunlock::ui::Description(driver_vsync_active && gsync_active?T(Str::kDriverVsyncGSyncActive_1e98):driver_vsync_active?T(Str::kDriverVsyncActive_d54c):T(Str::kGSyncActive_351c));
   if (restart_pending) {
     ImGui::Spacing();
@@ -2212,9 +2246,6 @@ void DrawPanel(reshade::api::effect_runtime* runtime, bool window) {
         T(Str::kToggleFrameGenerationOffAnd_a32a));
   }
 
-  PanelNav& nav=window?g_window_nav:g_tab_nav;
-  UiPage& page=nav.page;
-  bool& show_runtime_info=nav.runtime_info;
   if(window) {
     // The window's sidebar chooses the page; Diagnostics keeps its two views.
     if(page==UiPage::Support || page==UiPage::DlssInfo) {
@@ -2254,10 +2285,6 @@ void DrawPanel(reshade::api::effect_runtime* runtime, bool window) {
 
   // 1.10.0 (plan 4.3): this page's blocks, in overlay_page_latency.inl; textually included so the locals above stay visible.
 #include "./overlay_page_latency.inl"
-  // 1.8: these change NVIDIA's generator, which does not run under XMX. DLSS
-  // presets stay: they belong to the upscaler.
-  if (page == UiPage::Quality && xmx_selected)
-    mfgunlock::ui::Description(T(Str::kXmxSelectedSettingsForNvidia_3e26));
   // 1.10.0 (plan 4.3): this page's blocks, in overlay_page_quality.inl; textually included so the locals above stay visible.
 #include "./overlay_page_quality.inl"
 

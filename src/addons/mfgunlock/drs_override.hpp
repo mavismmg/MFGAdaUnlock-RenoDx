@@ -86,10 +86,23 @@ inline void NotePresetReader(void* caller) {
   }
 }
 
+// 1.13.1: the NVIDIA app's Super Resolution [0] and Ray Reconstruction [1] presets. `chosen`: the panel has one of its
+// own; `taken`: the model was told there is no override, so the panel's choice reaches it.
+struct NgxPreset {
+  std::atomic_bool chosen{false}, taken{false};
+  std::atomic<uint32_t> driver{UINT32_MAX};  // the app's; 0: none; UINT32_MAX: not read yet
+  bool AppWins() const {
+    const uint32_t value = driver.load(std::memory_order_acquire);
+    return value != 0 && value != UINT32_MAX && !taken.load(std::memory_order_relaxed);
+  }
+};
+inline NgxPreset g_ngx_presets[2];
+
 // Whether the NvAPI_DRS_GetSetting hook is needed at all.
 inline bool Wanted() {
   return g_ceiling_live.load(std::memory_order_relaxed) || g_max_multiplier.load(std::memory_order_relaxed) != 0 || g_fg_preset.load(std::memory_order_relaxed) != 0 ||
-         g_sl_override.load(std::memory_order_relaxed) != 0;
+         g_sl_override.load(std::memory_order_relaxed) != 0 || g_ngx_presets[0].chosen.load(std::memory_order_relaxed) ||
+         g_ngx_presets[1].chosen.load(std::memory_order_relaxed);
 }
 
 using GetSettingFn = int(__cdecl*)(void* session, void* profile, uint32_t setting_id, void* setting);
@@ -122,7 +135,7 @@ inline std::string CallerModule(void* address) {
 inline void LogRead(uint32_t id, int result, uint32_t value, const Answer& answered, void* caller) {
   // One line per setting and value; DRS reads are rare (startup, mode changes).
   static std::mutex lock;
-  static uint64_t seen[8]{};
+  static uint64_t seen[12]{};
   const uint64_t key = (static_cast<uint64_t>(id) << 32) ^ value ^ (answered.answer ? 0x80000000ull : 0) ^
                        (static_cast<uint64_t>(answered.value) << 20);
   {
@@ -165,6 +178,14 @@ inline int __cdecl HookedGetSetting(void* session, void* profile, uint32_t setti
            (setting_id == kDynamicMaxFrameCount || setting_id == kFgPresetSelection))
     driver_has = GlobalValue(session, setting_id, driver_value);
   const uint32_t preset = g_fg_preset.load(std::memory_order_relaxed);
+  if (setting_id == kSrPresetSelection || setting_id == kRrPresetSelection) {
+    NgxPreset& ngx = g_ngx_presets[setting_id == kRrPresetSelection];
+    const Answer none = DecideNgxPreset(result, driver_value, ngx.chosen.load(std::memory_order_relaxed));
+    ngx.taken.store(none.answer, std::memory_order_relaxed);
+    ngx.driver.store(driver_value, std::memory_order_release);
+    LogRead(setting_id, result, driver_value, none, _ReturnAddress());
+    return none.answer ? AnswerDword(bytes, setting_id, result, none.value) : result;
+  }
   const Answer answer = Decide(setting_id, result, g_max_multiplier.load(std::memory_order_relaxed), preset,
                                g_sl_override.load(std::memory_order_relaxed),
                                g_ceiling_live.load(std::memory_order_relaxed), driver_value);

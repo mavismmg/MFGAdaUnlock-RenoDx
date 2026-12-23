@@ -13,10 +13,10 @@
 #endif
     framewarp::DrawSection();  // 1.13.0 (Frame Warp)
     if(mfgunlock::ui::SectionHeader(T(Str::kAdvancedPacingTesting_96a2), false)) DrawReflexPacingLabControl(runtime);
-    ImGui::Spacing();
-    ImGui::TextDisabled(T(Str::kLatencyGuard_e498));
-    ImGui::Separator();
-    DrawLatencyGuardControl();
+    {
+      mfgunlock::ui::Card guard_card("##latency_guard_card");
+      DrawLatencyGuardControl();
+    }
     if(mfgunlock::ui::SectionHeader(T(Str::kLatencyDetails_14bb), false)) {
     const auto latency_view = mfgunlock::framecount::LatencyGuardSnapshot();
     const auto latency_guard_mode =

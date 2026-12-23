@@ -146,6 +146,8 @@ bool Evaluate(ID3D12GraphicsCommandList* list, const live::FeedFrame& frame, con
 // DLSS is not wanted any more (the switch, or the chain went): its options go to off and its resources are freed.
 // Only once every list an evaluation was recorded into has finished on the GPU.
 void ReleaseDlss() noexcept;
+// MFG Unlock: the DLSS options go to Streamline again on the next frame (another preset was chosen).
+void ResendDlssOptions() noexcept;
 
 struct Status
 {

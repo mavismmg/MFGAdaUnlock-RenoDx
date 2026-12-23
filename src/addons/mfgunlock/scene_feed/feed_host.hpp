@@ -153,6 +153,9 @@ std::string Describe();
 // Frames DLSS-G showed for the last real one (0: none yet).
 void NotePresented(uint32_t presented) noexcept;
 
+// Another DLSS preset was chosen: the feed sends its DLSS its options again.
+void DlssPresetChanged() noexcept;
+
 // feed_chain.cpp: the swap chains of the DLSS-G route.
 bool InstallFactoryHooks() noexcept;
 bool Fp16Refused() noexcept;

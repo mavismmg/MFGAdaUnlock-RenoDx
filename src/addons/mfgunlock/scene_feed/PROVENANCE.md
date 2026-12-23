@@ -11,7 +11,7 @@ Changes in `vendor/`, each marked "MFG Unlock" in the file where the reason is n
 - `scene_feed/live_compose.*`, `shaders/compose.hlsl`: `Inputs::generatorReversed` (bit 16 of the fill flags) publishes the depth in the convention the XeMFG output was made with, so a game with the other convention needs no restart.
 - `scene_feed/live_bridge.cpp`: the D3D12 device and queue of the DirectX 11 bridge exist twice, native for the feed's work and wrapped for the swap chain ReShade attaches to.
 - `scene_feed/live.cpp`: on only with "Add frame generation"; a DirectX 12 or Vulkan game with `nvngx_dlss.dll` is left to `sl_host.hpp` and `xemfg/sl_vulkan.cpp` (`GameHasDlss`); calls from the game are unwrapped.
-- `scene_feed/seat_dlssg.cpp`: MFG Unlock's Streamline folder and project id, and its hooks on the interposer before `slInit`.
+- `scene_feed/seat_dlssg.cpp`: MFG Unlock's Streamline folder and project id, and its hooks on the interposer before `slInit`; the DLSS options are sent again when the panel's preset changes.
 - `game_inputs/game_inputs.cpp`: MFG Unlock's own folders and its own `libxess_fg.dll` are not the game's.
 - `scene_feed/shaders.cmake`: the `fxc.exe` this build already found.
 

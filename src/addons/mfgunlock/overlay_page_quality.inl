@@ -8,19 +8,23 @@
   if (page == UiPage::Quality) {
     // 1.12.2: three groups -- NVIDIA's DLSS presets, which Streamline the game loads, and the
     // frame generation image quality settings.
-    // A change that applies after a restart, in the warning color under its control.
-    const auto restart_note = [](const char* text) {
-      ImGui::PushStyleColor(ImGuiCol_Text, kUiWarning);
-      ImGui::TextWrapped("%s", text);
-      ImGui::PopStyleColor();
-    };
-    mfgunlock::ui::Section(T(Str::kDlssPresets_n128), T(Str::kDlssPresetsDesc_n129));
+    // 1.13.1: one row per setting and its state under it, the full width of the card, as on General. A preset
+    // that does nothing in this game is locked, with the reason.
+    namespace ui = mfgunlock::ui;
+    ui::Section(T(Str::kDlssPresets_n128), T(Str::kDlssPresetsDesc_n129));
     {
-    mfgunlock::ui::Card presets_card("##dlss_presets_card");
-    if (ImGui::BeginTable("##dlss_presets", 2, ImGuiTableFlags_SizingStretchProp)) {
-    ImGui::TableSetupColumn(T(Str::kSetting_754b), ImGuiTableColumnFlags_WidthStretch, 0.5f);
-    ImGui::TableSetupColumn(T(Str::kControl_bf3e), ImGuiTableColumnFlags_WidthStretch, 0.5f);
-
+    ui::Card presets_card("##dlss_presets_card");
+#if defined(MFGUNLOCK_NATIVE_XEMFG)
+    const bool feed_serves = mfgunlock::scenefeed::Wanted();  // DLSS in this game is MFG Unlock's own
+#else
+    constexpr bool feed_serves = false;
+#endif
+    const auto game_preset_text = [](uint32_t preset) -> std::string {
+      if (preset == 0 || preset > 26) return T(Str::kTheGameSPresetDlss_4f47);
+      char text[128];
+      std::snprintf(text, sizeof(text), T(Str::kGamePresetLetter_u6), static_cast<char>('A' + preset - 1));
+      return text;
+    };
     // 1.6 (plan B): DLSS Super Resolution preset, applied during play.
     {
       namespace preset = mfgunlock::dlsspreset;
@@ -33,41 +37,55 @@
       for (int i = 0; i < static_cast<int>(std::size(kValues)); ++i)
         if (kValues[i] == selected) index = i;
       const auto status = static_cast<preset::Status>(preset::g_status.load(std::memory_order_relaxed));
-      const bool driver_override =
-          (nvapi_status.ngx.feedback_super_resolution & mfgunlock::nvapistatus::kNgxOverridePreset) != 0;
-      const uint32_t game_preset = preset::g_game_preset.load(std::memory_order_relaxed);
+      const char* locked = nullptr;
+#if defined(MFGUNLOCK_NATIVE_XEMFG)
+      if (feed_serves && mfgunlock::ui::advanced::Current(mfgunlock::ui::advanced::kFeedDlss) == L"0")
+        locked = T(Str::kSrFeedOff_u5);
+#endif
       std::string summary;
-      if (!preset::g_wrapped.load(std::memory_order_relaxed) && preset::g_ngx_seen.load(std::memory_order_relaxed))
-        summary = selected == preset::g_ngx_preset.load(std::memory_order_relaxed)
-                      ? std::string(T(Str::kThisGameCreatesDlssItself_c04b)) + kPresets[index] + " is in use."
-                      : T(Str::kThisGameCreatesDlssItself_10d5);
-      else if (!preset::g_wrapped.load(std::memory_order_relaxed))
+      ImVec4 color = ui::Muted;
+      if (mfgunlock::drsoverride::g_ngx_presets[0].AppWins()) {
+        // The model read the NVIDIA app's preset when it started; the panel's is answered from the next start.
+        summary = T(Str::kNvidiaAppPreset_u1);
+        if (selected != 0) color = ui::Warning;
+      } else if (!preset::g_wrapped.load(std::memory_order_relaxed) && preset::g_ngx_seen.load(std::memory_order_relaxed)) {
+        if (selected == preset::g_ngx_preset.load(std::memory_order_relaxed)) {
+          char text[256];
+          std::snprintf(text, sizeof(text), T(Str::kPresetInUse_u7), kPresets[index]);
+          summary = text;
+          if (selected != 0) color = ui::Accent;
+        } else {
+          summary = T(Str::kThisGameCreatesDlssItself_10d5);
+          color = ui::Warning;
+        }
+      } else if (!preset::g_wrapped.load(std::memory_order_relaxed) || status == preset::Status::kNotSeen) {
         summary = T(Str::kWaitingForTheGameS_c616);
-      else if (status == preset::Status::kUnknownAbi)
+      } else if (status == preset::Status::kUnknownAbi) {
         summary = T(Str::kThisGameSDlssOptions_40fe);
-      else if (status == preset::Status::kRejected)
+        color = ui::Warning;
+      } else if (status == preset::Status::kRejected) {
         summary = T(Str::kStreamlineRefusedThePresetThe_7f75);
-      else if (status == preset::Status::kApplied)
+        color = ui::Warning;
+      } else if (status == preset::Status::kApplied) {
         summary = std::string(T(Str::kApplied_4470)) + kPresets[index] + ".";
-      else
-        summary = game_preset ? "The game's preset (" + std::string(1, static_cast<char>('A' + game_preset - 1)) + ")."
-                              : T(Str::kTheGameSPresetDlss_4f47);
-      if (driver_override) summary += " An NVIDIA App override is active and takes precedence.";
-      ImGui::TableNextRow();
-      ImGui::TableNextColumn();
-      SettingLabel(
-          T(Str::kDlssSuperResolutionPreset_fa7d), summary.c_str(),
-          T(Str::kReplacesTheGameSDlss_c596));
-      ImGui::TableNextColumn();
-      ImGui::SetNextItemWidth(-1.0f);
+        color = ui::Accent;
+      } else {
+        summary = game_preset_text(preset::g_game_preset.load(std::memory_order_relaxed));
+      }
       const char* kShort[] = {T(Str::kGame_2327), "J", "K", "L", "M"};
       static_assert(std::size(kShort) == std::size(kPresets));
-      if (mfgunlock::ui::Segmented("##dlss_sr_preset", index, kShort, static_cast<int>(std::size(kShort)))) {
+      ui::SettingOrLocked("##dlss_sr_row", T(Str::kDlssSuperResolutionPreset_fa7d), T(Str::kReplacesTheGameSDlss_c596), locked, [&] {
+        if (!ui::Segmented("##dlss_sr_preset", index, kShort, static_cast<int>(std::size(kShort)))) return;
         preset::g_selected.store(kValues[index], std::memory_order_relaxed);
+        mfgunlock::drsoverride::g_ngx_presets[0].chosen.store(kValues[index] != 0, std::memory_order_relaxed);
         TryInstallPresetHook();
+#if defined(MFGUNLOCK_NATIVE_XEMFG)
+        mfgunlock::scenefeed::DlssPresetChanged();  // 1.13.1
+#endif
         reshade::set_config_value(nullptr, kConfigSection, "DlssSuperResolutionPreset",
                                   static_cast<int>(kValues[index]));
-      }
+      });
+      if (locked == nullptr) ui::StatusChip(summary.c_str(), color);
     }
     // 1.6 (plan B.6): DLSS Ray Reconstruction preset, applied during play.
     {
@@ -80,36 +98,51 @@
       for (int i = 0; i < static_cast<int>(std::size(kValues)); ++i)
         if (kValues[i] == selected) index = i;
       const auto status = static_cast<preset::Status>(preset::g_rr_status.load(std::memory_order_relaxed));
-      const bool driver_override =
-          (nvapi_status.ngx.feedback_ray_reconstruction & mfgunlock::nvapistatus::kNgxOverridePreset) != 0;
-      const uint32_t game_preset = preset::g_rr_game_preset.load(std::memory_order_relaxed);
+      const bool wrapped = preset::g_rr_wrapped.load(std::memory_order_relaxed);
+      // 1.13.1: not a game with Ray Reconstruction: its Streamline is loaded (or MFG Unlock's own is), and neither
+      // the plug-in nor the model is loaded or beside it.
+      static bool shipped = false, looked = false;
+      if (!wrapped && !looked && GetModuleHandleW(L"sl.interposer.dll") != nullptr) {
+        looked = true;
+        wchar_t exe[MAX_PATH]{};
+        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        std::error_code error;
+        for (const auto& folder : {mfgunlock::sllocation::GameInterposer().parent_path(), std::filesystem::path(exe).parent_path()})
+          shipped = shipped || (!folder.empty() && (std::filesystem::exists(folder / L"sl.dlss_d.dll", error) ||
+                                                    std::filesystem::exists(folder / L"nvngx_dlssd.dll", error)));
+      }
+      const bool present = wrapped || shipped || GetModuleHandleW(L"sl.dlss_d.dll") != nullptr ||
+                           GetModuleHandleW(L"nvngx_dlssd.dll") != nullptr;
+      const char* locked = feed_serves || (looked && !present) ? T(Str::kRrNotUsed_u2) : nullptr;
       std::string summary;
-      if (!preset::g_rr_wrapped.load(std::memory_order_relaxed))
+      ImVec4 color = ui::Muted;
+      if (!wrapped || status == preset::Status::kNotSeen) {
         summary = T(Str::kWaitingForTheGameS_de5a);
-      else if (status == preset::Status::kUnknownAbi)
+      } else if (mfgunlock::drsoverride::g_ngx_presets[1].AppWins()) {
+        summary = T(Str::kNvidiaAppPreset_u1);
+        if (selected != 0) color = ui::Warning;
+      } else if (status == preset::Status::kUnknownAbi) {
         summary = T(Str::kThisGameSRayReconstruction_889a);
-      else if (status == preset::Status::kRejected)
+        color = ui::Warning;
+      } else if (status == preset::Status::kRejected) {
         summary = T(Str::kStreamlineRefusedThePresetThe_41b6);
-      else if (status == preset::Status::kApplied)
+        color = ui::Warning;
+      } else if (status == preset::Status::kApplied) {
         summary = std::string(T(Str::kApplied_4470)) + kPresets[index] + ".";
-      else
-        summary = game_preset ? "The game's preset (" + std::string(1, static_cast<char>('A' + game_preset - 1)) + ")."
-                              : T(Str::kTheGameSPresetDlss_4f47);
-      if (driver_override) summary += " An NVIDIA App override is active and takes precedence.";
-      ImGui::TableNextRow();
-      ImGui::TableNextColumn();
-      SettingLabel(
-          T(Str::kDlssRayReconstructionPreset_1004), summary.c_str(),
-          T(Str::kReplacesTheGameSDlss_7099));
-      ImGui::TableNextColumn();
-      ImGui::SetNextItemWidth(-1.0f);
+        color = ui::Accent;
+      } else {
+        summary = game_preset_text(preset::g_rr_game_preset.load(std::memory_order_relaxed));
+      }
       const char* kShort[] = {T(Str::kGame_2327), "D", "E", "F"};
       static_assert(std::size(kShort) == std::size(kPresets));
-      if (mfgunlock::ui::Segmented("##dlss_rr_preset", index, kShort, static_cast<int>(std::size(kShort)))) {
+      ui::SettingOrLocked("##dlss_rr_row", T(Str::kDlssRayReconstructionPreset_1004), T(Str::kReplacesTheGameSDlss_7099), locked, [&] {
+        if (!ui::Segmented("##dlss_rr_preset", index, kShort, static_cast<int>(std::size(kShort)))) return;
         preset::g_rr_selected.store(kValues[index], std::memory_order_relaxed);
+        mfgunlock::drsoverride::g_ngx_presets[1].chosen.store(kValues[index] != 0, std::memory_order_relaxed);
         reshade::set_config_value(nullptr, kConfigSection, "DlssRayReconstructionPreset",
                                   static_cast<int>(kValues[index]));
-      }
+      });
+      if (locked == nullptr) ui::StatusChip(summary.c_str(), color);
     }
     // 1.12.2: DLSS Frame Generation preset, answered to the provider's driver profile read
     // (drs_override.hpp). The provider reads it once, when it starts frame generation.
@@ -124,52 +157,55 @@
       // once the provider is loaded the read may already have happened unseen: a change needs a restart.
       const bool provider_loaded =
           mfgunlock::framecount::g_dlssg_version_seen.load(std::memory_order_acquire);
+      const bool live = drs::g_ceiling_live.load(std::memory_order_relaxed);
+      // 1.13.1: where the live change is never made (addon_live_settings.inl, StepPreset), said before the click.
+      const bool never_live = !live || mfgunlock::framecount::g_force_fg_enabled.load(std::memory_order_relaxed) ||
+                              mfgunlock::xmx::preada::Admitted() || strcmp(RenderApiName(render_api), "Vulkan") == 0;
+      const bool started = read != UINT32_MAX || provider_loaded;
       // 1.13.1: with the live change, only when it could not be made (addon_live_settings.inl).
       const bool restart = selected != startup &&
-                           (drs::g_ceiling_live.load(std::memory_order_relaxed)
-                                ? mfgunlock::livesettings::g_preset_needs_restart.load(std::memory_order_acquire)
-                                : read != UINT32_MAX || provider_loaded);
-      // The summary describes this session; the restart note, a change for the next one.
+                           (never_live ? started
+                                       : mfgunlock::livesettings::g_preset_needs_restart.load(std::memory_order_acquire));
+      // One line: what this session uses, or what a change still waits for.
       std::string summary;
-      if (selected != 0 && drs::g_install_failed.load(std::memory_order_acquire))
+      ImVec4 color = ui::Muted;
+      if (selected != 0 && drs::g_install_failed.load(std::memory_order_acquire)) {
         summary = T(Str::kDlssgPresetUnavailable_n116);
-      else if (selected != startup && !restart)
+        color = ui::Danger;
+      } else if (restart) {
+        summary = T(Str::kDlssgPresetRestart_n114);
+        color = ui::Warning;
+      } else if (selected != startup || (read == UINT32_MAX && selected != 0)) {
         summary = T(Str::kDlssgPresetPending_n115);
-      else if (read == UINT32_MAX)
-        summary = selected != 0 && !restart ? T(Str::kDlssgPresetPending_n115) : T(Str::kDlssgPresetProvider_n111);
-      else if (startup != 0 && read == startup)
-        summary = std::string(T(Str::kDlssgPresetGiven_n113)) + letter(read) + ".";
-      else if (driver != 0 && driver != UINT32_MAX)
-        summary = std::string(T(Str::kDlssgPresetDriverProfile_n112)) + letter(driver) + ".";
-      else
-        summary = T(Str::kDlssgPresetProvider_n111);
-      if ((nvapi_status.ngx.feedback_frame_generation & mfgunlock::nvapistatus::kNgxOverridePreset) != 0)
-        summary += std::string(T(Str::kDlssgPresetRuntimeReports_n117)) +
-                   NgxPresetText(nvapi_status.ngx.frame_generation_preset) + ".";
-      ImGui::TableNextRow();
-      ImGui::TableNextColumn();
-      SettingLabel(T(Str::kDlssgPreset_n109), summary.c_str(), T(Str::kDlssgPresetDesc_n110));
-      ImGui::TableNextColumn();
-      ImGui::SetNextItemWidth(-1.0f);
+        color = ui::Warning;
+      } else {
+        if (read != UINT32_MAX && startup != 0 && read == startup) {
+          summary = std::string(T(Str::kDlssgPresetGiven_n113)) + letter(read) + ".";
+          color = ui::Accent;
+        } else if (read != UINT32_MAX && driver != 0 && driver != UINT32_MAX) {
+          summary = std::string(T(Str::kDlssgPresetDriverProfile_n112)) + letter(driver) + ".";
+        } else {
+          summary = T(Str::kDlssgPresetProvider_n111);
+        }
+        if (never_live && started) summary += T(Str::kChangeNextLaunch_u4);
+      }
+      // XMX: Intel's model generates; NVIDIA's preset changes nothing.
+      const char* locked = xmx_selected ? T(Str::kFgPresetXmx_u3) : nullptr;
       const char* kShort[] = {T(Str::kGame_2327), "A", "B", "C"};
       int index = selected <= 3 ? static_cast<int>(selected) : 0;
-      if (mfgunlock::ui::Segmented("##dlss_fg_preset", index, kShort, static_cast<int>(std::size(kShort)))) {
+      ui::SettingOrLocked("##dlss_fg_row", T(Str::kDlssgPreset_n109), T(Str::kDlssgPresetDesc_n110), locked, [&] {
+        if (!ui::Segmented("##dlss_fg_preset", index, kShort, static_cast<int>(std::size(kShort)))) return;
         drs::g_fg_preset.store(static_cast<uint32_t>(index), std::memory_order_relaxed);
         if (index != 0) drs::TryInstall();  // nvapi64.dll is mapped by now; never loaded from here
         reshade::set_config_value(nullptr, kConfigSection, "DlssFrameGenerationPreset", index);
-      }
-      if (restart) restart_note(T(Str::kDlssgPresetRestart_n114));
-    }
-    ImGui::EndTable();
+      });
+      if (locked == nullptr) ui::StatusChip(summary.c_str(), color);
     }
     }
 
     mfgunlock::ui::Section(T(Str::kStreamlineRuntimeSection_n130), T(Str::kStreamlineRuntimeSectionDesc_n131));
     {
     mfgunlock::ui::Card runtime_card("##streamline_runtime_card");
-    if (ImGui::BeginTable("##streamline_runtime", 2, ImGuiTableFlags_SizingStretchProp)) {
-    ImGui::TableSetupColumn(T(Str::kSetting_754b), ImGuiTableColumnFlags_WidthStretch, 0.5f);
-    ImGui::TableSetupColumn(T(Str::kControl_bf3e), ImGuiTableColumnFlags_WidthStretch, 0.5f);
     // 1.12.2: Streamline's runtime selection, moved here from Support > Advanced with what it did.
     // The OTA flags are slInit's (framecount.hpp InitWithPolicy), with the NVIDIA app's Streamline
     // override answered alongside (drs_override.hpp); no file is touched.
@@ -216,21 +252,17 @@
                      ".";
         }
       }
-      ImGui::TableNextRow();
-      ImGui::TableNextColumn();
-      SettingLabel(T(Str::kStreamlineRuntimeSelection_7ca9), summary.c_str(),
-                   T(Str::kSelectsWhichCompleteStreamlineRuntime_6095));
-      ImGui::TableNextColumn();
-      ImGui::SetNextItemWidth(-1.0f);
-      if (ImGui::Combo("##runtime_selection", &runtime_mode, kRuntimeModes,
-                       static_cast<int>(std::size(kRuntimeModes)))) {
-        g_configured_runtime_selection_mode.store(static_cast<unsigned int>(runtime_mode),
-                                                  std::memory_order_relaxed);
-        reshade::set_config_value(nullptr, kConfigSection, "RuntimeSelectionMode", runtime_mode);
-      }
-      if (runtime_mode != active_mode) restart_note(T(Str::kOtaRestart_n122));
-    }
-    ImGui::EndTable();
+      ui::Setting("##runtime_selection_row", T(Str::kStreamlineRuntimeSelection_7ca9),
+                  T(Str::kSelectsWhichCompleteStreamlineRuntime_6095), [&] {
+        if (ImGui::Combo("##runtime_selection", &runtime_mode, kRuntimeModes,
+                         static_cast<int>(std::size(kRuntimeModes)))) {
+          g_configured_runtime_selection_mode.store(static_cast<unsigned int>(runtime_mode),
+                                                    std::memory_order_relaxed);
+          reshade::set_config_value(nullptr, kConfigSection, "RuntimeSelectionMode", runtime_mode);
+        }
+      });
+      if (runtime_mode != active_mode) ui::StatusChip(T(Str::kOtaRestart_n122), ui::Warning);
+      else ui::StatusChip(summary.c_str(), active_mode != 0 && observed ? ui::Accent : ui::Muted);
     }
     // 1.12.2: the game started Streamline before the addon loaded (TLOU Part II), so a chosen runtime
     // could not apply: early loading from here, instead of a pointer to the Diagnostics page. Not in the
@@ -260,11 +292,9 @@
 
     mfgunlock::ui::Section(T(Str::kImageQuality_d36b),T(Str::kChooseAStableQualityProfile_410c));
     mfgunlock::ui::Card quality_card("##dlssg_quality_card");
-    if (ImGui::BeginTable("##image_quality_settings", 2,
-                        ImGuiTableFlags_SizingStretchProp)) {
-    ImGui::TableSetupColumn(T(Str::kSetting_754b), ImGuiTableColumnFlags_WidthStretch, 0.5f);
-    ImGui::TableSetupColumn(T(Str::kControl_bf3e), ImGuiTableColumnFlags_WidthStretch, 0.5f);
-
+    // 1.8: these change NVIDIA's generator, which does not run under XMX.
+    if (xmx_selected) ui::StatusChip(T(Str::kXmxSelectedSettingsForNvidia_3e26));
+    {
     const char* kHdrModes[] = {
         T(Str::kNativeMostGames_943d), T(Str::kForceUiCompositionAdvanced_71b1),
         T(Str::kAutomaticGuardUiHdrCompatibility_bf7f),
@@ -272,8 +302,6 @@
     int hdr_mode = static_cast<int>(
         mfgunlock::framecount::g_hdr_compatibility_mode.load(
             std::memory_order_relaxed));
-    ImGui::TableNextRow();
-    ImGui::TableNextColumn();
     const char* hdr_summary = T(Str::kNativeGameInputsRecommendedFor_cfe0);
     if (hdr_mode == static_cast<int>(
                         mfgunlock::framecount::HdrCompatibilityMode::kUiRecomposition)) {
@@ -286,11 +314,7 @@
                                mfgunlock::framecount::HdrCompatibilityMode::kFinalColorFallback)) {
       hdr_summary = T(Str::kConservativeHdrUiTroubleshootingFallback_566b);
     }
-    SettingLabel(
-        T(Str::kFrameGenerationInputs_ac8c), hdr_summary,
-        T(Str::kNativePassesTheGameS_4ced));
-    ImGui::TableNextColumn();
-    ImGui::SetNextItemWidth(-1.0f);
+    ui::Setting("##hdr_compatibility_row", T(Str::kFrameGenerationInputs_ac8c), T(Str::kNativePassesTheGameS_4ced), [&] {
     if (ImGui::Combo("##hdr_compatibility", &hdr_mode, kHdrModes,
                      static_cast<int>(std::size(kHdrModes)))) {
       mfgunlock::framecount::g_hdr_compatibility_mode.store(
@@ -299,18 +323,14 @@
       reshade::set_config_value(nullptr, kConfigSection,
                                 "HDRCompatibilityMode", hdr_mode);
     }
+    });
+    ui::Note(hdr_summary);
 
     ImGui::BeginDisabled(xmx_selected);
-    ImGui::TableNextRow();
-    ImGui::TableNextColumn();
-    SettingLabel(
-        T(Str::kAdaptiveQualitySuite_ddc2),
-        T(Str::kCoordinatesTheExistingImprovementsFor_9e76),
-        T(Str::kCoordinatesSilhouetteConfidenceMotionDirection_518f),
-        T(Str::kRecommended_024c), kUiPositive);
-    ImGui::TableNextColumn();
     bool adaptive_quality =
         g_configured_adaptive_quality.load(std::memory_order_relaxed);
+    const std::string adaptive_title = std::string(T(Str::kAdaptiveQualitySuite_ddc2)) + " \xc2\xb7 " + T(Str::kRecommended_024c);
+    ui::Setting("##adaptive_quality_row", adaptive_title.c_str(), T(Str::kCoordinatesSilhouetteConfidenceMotionDirection_518f), [&] {
     if (mfgunlock::ui::CheckToggle("##adaptive_quality", &adaptive_quality)) {
       g_configured_adaptive_quality.store(adaptive_quality,
                                           std::memory_order_relaxed);
@@ -318,9 +338,11 @@
                                 "ExperimentalAdaptiveQuality",
                                 adaptive_quality ? 1 : 0);
     }
+    });
+    ui::Note(T(Str::kCoordinatesTheExistingImprovementsFor_9e76));
     if (adaptive_quality !=
         g_adaptive_quality.load(std::memory_order_relaxed))
-      ImGui::TextDisabled(T(Str::kSavedForNextLaunchRestart_21d0));
+      ui::StatusChip(T(Str::kSavedForNextLaunchRestart_21d0), ui::Warning);
 
     if (adaptive_quality) {
       const char* kAdaptiveProfiles[] = {
@@ -337,13 +359,8 @@
               : adaptive_profile == 1
                     ? T(Str::kSmootherConfidenceTransitionsForFine_6d22)
                     : T(Str::kOriginalCompatibilityProfile_fdd3);
-      ImGui::TableNextRow();
-      ImGui::TableNextColumn();
-      SettingLabel(
-          T(Str::kAdaptiveQualityProfile_eb7b), profile_summary,
-          T(Str::kV3NormalizesLumaChromaDisagreement_1351));
-      ImGui::TableNextColumn();
-      ImGui::SetNextItemWidth(-1.0f);
+      ui::Setting("##adaptive_quality_profile_row", T(Str::kAdaptiveQualityProfile_eb7b),
+                  T(Str::kV3NormalizesLumaChromaDisagreement_1351), [&] {
       if (ImGui::Combo("##adaptive_quality_profile", &adaptive_profile,
                        kAdaptiveProfiles,
                        static_cast<int>(std::size(kAdaptiveProfiles)))) {
@@ -356,19 +373,15 @@
             nullptr, kConfigSection, "AdaptiveQualityProfile",
             static_cast<int>(selected));
       }
+      });
+      ui::Note(profile_summary);
       if (g_configured_adaptive_quality_profile.load(
               std::memory_order_relaxed) !=
           g_adaptive_quality_profile.load(std::memory_order_relaxed)) {
-        ImGui::TextDisabled(T(Str::kSavedForNextLaunchRestart_21d0));
+        ui::StatusChip(T(Str::kSavedForNextLaunchRestart_21d0), ui::Warning);
       }
     }
     ImGui::EndDisabled();
-    ImGui::EndTable();
-  }
-  if (page == UiPage::Quality &&
-      g_configured_adaptive_quality.load(std::memory_order_relaxed)) {
-    ImGui::TextDisabled(
-        T(Str::kAdaptiveQualityManagesGeometryBoundary_f3ef));
   }
 
   if (page == UiPage::Support && mfgunlock::ui::SectionHeader(T(Str::kAdvancedCompatibilityControls_ef87), false)) {

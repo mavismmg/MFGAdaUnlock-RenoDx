@@ -209,6 +209,7 @@ void Detach(IDXGISwapChain* chain) noexcept {
   g_xemfg_chain = false;
 }
 
+void DlssPresetChanged() noexcept { ::scene_feed::seat_dlssg::ResendDlssOptions(); }
 void NotePresented(uint32_t presented) noexcept { g_presented.store(presented); }
 
 Status Read() noexcept {

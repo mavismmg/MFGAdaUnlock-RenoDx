@@ -28,17 +28,20 @@
     int force = static_cast<int>(mfgunlock::framecount::g_force_multiplier.load(std::memory_order_relaxed));
     int force_choice = force == 0 ? 0 : force - 1;
     const char* kMultiplierModes[] = {T(Str::kGame_2327), "2x", "3x", "4x", "5x", "6x"};
-    ui::Setting("##frame_multiplier_row", T(Str::kFrameMultiplier_4a05), T(Str::kGameControlledPreservesTheMultiplier_c085), [&] {
-      if (ui::Segmented("##frame_multiplier", force_choice, kMultiplierModes, static_cast<int>(std::size(kMultiplierModes)))) {
+    // 1.13.1: only 2x where 3x to 6x are not applied, and nothing to pick while Dynamic MFG picks it.
+    const bool only_2x = mfgunlock::forcepolicy::StreamlineBlocksMultiFrame(
+        mfgunlock::framecount::g_active_streamline_version.load(std::memory_order_acquire), 2);
+    ui::SettingOrLocked("##frame_multiplier_row", T(Str::kFrameMultiplier_4a05), T(Str::kGameControlledPreservesTheMultiplier_c085),
+                        dynamic_applied ? T(Str::kDynamicMfgIsChoosingThe_bef7) : nullptr, [&] {
+      if (ui::Segmented("##frame_multiplier", force_choice, kMultiplierModes, static_cast<int>(std::size(kMultiplierModes)),
+                        only_2x ? 2 : INT_MAX)) {
         force = force_choice == 0 ? 0 : force_choice + 1;
         mfgunlock::framecount::g_force_multiplier.store(static_cast<unsigned int>(force), std::memory_order_relaxed);
         mfgunlock::framecount::NotifyFixedMultiplierChanged(static_cast<unsigned int>(force));
         reshade::set_config_value(nullptr, kConfigSection, "ForceMultiplier", force);
       }
     });
-    if (mfgunlock::forcepolicy::StreamlineBlocksMultiFrame(
-            mfgunlock::framecount::g_active_streamline_version.load(std::memory_order_acquire), 2))
-    {
+    if (only_2x) {
       ui::StatusChip(T(Str::kThisGameSStreamlineIs_9679), ui::Warning);
       ui::Description(T(Str::kSlOldFix_n138));  // 1.12.2 (item 5): what to do about it
     }
@@ -46,6 +49,11 @@
 
     bool dynamic_mfg = dynamic_enabled && !dynamic_game_blocked;
     // 1.8.5: name the missing piece instead of a generic "waiting".
+    const auto text_with = [](Str key, const std::string& a, const std::string& b) -> std::string {
+      char text[512];
+      std::snprintf(text, sizeof(text), T(key), a.c_str(), b.c_str());
+      return text;
+    };
     std::string dynamic_status;
     ImVec4 dynamic_color = ui::Warning;
     if (dynamic_game_blocked) {
@@ -56,18 +64,17 @@
       dynamic_status = T(Str::kUnavailableNvidiaDynamicMfgNeeds_d275); dynamic_color = ui::Muted;
     } else if (dynamic_version_blocked &&
                !mfgunlock::runtimeversion::IsDynamicStreamlineVersion(streamline_version)) {
-      dynamic_status = "Unavailable: this game loads Streamline " + streamline_text + "; Dynamic needs 2.14 or newer."; dynamic_color = ui::Muted;
+      dynamic_status = text_with(Str::kDynOldStreamline_u8, streamline_text, {}); dynamic_color = ui::Muted;
     } else if (dynamic_version_blocked) {
-      dynamic_status = "Unavailable: this game loads DLSS-G " + dlssg_text + "; Dynamic needs 310.9.1 or newer."; dynamic_color = ui::Muted;
+      dynamic_status = text_with(Str::kDynOldDlssg_u9, dlssg_text, {}); dynamic_color = ui::Muted;
     } else if (dynamic_provider_blocked) {
       dynamic_status = T(Str::kUnavailableNvidiaSRuntimeReports_8975); dynamic_color = ui::Muted;
     } else if (!streamline_seen) {
       dynamic_status = T(Str::kWaitingStreamlineHasNotBeen_a456);
     } else if (!dlssg_seen) {
-      dynamic_status = "Waiting: Streamline " + streamline_text + " found; NVIDIA's frame generation file has not loaded yet.";
+      dynamic_status = text_with(Str::kDynWaitDlssg_u10, streamline_text, {});
     } else {
-      dynamic_status = "Waiting: Streamline " + streamline_text + " and DLSS-G " + dlssg_text +
-                       " found; the runtime has not answered the Dynamic support query yet. Turn Frame Generation on in the game.";
+      dynamic_status = text_with(Str::kDynWaitQuery_u11, streamline_text, dlssg_text);
     }
     const bool block_dynamic_enable = dynamic_game_blocked || (dynamic_hard_unavailable && !dynamic_mfg);
     ui::Setting("##dynamic_mfg_row", T(Str::kNvidiaDynamicMfg_3547), T(Str::kLetsNvidiaSNativeScheduler_f909), [&] {
@@ -82,20 +89,15 @@
     ui::StatusChip(dynamic_status.c_str(), dynamic_color);
     if (xmx_selected && dynamic_mfg) ui::StatusChip(T(Str::kExperimentalWithXmxNvidiaS_3514), ui::Warning);
 
-    if (dynamic_mfg && ImGui::BeginTable("##frame_generation_settings", 2, ImGuiTableFlags_SizingStretchProp)) {
-    ImGui::TableSetupColumn(T(Str::kSetting_754b), ImGuiTableColumnFlags_WidthStretch, 0.5f);
-    ImGui::TableSetupColumn(T(Str::kControl_bf3e), ImGuiTableColumnFlags_WidthStretch, 0.5f);
+    if (dynamic_mfg) {
       int dynamic_target = static_cast<int>(
           mfgunlock::framecount::g_dynamic_target_fps.load(
               std::memory_order_relaxed));
-      ImGui::TableNextRow();
-      ImGui::TableNextColumn();
-      SettingLabel(
-          T(Str::kDynamicOutputTarget_dc54), T(Str::k0FollowsTheDisplayRefresh_6f3f),
-          T(Str::kSetsDynamicMfgSRequested_0d45));
-      ImGui::TableNextColumn();
+      // 1.13.1: with the driver's VSync on, Streamline ignores the target.
+      const char* target_locked = driver_vsync_active ? T(Str::kOutputTargetIgnoredFollowsRefresh_c01d) : nullptr;
+      ui::SettingOrLocked("##dynamic_target_row", T(Str::kDynamicOutputTarget_dc54), T(Str::kSetsDynamicMfgSRequested_0d45),
+                          target_locked, [&] {
       if (dynamic_hard_unavailable) ImGui::BeginDisabled();
-      ImGui::SetNextItemWidth(-1.0f);
       if (ImGui::InputInt("##dynamic_target", &dynamic_target, 1, 10)) {
         dynamic_target = std::clamp(dynamic_target, 0, 1000);
         mfgunlock::framecount::g_dynamic_target_fps.store(
@@ -106,6 +108,8 @@
                                   "DynamicTargetFPS", dynamic_target);
       }
       if (dynamic_hard_unavailable) ImGui::EndDisabled();
+      });
+      if (target_locked == nullptr) ui::Note(T(Str::k0FollowsTheDisplayRefresh_6f3f));
 
       // 1.8.5: the ceiling the NVIDIA app calls "Multiplier: Up to Nx".
       {
@@ -114,6 +118,7 @@
         const uint32_t configured = mfgunlock::drsoverride::g_max_multiplier.load(std::memory_order_relaxed);
         int ceiling = configured >= 2 ? static_cast<int>(configured) - 1 : 0;
         std::string ceiling_status;
+        ImVec4 ceiling_color = ui::Muted;
         const uint32_t answered = mfgunlock::drsoverride::g_answered_value.load(std::memory_order_relaxed);
         const uint32_t profile = mfgunlock::drsoverride::g_driver_value.load(std::memory_order_relaxed);
         const bool in_use = answered == mfgunlock::drsoverride::CeilingValue(configured, profile == UINT32_MAX ? 0 : profile);
@@ -122,39 +127,40 @@
           char in_use_text[96]{};  // the value too: it follows a change made while the game runs
           std::snprintf(in_use_text, sizeof(in_use_text), T(Str::kAppliedNvidiaSRuntimeRead_6950), answered + 1);
           ceiling_status = in_use_text;
+          ceiling_color = ui::Accent;
         } else if (live && answered != UINT32_MAX && !in_use &&
                    !mfgunlock::livesettings::g_ceiling_needs_restart.load(std::memory_order_relaxed)) {
           ceiling_status = T(Str::kDlssgPresetPending_n115);  // 1.13.1: at the game's next frame
         } else if (answered != UINT32_MAX && !in_use) {
-          ceiling_status = "Restart the game to apply. This session uses up to " + std::to_string(answered + 1) + "x.";
+          char restart_text[256]{};
+          std::snprintf(restart_text, sizeof(restart_text), T(Str::kCeilingRestart_u12), answered + 1);
+          ceiling_status = restart_text;
+          ceiling_color = ui::Warning;
         } else if (configured != 0 && mfgunlock::drsoverride::g_read_seen.load(std::memory_order_acquire)) {
           ceiling_status = T(Str::kRestartTheGameToApply_00ca);
+          ceiling_color = ui::Warning;
         } else if (configured != 0) {
           ceiling_status = T(Str::kRestartTheGameToApply_8467);
+          ceiling_color = ui::Warning;
         } else {
           const uint32_t driver = mfgunlock::drsoverride::g_driver_value.load(std::memory_order_relaxed);
-          ceiling_status = driver != UINT32_MAX && driver != 0
-                               ? "Driver profile: up to " + std::to_string(driver + 1) + "x."
-                               : T(Str::kNvidiaSRuntimePicksUp_4fa5);
+          char driver_text[128]{};
+          std::snprintf(driver_text, sizeof(driver_text), T(Str::kCeilingDriver_u13), driver + 1);
+          ceiling_status = driver != UINT32_MAX && driver != 0 ? driver_text : T(Str::kNvidiaSRuntimePicksUp_4fa5);
         }
-        ImGui::TableNextRow();
-        ImGui::TableNextColumn();
-        SettingLabel(T(Str::kDynamicMultiplierCeiling_11e2), ceiling_status.c_str(),
-                     T(Str::kTheHighestMultiplierNvidiaS_3f4a));
-        ImGui::TableNextColumn();
+        ui::Setting("##dynamic_ceiling_row", T(Str::kDynamicMultiplierCeiling_11e2), T(Str::kTheHighestMultiplierNvidiaS_3f4a), [&] {
         if (dynamic_hard_unavailable) ImGui::BeginDisabled();
-        ImGui::SetNextItemWidth(-1.0f);
         if (ImGui::Combo("##dynamic_ceiling", &ceiling, kCeilings, IM_ARRAYSIZE(kCeilings))) {
           const uint32_t multiplier = ceiling == 0 ? 0u : static_cast<uint32_t>(ceiling) + 1u;
           mfgunlock::drsoverride::g_max_multiplier.store(multiplier, std::memory_order_relaxed);
           reshade::set_config_value(nullptr, kConfigSection, "DynamicMaxMultiplier", static_cast<int>(multiplier));
         }
         if (dynamic_hard_unavailable) ImGui::EndDisabled();
+        });
+        ui::StatusChip(ceiling_status.c_str(), ceiling_color);
       }
 
-      ImGui::TableNextRow();
-      ImGui::TableNextColumn();
-      SettingLabel(
+      ui::Readout("##dynamic_sync_row",
           T(Str::kVsyncGSyncBehavior_ea0c),
           driver_vsync_active && gsync_active
               ? T(Str::kDetectedDriverVsyncGSync_0046)
@@ -164,22 +170,14 @@
                             ? T(Str::kDetectedGSyncActiveDriver_cba1)
                             : T(Str::kCheckTheRuleBeforeChoosing_da1f))),
           T(Str::kWithVsyncActiveStreamlineIgnores_7e11));
-      ImGui::TableNextColumn();
-      if (driver_vsync_active) {
-        ImGui::TextColored(kUiWarning, T(Str::kOutputTargetIgnoredFollowsRefresh_c01d));
-      } else {
-        ImGui::TextWrapped(T(Str::kCustomOutputTargetAvailableWhen_d045));
-      }
-    ImGui::EndTable();
     }
 #if defined(MFGUNLOCK_NATIVE_XEMFG)
     mfgunlock::dlssgdisplay::Draw();
 #endif
     }
 
-    // Frame rate.
-    ui::Section(T(Str::kFrameRate_p5));
-    {
+    const auto draw_frame_rate = [&] {
+      ui::Section(T(Str::kFrameRate_p5));
       ui::Card rate_card("##frame_rate_card");
       const auto source_cap_state = mfgunlock::framecount::internal::ResolveUserSourceCapState();
       int source_cap = static_cast<int>(source_cap_state.configured_fps);
@@ -194,10 +192,10 @@
         }
       });
       if (source_cap_state.configured_fps != 0)
-        ui::StatusChip(UserSourceCapStatusText(source_cap_state.status), UserSourceCapColor(source_cap_state.status));
+        ui::StatusChip(UserSourceCapChip(source_cap_state.status), UserSourceCapColor(source_cap_state.status));
       else
-        ui::StatusChip(UserSourceCapSummary(source_cap_state).c_str(), ui::Muted);
-    }
+        ui::Note(T(Str::kCapOff_u38));
+    };
 
     if (mfgunlock::backend::active == mfgunlock::backend::Kind::DlssG) {
       namespace adv = mfgunlock::ui::advanced;
@@ -211,6 +209,7 @@
         ImGui::PopID();
       };
       // XMX options (1.10.0): only with XMX selected.
+      const auto draw_xmx_options = [&] {
       if (xmx_selected && ui::SectionHeader(T(Str::kXmxOptions_p1), true)) {
         ui::Card xmx_card("##xmx_options_card");
         toggle(adv::kXmxSaveVram, T(Str::kXmxSaveVram_v1a));
@@ -258,6 +257,7 @@
         }
 #endif
       }
+      };
 
       // Games without frame generation (1.10.0): one switch for both routes, DLSS-G forced
       // through the game's own Streamline (force_fg.hpp) or Streamline started by the addon
@@ -272,9 +272,14 @@
       if (vk_host == static_cast<int>(mfgunlock::slhost::State::kGameStreamline)) vk_host = 0;
 #endif
       const bool add_running = force_running || mfgunlock::slhost::Wanted() || vk_host != 0;
+      const auto draw_add_fg = [&] {
       if (ui::SectionHeader(T(Str::kFeedSection_e36), add_wanted || add_running, T(Str::kExperimentalTag_p3))) {
         ui::Card add_card("##add_fg_card");
         toggle(adv::kRoutes[3], T(Str::kAddFgToggle_p8));
+        // 1.13.1: the route, the data and the files are details; a problem with any of them is said above them.
+        const char* files_folder = nullptr;
+        bool files_ok = false, files_from_override = false;
+        Str route = Str::kCount, route_help = Str::kCount;
 #if defined(MFGUNLOCK_NATIVE_XEMFG)
         // 1.10.1 (plan item 8): the MFGUnlock-Streamline files, installed by the external helper.
         if (adv::Current(adv::kRoutes[3]) == L"1") {
@@ -287,11 +292,11 @@
           // 1.12.2 (item 5): the folder actually used, wherever it was found.
           const auto& where = mfgunlock::sllocation::Ours();
           static const std::string where_text = mfgunlock::system::Utf8(mfgunlock::sllocation::Relative(where.folder).c_str());
-          ui::Readout("##streamline_files", T(Str::kStreamlineFiles_s1), where_text.c_str(), T(Str::kStreamlineFilesDesc_s2));
-          if (where.from_override) ui::Description(T(Str::kStreamlineFolderOverride_n141));
-          else if (where.override_incomplete) ui::StatusChip(T(Str::kStreamlineFolderOverrideMissing_n142), ui::Warning);
+          files_folder = where_text.c_str();
+          files_from_override = where.from_override;
+          if (where.override_incomplete && !where.from_override) ui::StatusChip(T(Str::kStreamlineFolderOverrideMissing_n142), ui::Warning);
           if (files.checked && files.missing == 0 && files.different == 0 && files.dlss_missing == 0 && !files.helperRunning) {
-            ui::StatusChip(T(Str::kStreamlineFilesOk_s3), ui::Accent);
+            files_ok = true;  // said among the details
           } else if (files.checked) {
             if (files.missing == 0 && files.different == 0 && files.dlss_missing != 0) {
               ui::StatusChip(T(Str::kFeedDlssFiles_e27), ui::Warning);
@@ -349,7 +354,8 @@
               }
               break;
           }
-          ui::Readout("##add_fg_route", T(Str::kRoute_p9), T(Str::kRouteHostedShort_p10), T(Str::kHostStreamlineDesc_h1b));
+          route = Str::kRouteHostedShort_p10;
+          route_help = Str::kHostStreamlineDesc_h1b;
           // 1.10.1: DLSS-G does not generate on an FP16 (scRGB) HDR swap chain (KCD2's HDR).
           bool fp16_hdr = vk_host == 0 && mfgunlock::slhost::Fp16Hdr();
 #if defined(MFGUNLOCK_NATIVE_XEMFG) && defined(MFGUNLOCK_XEMFG_VULKAN)
@@ -410,10 +416,35 @@
           case S::kWaiting: ui::StatusChip(T(Str::kWaitingForTheGame_r1j)); break;
           default: break;
         }
-          ui::Readout("##add_fg_route", T(Str::kRoute_p9), T(Str::kRouteGameShort_p11), T(Str::kForStreamlineGamesWith_f4g2));
+          route = Str::kRouteGameShort_p11;
+          route_help = Str::kForStreamlineGamesWith_f4g2;
+        }
+        if ((fed || files_folder != nullptr || route != Str::kCount) && ui::Expander(T(Str::kDetails_u14))) {
+#if defined(MFGUNLOCK_NATIVE_XEMFG)
+          if (fed) ui::feed::Details();
+#endif
+          if (route != Str::kCount) ui::Readout("##add_fg_route", T(Str::kRoute_p9), T(route), T(route_help));
+          if (files_folder != nullptr) {
+            ui::Readout("##streamline_files", T(Str::kStreamlineFiles_s1), files_folder, T(Str::kStreamlineFilesDesc_s2));
+            if (files_from_override) ui::Description(T(Str::kStreamlineFolderOverride_n141));
+            if (files_ok) ui::StatusChip(T(Str::kStreamlineFilesOk_s3), ui::Accent);
+          }
         }
       }
+      };
+      // 1.13.1: where frame generation comes from this section, it goes right under the method.
+      if (add_wanted || add_running) {
+        draw_add_fg();
+        draw_frame_rate();
+        draw_xmx_options();
+      } else {
+        draw_frame_rate();
+        draw_xmx_options();
+        draw_add_fg();
+      }
       adv::Result();
+    } else {
+      draw_frame_rate();
     }
 
     // 1.11.0 (O): the performance overlay; its settings apply at once.

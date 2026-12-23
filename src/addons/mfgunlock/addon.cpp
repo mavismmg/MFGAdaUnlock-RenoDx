@@ -1418,6 +1418,11 @@ void LoadConfig() {
   if (!safe_mode && reshade::get_config_value(nullptr, kConfigSection, "DlssRayReconstructionPreset", value) &&
       value >= 0 && mfgunlock::dlsspreset::IsSelectableRr(static_cast<uint32_t>(value)))
     mfgunlock::dlsspreset::g_rr_selected.store(static_cast<uint32_t>(value), std::memory_order_relaxed);
+  // 1.13.1: with a preset of ours the NVIDIA app's does not win (drs_override.hpp).
+  mfgunlock::drsoverride::g_ngx_presets[0].chosen.store(mfgunlock::dlsspreset::g_selected.load(std::memory_order_relaxed) != 0,
+                                                        std::memory_order_relaxed);
+  mfgunlock::drsoverride::g_ngx_presets[1].chosen.store(mfgunlock::dlsspreset::g_rr_selected.load(std::memory_order_relaxed) != 0,
+                                                        std::memory_order_relaxed);
   // 1.12.2: DLSS Frame Generation preset (0 = the game's or driver's, 1..3 = A..C), answered to the
   // provider's driver profile read (drs_override.hpp).
   if (!safe_mode && reshade::get_config_value(nullptr, kConfigSection, "DlssFrameGenerationPreset", value) &&

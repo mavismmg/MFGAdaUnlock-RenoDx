@@ -13,14 +13,30 @@ namespace mfgunlock::ui::feed {
 // `dlssg`: NVIDIA's generator or XeMFG DLSS-G; the XeMFG CUDA backend generates frames only.
 // False: the feed does not serve this game and has nothing to say, so the caller shows its own status.
 // `hosted`: MFG Unlock's Streamline already serves this game's DLSS, so files of the game's say nothing.
-inline bool Draw(bool dlssg, bool hosted = false) {
+inline const scenefeed::Status& Current() {
   static ULONGLONG read_ms = 0;
   static scenefeed::Status status;
   if (const ULONGLONG now = GetTickCount64(); read_ms == 0 || now - read_ms >= 250) {
     status = scenefeed::Read();
     read_ms = now;
   }
-  const auto& s = status;
+  return status;
+}
+// 1.13.1: how the game is served, for the callers' "Technical details".
+inline void Details() {
+  const auto& s = Current();
+  if (!s.wanted) return;
+  Readout("##add_fg_route", T(Str::kRoute_p9), T(Str::kFeedRoute_e28), T(Str::kFeedRouteDesc_e29));
+  if (!s.dlssg_seat && !s.xemfg_seat) return;
+  static constexpr Str kVectors[]{Str::kFeedVectorsNone_e10, Str::kFeedVectorsGame_e11, Str::kFeedVectorsUpscaler_e12,
+                                  Str::kFeedVectorsCamera_e13, Str::kFeedVectorsZero_e14};
+  Readout("##feed_data", T(Str::kFeedData_e5), s.inputs != nullptr && s.inputs[0] != '\0' ? s.inputs : T(Str::kFeedObserved_e7),
+          T(Str::kFeedDataDesc_e6));
+  Readout("##feed_vectors", T(Str::kFeedVectors_e8), T(kVectors[s.motion >= 0 && s.motion <= 4 ? s.motion : 0]),
+          T(Str::kFeedVectorsDesc_e9));
+}
+inline bool Draw(bool dlssg, bool hosted = false) {
+  const auto& s = Current();
   char line[768];
   if (!s.wanted) {
     if (std::strcmp(s.refusal, "anti_cheat") == 0) {
@@ -45,15 +61,6 @@ inline bool Draw(bool dlssg, bool hosted = false) {
   }
   if (seated && s.depth_empty) StatusChip(T(Str::kFeedFlat_e33), Muted);
   if (scenefeed::Fp16Refused()) StatusChip(T(Str::kHostFp16Hdr_s7), Danger);
-  Readout("##add_fg_route", T(Str::kRoute_p9), T(Str::kFeedRoute_e28), T(Str::kFeedRouteDesc_e29));
-  if (seated) {
-    static constexpr Str kVectors[]{Str::kFeedVectorsNone_e10, Str::kFeedVectorsGame_e11, Str::kFeedVectorsUpscaler_e12,
-                                    Str::kFeedVectorsCamera_e13, Str::kFeedVectorsZero_e14};
-    Readout("##feed_data", T(Str::kFeedData_e5), s.inputs != nullptr && s.inputs[0] != '\0' ? s.inputs : T(Str::kFeedObserved_e7),
-            T(Str::kFeedDataDesc_e6));
-    Readout("##feed_vectors", T(Str::kFeedVectors_e8), T(kVectors[s.motion >= 0 && s.motion <= 4 ? s.motion : 0]),
-            T(Str::kFeedVectorsDesc_e9));
-  }
   // These apply while playing: the feed reads them again.
   const bool changed = advanced::Changed();
   if (s.speed_fps != 0 && s.speed_mod[0] == '\0') {  // a game whose physics follow its frame rate (Fallout 4)

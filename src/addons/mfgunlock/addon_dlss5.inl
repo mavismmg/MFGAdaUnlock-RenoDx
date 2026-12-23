@@ -1014,6 +1014,35 @@ inline void DrawLooks() {
     ImGui::EndDisabled();
   });
 }
+// 1.13.1: the resolution NR runs at: three common choices, and the slider for any other.
+inline void DrawResolution() {
+  static constexpr int kScales[]{100, 75, 50};
+  const char* labels[]{T(Str::kNrNative_u23), T(Str::kNrBalanced_u24), T(Str::kNrPerformance_u25)};
+  const int scale = std::clamp(Setting(kScale), 25, 100);
+  int choice = -1;
+  for (int i = 0; i < 3; ++i)
+    if (kScales[i] == scale) choice = i;
+  // The labels do not fit half a row.
+  ImGui::AlignTextToFramePadding();
+  ImGui::TextUnformatted(T(Str::kNrResolution_u22));
+  ui::Tooltip(T(Str::kDlss5ScaleDesc_n25));
+  if (ui::Segmented("##dlss5_resolution", choice, labels, 3)) adv::Store(adv::kDlss5[kScale], std::to_wstring(kScales[choice]));
+  ui::Tooltip(T(Str::kDlss5ScaleDesc_n25));
+  static int fine = 0;
+  static bool dragging = false;
+  if (!dragging) fine = scale;
+  ui::Setting("##dlss5_resolution_fine_row", T(Str::kNrFine_u26), T(Str::kDlss5ScaleDesc_n25), [&] {
+    if (ui::SliderInt("##dlss5_resolution_fine", &fine, 25, 100)) dragging = true;
+    if (ImGui::IsItemDeactivated() && dragging) {
+      dragging = false;
+      adv::Store(adv::kDlss5[kScale], std::to_wstring(std::clamp(fine, 25, 100)));
+    }
+  });
+  if (Setting(kBudget) > 0) {
+    const int now = g_budget_scale.load(std::memory_order_relaxed);
+    ui::StatusChip((std::string(T(Str::kNrBudgetRules_u27)) + std::to_string(now > 0 ? now : scale) + "%").c_str(), ui::Warning);
+  }
+}
 }  // namespace internal
 
 inline void DrawPage() {
@@ -1032,7 +1061,8 @@ inline void DrawPage() {
   }
   if (ui::SectionHeader(T(Str::kDlss5SectionQuality_n68), true)) {
     ui::Card card("##dlss5_quality_card");
-    for (Index i : {kScale, kBudget, kPasses, kHookPoint, kMotion, kTaaFinder, kStability, kProtectHud, kSilhouettes})
+    DrawResolution();
+    for (Index i : {kBudget, kPasses, kHookPoint, kMotion, kTaaFinder, kStability, kProtectHud, kSilhouettes})
       adv::DrawOption(adv::kDlss5[i]);
   }
   // 1.12.2 (item 2): later passes, each with its own look once it stops following pass 1.

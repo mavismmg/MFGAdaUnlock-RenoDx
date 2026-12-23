@@ -43,9 +43,7 @@
         mfgunlock::ui::Description(T(Str::kIfTheChainCardSays_e34d));
       }
     }
-    ImGui::Spacing();
-    ImGui::TextDisabled(T(Str::kSupportDiagnostics_c7dc));
-    ImGui::Separator();
+    mfgunlock::ui::Section(T(Str::kDiagnostics_1397));
     bool gate_patched = false;
     bool midpoint_patched = false;
     bool blackwell_patched = false;
@@ -82,8 +80,9 @@
         SelectRelevantThinGeometryResult(g_thin_geometry_modules);
     ReleaseSRWLockShared(&g_provider_maintenance_lock);
 
-    ImGui::TextDisabled("RUNTIME");
-    if (ImGui::BeginTable("##runtime_diagnostics", 2,
+    // 1.13.1: the readings start closed; the report above has them all.
+    const bool show_runtime_diagnostics = mfgunlock::ui::SectionHeader(T(Str::kDiagRuntime_u46), false);
+    if (show_runtime_diagnostics && ImGui::BeginTable("##runtime_diagnostics", 2,
                           ImGuiTableFlags_SizingStretchProp |
                               ImGuiTableFlags_RowBg)) {
       StatusRow(T(Str::kRenderer_391e), RenderApiName(render_api), kUiMuted);
@@ -118,12 +117,11 @@
                 kUiMuted);
       ImGui::EndTable();
     }
-    TextDisabledWrapped(
+    if (show_runtime_diagnostics) TextDisabledWrapped(
         T(Str::kThisReportsTheStreamlineDlss_5348));
 
-    ImGui::Spacing();
-    ImGui::TextDisabled("MFG");
-    if (ImGui::BeginTable("##mfg_diagnostics", 2,
+    const bool show_mfg_diagnostics = mfgunlock::ui::SectionHeader(T(Str::kDiagMfg_u47), false);
+    if (show_mfg_diagnostics && ImGui::BeginTable("##mfg_diagnostics", 2,
                           ImGuiTableFlags_SizingStretchProp |
                               ImGuiTableFlags_RowBg)) {
       const std::string game_request_text =
@@ -185,14 +183,15 @@
           kUiMuted);
       ImGui::EndTable();
     }
+    if (show_mfg_diagnostics) {
     TextDisabledWrapped(
         T(Str::kEvidenceIsLayeredAnAccepted_8cc1));
     HelpMarker(
         T(Str::kReshadeSFpsCounterAnd_8b19));
+    }
 
-    ImGui::Spacing();
-    ImGui::TextDisabled("PATCHES");
-    if (ImGui::BeginTable("##patch_diagnostics", 2,
+    const bool show_patch_diagnostics = mfgunlock::ui::SectionHeader(T(Str::kDiagPatches_u48), false);
+    if (show_patch_diagnostics && ImGui::BeginTable("##patch_diagnostics", 2,
                           ImGuiTableFlags_SizingStretchProp |
                               ImGuiTableFlags_RowBg)) {
       StatusRow(T(Str::kArchitectureGates_b93e), gate_patched ? T(Str::kActive_134f) : T(Str::kPending_afdc),
@@ -1039,13 +1038,7 @@
                           ? T(Str::kEnabled_e43e)
                           : T(Str::kDisabled_9925)))
            << '\n';
-    if (ImGui::Button(T(Str::kCopyDiagnostics_ef00))) {
-      ImGui::SetClipboardText(report.str().c_str());
-    }
-    ImGui::SameLine();
-    ImGui::TextDisabled(T(Str::kNoLocalPathsOrCredentials_be08));
-
-
+    if (show_patch_diagnostics) {
     if (blackwell_patched) {
       std::ostringstream framework_status;
       framework_status << "Blackwell framework kernels are active on "
@@ -1088,5 +1081,11 @@
                             : T(Str::kNotInstalled_200c),
                         mfgunlock::loadhook::g_catches.load(
                             std::memory_order_relaxed));
-
+    }
+    if (ImGui::Button(T(Str::kCopyDiagnostics_ef00))) {
+      ImGui::SetClipboardText(report.str().c_str());
+    }
+    ImGui::SameLine();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextDisabled(T(Str::kNoLocalPathsOrCredentials_be08));
   }

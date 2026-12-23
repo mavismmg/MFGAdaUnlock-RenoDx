@@ -357,6 +357,7 @@ inline void DrawOption(const Option& option) {
     int& number=found!=edited.end()?found->second:(edited[&option]=std::clamp(_wtoi(Current(option).c_str()),option.minimum,option.maximum));
     // Stored once the drag ends (the floating window's slider is not an ImGui slider: no "after edit").
     static std::map<const Option*,bool> dragged;
+    if(!dragged[&option]) number=std::clamp(_wtoi(Current(option).c_str()),option.minimum,option.maximum);  // changed elsewhere too
     if(SliderInt("##advanced_number",&number,option.minimum,option.maximum,"%d",
         option.maximum>=100000?ImGuiSliderFlags_Logarithmic:ImGuiSliderFlags_None)) dragged[&option]=true;
     if(ImGui::IsItemDeactivated() && dragged[&option]) {

@@ -19,6 +19,8 @@ INI_EXEMPT = {('XeFG.Learned', 'Executable'),
               ('DLSSG', 'HostGameReflex'),
               # A path (1.12.0, DLSS 5): the runtime's location when it is not in one of the usual places.
               ('DLSS5', 'RuntimePath'),
+              # Reflex is the only output there is (1.13.1): the Latency page shows it, there is nothing to choose.
+              ('DLSSG.Latency', 'Output'),
               # A path (1.13.0, Frame Warp): nvngx_latewarp.dll when not in one of the usual places.
               ('FrameWarp', 'RuntimePath'),
               ('FrameWarp', 'HoldNearCm'),

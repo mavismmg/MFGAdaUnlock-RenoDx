@@ -2029,6 +2029,8 @@ bool OpenFrame(Frame& frame) noexcept
     return frame.token != nullptr;
 }
 
+std::atomic<bool> gDlssResend{false};
+
 sl::DLSSMode DlssModeOf(live_policy::DlssQuality quality) noexcept
 {
     switch (quality) {
@@ -2045,6 +2047,8 @@ sl::DLSSMode DlssModeOf(live_policy::DlssQuality quality) noexcept
 // the output size changes.
 bool SetDlssOptions(Frame& frame, const Upscale& upscale, sl::DLSSMode mode) noexcept
 {
+    // MFG Unlock: its preset choice goes in through the hook on slDLSSSetOptions, so a change is a new send.
+    if (gDlssResend.exchange(false, std::memory_order_acq_rel)) frame.dlssMode = UINT32_MAX;
     if (frame.dlssMode == uint32_t(mode) && frame.dlssOutputWidth == upscale.outputWidth
         && frame.dlssOutputHeight == upscale.outputHeight && frame.dlssHdr == upscale.hdr)
         return true;
@@ -2545,6 +2549,8 @@ live_policy::RenderRange RenderLimits(live_policy::DlssQuality quality, uint32_t
         return {optimal.renderWidthMin, optimal.renderHeightMin, optimal.renderWidthMax, optimal.renderHeightMax};
     } catch (...) { return {}; }
 }
+
+void ResendDlssOptions() noexcept { gDlssResend.store(true, std::memory_order_release); }
 
 bool Evaluate(ID3D12GraphicsCommandList* list, const live::FeedFrame& feed, const Upscale& upscale) noexcept
 {

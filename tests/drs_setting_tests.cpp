@@ -83,7 +83,12 @@ int main() {
   // Watched reads: the four DLSS-G settings of 1.8.5, the preset and the Streamline override; nothing else.
   CHECK(IsWatched(kFgPresetSelection) && IsWatched(kDynamicMaxFrameCount) && IsWatched(kDlssgTargetFrameRate));
   CHECK(IsWatched(kSlDlssOverride));
-  CHECK(!IsWatched(0x10E41DF3) && !IsWatched(0x10E41E03));  // SR preset, FG override enable
+  CHECK(IsWatched(kSrPresetSelection) && IsWatched(kRrPresetSelection) && !IsWatched(0x10E41E03));  // not the FG override enable
+  // 1.13.1: the NVIDIA app's Super Resolution or Ray Reconstruction preset gives way only to one chosen in the panel.
+  CHECK(DecideNgxPreset(kNvapiOk, 0xFFFFFF, true).answer && DecideNgxPreset(kNvapiOk, 0xFFFFFF, true).value == 0);
+  CHECK(!DecideNgxPreset(kNvapiOk, 0xFFFFFF, false).answer);
+  CHECK(!DecideNgxPreset(kNvapiOk, 0, true).answer && !DecideNgxPreset(kNvapiSettingNotFound, 11, true).answer);
+  CHECK(!Decide(kSrPresetSelection, kNvapiOk, 4, 1, 1, true, 11).answer);
 
   // The rewrite: over a setting the profile has, its location stays.
   {

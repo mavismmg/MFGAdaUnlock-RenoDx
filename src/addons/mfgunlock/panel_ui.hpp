@@ -127,6 +127,13 @@ inline void Description(const char* text) {
   TextSize size(12.f);
   ImGui::PushStyleColor(ImGuiCol_Text,FloatingStyle()?FloatingMuted:Muted); ImGui::TextWrapped("%s",text); ImGui::PopStyleColor();
 }
+// 1.13.1: what a setting does or uses, tight under its row, so it does not read as the next row's.
+inline void Note(const char* text) {
+  const float gap=ImGui::GetStyle().ItemSpacing.y;
+  ImGui::SetCursorPosY(ImGui::GetCursorPosY()-gap*.8f);
+  Description(text);
+  ImGui::Dummy(ImVec2(0.f,0.f));
+}
 inline void Section(const char* title,const char* description=nullptr) {
   ImGui::Spacing();
   { TextSize size(14.f,true); ImGui::TextUnformatted(title); }
@@ -171,7 +178,8 @@ inline void Notice(const char* text,ImVec4 color=Warning) {
   ImGui::PushStyleColor(ImGuiCol_Text,color); ImGui::TextWrapped("%s",text); ImGui::PopStyleColor();
 }
 // A short choice shown whole, instead of a list to open. Fills the row.
-inline bool Segmented(const char* id,int& value,const char* const* labels,int count) {
+// 1.13.1: `usable`: the first options that work here; the rest are drawn greyed.
+inline bool Segmented(const char* id,int& value,const char* const* labels,int count,int usable=INT_MAX) {
   ImGui::PushID(id);
   // One item to the caller: a row's tooltip covers every option, not just the last.
   ImGui::BeginGroup();
@@ -209,7 +217,9 @@ inline bool Segmented(const char* id,int& value,const char* const* labels,int co
     ImGui::PushStyleColor(ImGuiCol_ButtonActive,on?ImVec4(0,0,0,0):ImVec4(1,1,1,.12f));
     ImGui::PushStyleColor(ImGuiCol_Text,on?Bright:Muted);
     Semibold weight(on);  // the design's selected option
+    ImGui::BeginDisabled(i>=usable);
     if(ImGui::Button(labels[i],ImVec2(widths[i],height)) && !on) { value=i; changed=true; }
+    ImGui::EndDisabled();
     ImGui::PopStyleColor(4);
   }
   ImGui::PopStyleVar(2);
@@ -347,42 +357,54 @@ inline void StatusChip(const char* text,ImVec4 dot=Muted) {
   ImGui::SetCursorScreenPos(ImVec2(start.x,bottom));
   ImGui::Dummy(ImVec2(width,0.f));
 }
-// A collapsible group, drawn like ReShade's headers ("System check"), with an optional amber tag
-// after the title. Opens once by `openByDefault`; afterwards ImGui keeps what the player chose.
+// 1.13.1: a setting that does nothing in this game or mode: greyed, with the reason under it (null: usable).
+template<class F> void SettingOrLocked(const char* id,const char* title,const char* description,const char* reason,F control) {
+  ImGui::BeginDisabled(reason!=nullptr);
+  Setting(id,title,description,control);
+  ImGui::EndDisabled();
+  if(reason) StatusChip(reason);
+}
+// A collapsible group, with an optional amber tag at the right. Opens once by `openByDefault`; afterwards it keeps
+// what the player chose. 1.13.1: drawn here, exactly as wide as the cards (ImGui's header sticks out of them on both
+// sides), and a title too long for the row wraps.
 inline bool SectionHeader(const char* title,bool openByDefault,const char* tag=nullptr) {
-  ImGui::SetNextItemOpen(openByDefault,ImGuiCond_Once);
-  // The floating window's are the design's glass rows: 10 px corners, 10 x 14 px padding, a faint rim.
   const bool glass=FloatingStyle();
-  if(glass) {
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding,Px(10.f));
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,ImVec2(Px(14.f),Px(10.f)));
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize,BorderWidth());
-    ImGui::PushStyleColor(ImGuiCol_Border,Glass(1.f,.12f));
-  }
-  // The title starts after the arrow: FramePadding.x * 3 + the font size, with the padding it was drawn with.
-  const float padding_x=ImGui::GetStyle().FramePadding.x;
-  const bool open=ImGui::CollapsingHeader(title);
-  if(glass) { ImGui::PopStyleColor(); ImGui::PopStyleVar(3); }
-  if(tag && tag[0]) {
-    const auto min=ImGui::GetItemRectMin(),max=ImGui::GetItemRectMax();
-    const float title_end=min.x+padding_x*3.f+ImGui::GetFontSize()+ImGui::CalcTextSize(title,nullptr,true).x;
-    auto* draw=ImGui::GetWindowDrawList();
-    if(glass) {
-      // A small amber chip, 10 px after the title: 11 px text, 2 x 7 px padding, 6 px corners.
-      TextSize tag_size(11.f);
-      const auto size=ImGui::CalcTextSize(tag);
-      const float x=title_end+Px(10.f)+Px(7.f),y=(min.y+max.y-size.y)*.5f;
-      const ImVec2 a(x-Px(7.f),y-Px(2.f)),b(x+size.x+Px(7.f),y+size.y+Px(2.f));
-      draw->AddRectFilled(a,b,ImGui::GetColorU32(ImVec4(.95f,.70f,.25f,.10f)),Px(6.f));
-      draw->AddRect(a,b,ImGui::GetColorU32(ImVec4(.95f,.70f,.25f,.38f)),Px(6.f),0,BorderWidth());
-      draw->AddText(ImVec2(x,y),ImGui::GetColorU32(Warning),tag);
-    } else {
-      const auto size=ImGui::CalcTextSize(tag);
-      const float x=title_end+ImGui::GetFontSize()*.9f;
-      const float pad=4.f*Scale(),y=(min.y+max.y-size.y)*.5f;
-      draw->AddRect(ImVec2(x-pad,y-pad*.5f),ImVec2(x+size.x+pad,y+size.y+pad*.5f),ImGui::GetColorU32(ImVec4(.42f,.33f,.15f,1)),3.f*Scale());
-      draw->AddText(ImVec2(x,y),ImGui::GetColorU32(Warning),tag);
-    }
+  auto* storage=ImGui::GetStateStorage();
+  const ImGuiID id=ImGui::GetID(title);
+  bool open=storage->GetInt(id,openByDefault?1:0)!=0;
+  const float font=ImGui::GetFontSize(),padX=glass?Px(14.f):ImGui::GetStyle().FramePadding.x,padY=glass?Px(10.f):ImGui::GetStyle().FramePadding.y;
+  const auto start=ImGui::GetCursorScreenPos();
+  const float width=(std::max)(1.f,ImGui::GetContentRegionAvail().x),textX=padX+font+padX*.5f;
+  // The tag: 11 px text, 2 x 7 px padding, 6 px corners.
+  const float tagPadX=glass?Px(7.f):4.f*Scale(),tagPadY=glass?Px(2.f):2.f*Scale();
+  ImVec2 tagSize(0.f,0.f);
+  if(tag && tag[0]) { TextSize size(11.f); tagSize=ImGui::CalcTextSize(tag); }
+  const float tagWidth=tagSize.x>0.f?tagSize.x+tagPadX*2.f:0.f;
+  const float wrap=(std::max)(font,width-textX-padX-(tagWidth>0.f?tagWidth+padX:0.f));
+  const float textHeight=ImGui::CalcTextSize(title,nullptr,false,wrap).y,height=textHeight+padY*2.f;
+  ImGui::PushID(title);
+  if(ImGui::InvisibleButton("##section_header",ImVec2(width,height))) { open=!open; storage->SetInt(id,open?1:0); }
+  ImGui::PopID();
+  const ImVec2 end(start.x+width,start.y+height);
+  auto* draw=ImGui::GetWindowDrawList();
+  const float corner=glass?Px(10.f):ImGui::GetStyle().FrameRounding;
+  draw->AddRectFilled(start,end,ImGui::GetColorU32(ImGui::IsItemActive()?ImGuiCol_HeaderActive:
+      ImGui::IsItemHovered()?ImGuiCol_HeaderHovered:ImGuiCol_Header),corner);
+  // Keyboard navigation: the focused header keeps a visible outline.
+  draw->AddRect(start,end,ImGui::GetColorU32(ImGui::IsItemFocused()?AccentLine():glass?Glass(1.f,.12f):LineColor()),corner,0,BorderWidth());
+  // The arrow: right when closed, down when open.
+  const float r=font*.28f; const ImVec2 c(start.x+padX+font*.4f,start.y+padY+ImGui::GetTextLineHeight()*.5f);
+  const ImU32 ink=ImGui::GetColorU32(ImGuiCol_Text);
+  if(open) draw->AddTriangleFilled(ImVec2(c.x-r,c.y-r*.6f),ImVec2(c.x+r,c.y-r*.6f),ImVec2(c.x,c.y+r*.8f),ink);
+  else draw->AddTriangleFilled(ImVec2(c.x-r*.6f,c.y-r),ImVec2(c.x+r*.8f,c.y),ImVec2(c.x-r*.6f,c.y+r),ink);
+  draw->AddText(ImGui::GetFont(),font,ImVec2(start.x+textX,start.y+padY),ink,title,nullptr,wrap);
+  if(tagWidth>0.f) {
+    TextSize size(11.f);
+    const float x=end.x-padX-tagWidth,y=(start.y+end.y-tagSize.y)*.5f;
+    const ImVec2 a(x,y-tagPadY),b(x+tagWidth,y+tagSize.y+tagPadY);
+    draw->AddRectFilled(a,b,ImGui::GetColorU32(ImVec4(.95f,.70f,.25f,.10f)),glass?Px(6.f):3.f*Scale());
+    draw->AddRect(a,b,ImGui::GetColorU32(ImVec4(.95f,.70f,.25f,.38f)),glass?Px(6.f):3.f*Scale(),0,glass?BorderWidth():BorderWidth()*.75f);
+    draw->AddText(ImVec2(x+tagPadX,y),ImGui::GetColorU32(Warning),tag);
   }
   return open;
 }
@@ -438,6 +460,8 @@ public:
     width=stacked?-FLT_MIN:(avail-spacing*float(count-1))/float(count);
   }
   bool operator()(const char* label,const char* tooltip=nullptr) {
+    // 1.13.1: a label wider than its share takes a row of its own instead of being cut.
+    if(!stacked && ImGui::CalcTextSize(label,nullptr,true).x+ImGui::GetStyle().FramePadding.x*2.f>width) { stacked=true; width=-FLT_MIN; }
     if(index++ && !stacked) ImGui::SameLine();
     const bool pressed=ImGui::Button(label,ImVec2(width,0)); Tooltip(tooltip); return pressed;
   }
@@ -453,7 +477,8 @@ inline void Centered(const char* text,ImVec4 color) {
   if(width<avail) ImGui::SetCursorPosX(ImGui::GetCursorPosX()+(avail-width)*.5f);
   ImGui::TextColored(color,"%s",text);
 }
-inline void Hero(const char* multiplier,const char* backend,const char* renderer,const char* state,bool active) {
+// 1.13.1: `compact` (floating window, pages other than General): one line, "2x · DLSS-G · Direct3D 12" and the state.
+inline void Hero(const char* multiplier,const char* backend,const char* renderer,const char* state,bool active,bool compact=false) {
   const float right=ImGui::GetCursorPosX()+ImGui::GetContentRegionAvail().x;
   // The floating window's header already names it: "Status" there, as in the design.
   if(FloatingStyle()) {
@@ -463,7 +488,10 @@ inline void Hero(const char* multiplier,const char* backend,const char* renderer
     const auto start=ImGui::GetCursorScreenPos();
     const float row_right=start.x+ImGui::GetContentRegionAvail().x;
     float line=0.f;
-    { TextSize size(14.f,true); line=ImGui::GetTextLineHeight(); ImGui::TextUnformatted(T(Str::kStatus_f20f)); }
+    if(compact) {
+      const std::string summary=std::string(multiplier)+" \xc2\xb7 "+backend+" \xc2\xb7 "+renderer;
+      TextSize size(12.f); line=ImGui::GetTextLineHeight(); ImGui::TextColored(FloatingMuted,"%s",summary.c_str());
+    } else { TextSize size(14.f,true); line=ImGui::GetTextLineHeight(); ImGui::TextUnformatted(T(Str::kStatus_f20f)); }
     TextSize size(12.f);
     const float dot=Px(7.f),gap=Px(6.f),padX=Px(10.f),padY=Px(4.f);
     const ImVec2 textSize=ImGui::CalcTextSize(state);
@@ -479,6 +507,7 @@ inline void Hero(const char* multiplier,const char* backend,const char* renderer
     const float bottom=(std::max)(start.y+line,b.y);
     ImGui::SetCursorScreenPos(ImVec2(start.x,bottom+ImGui::GetStyle().ItemSpacing.y));
     ImGui::Dummy(ImVec2(0.f,0.f));
+    if(compact) return;
   } else {
   ImGui::TextUnformatted(kName);
   const float stateWidth=ImGui::CalcTextSize(state).x+ImGui::GetFontSize()*.5f+ImGui::GetStyle().ItemInnerSpacing.x;
@@ -637,15 +666,15 @@ inline void SaveSupportFiles(const std::string& report) {
   auto& message=SupportMessage();
   if(!saved.ok) { message=T(Str::kCouldNotSaveTheSupport_c8bc); return; }
   ShellExecuteW(nullptr,L"open",saved.folder.c_str(),nullptr,nullptr,SW_SHOWNORMAL);
-  message="Saved in "+saved.folder.filename().string()+" with "+std::to_string(saved.copied)
-      +" log and settings file(s). These may include folder names from your PC; check them before posting publicly.";
+  char text[1024];
+  std::snprintf(text,sizeof(text),T(Str::kSupportSaved_u32),saved.folder.filename().string().c_str(),unsigned(saved.copied));
+  message=text;
 }
 inline void SupportResult() { if(!SupportMessage().empty()) Description(SupportMessage().c_str()); }
-inline constexpr const char* kSaveSupportHelp="Copies the logs, the settings and this report into a new folder beside the game, then opens it.";
 template<class Report> void SupportActions(Report report) {
   ButtonRow actions(2);
-  if(actions("Save support files",kSaveSupportHelp)) SaveSupportFiles(report());
-  if(actions("Copy report","Copies this report as text, to paste into a bug report.")) ImGui::SetClipboardText(report().c_str());
+  if(actions(T(Str::kSaveSupportFiles_u28),T(Str::kSaveSupportHelp_u29))) SaveSupportFiles(report());
+  if(actions(T(Str::kCopyReport_u30),T(Str::kCopyReportHelp_u31))) ImGui::SetClipboardText(report().c_str());
   SupportResult();
 }
 // After a session without a clean exit. Its logs may be overwritten by the next launch.
@@ -659,7 +688,7 @@ template<class Report> void SessionNotice(Report report,bool safeModeApplies=tru
   ImGui::TextWrapped(T(Str::kIfTheGameCrashedSave_aa60));
   if(offerSafe) ImGui::TextWrapped(T(Str::kUSessionsInARow_c7e5),streak);
   ButtonRow actions(offerSafe?3:2);
-  if(actions("Save support files",kSaveSupportHelp)) SaveSupportFiles(report());
+  if(actions(T(Str::kSaveSupportFiles_u28),T(Str::kSaveSupportHelp_u29))) SaveSupportFiles(report());
   if(offerSafe && actions(T(Str::kSafeModeNextStart_8548),T(Str::kYourSettingsAreKeptOnly_ee82))) {
     SupportMessage()=support::RequestSafeMode(backend::Directory())
         ?T(Str::kSafeModeIsSetFor_72f7)
@@ -812,7 +841,7 @@ inline void LanguageTooltip() {
 inline void LanguageSelector() {
   // 1.10.0: no label beside it; the tooltip names it in English too, so a player who picked a
   // language by mistake still finds it.
-  ImGui::SetNextItemWidth(ImGui::GetFontSize()*10.f);
+  ImGui::SetNextItemWidth(ImGui::GetFontSize()*12.5f);
   if(ImGui::BeginCombo("##panel_language",LanguageName())) {
     LanguageItems();
     ImGui::EndCombo();
@@ -838,7 +867,7 @@ inline void Footer(const char* /*note: one hint line now covers restarts*/=nullp
   const auto& style=ImGui::GetStyle();
   const float line=ImGui::GetTextLineHeightWithSpacing(),buttonRow=ImGui::GetFrameHeightWithSpacing();
   const float github=ImGui::CalcTextSize("GitHub").x+style.FramePadding.x*2.f;
-  const float actions=ImGui::GetFontSize()*10.f+style.ItemSpacing.x+github;
+  const float actions=ImGui::GetFontSize()*12.5f+style.ItemSpacing.x+github;
   const float width=ImGui::GetContentRegionAvail().x;
   // The language and GitHub sit beside the name and author line only when both fit; otherwise below them.
   const float block=(std::max)(ImGui::CalcTextSize(kName).x+style.ItemSpacing.x+ImGui::CalcTextSize(kVersion).x,

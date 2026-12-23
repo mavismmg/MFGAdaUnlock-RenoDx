@@ -6,6 +6,8 @@
 #include <dxgi.h>
 #include <include/reshade.hpp>
 namespace mfgunlock::dlssgdisplay {
+using i18n::Str;
+using i18n::T;
 using xemfg::native::WindowControl;
 using xemfg::native::WindowStatus;
 using xemfg::native::DisplayMode;
@@ -69,11 +71,11 @@ inline void Observe(reshade::api::swapchain* swapchain) {
 inline void Draw() {
   const bool requested=Preference();
   std::shared_ptr<WindowControl> value; { std::lock_guard guard(mutex); value=controller; }
+  if(!value && !requested) return;  // 1.13.1: the game's own window: nothing to say
   const auto state=value?value->Snapshot():WindowStatus{};
-  const char* text=!value && !requested?"Game controlled":state.pending?"Change pending":state.mode==DisplayMode::NativeBorderless?"Borderless (game controlled)":
-      state.mode==DisplayMode::ManagedBorderless?"Borderless (addon controlled)":state.mode==DisplayMode::Exclusive?"Exclusive - use the game's display menu":
-      state.mode==DisplayMode::Windowed?"Windowed":"Unknown - no presentation change";
-  ui::Readout("##dlssg_display_state","Display mode",text);
-  if(state.error==ERROR_BUSY) ui::Notice("The game or another addon changed the window; that change was preserved.");
+  ui::Readout("##dlssg_display_state",T(Str::kDisplayMode_u15),T(state.pending?Str::kDisplayPending_u16:
+      state.mode==DisplayMode::ManagedBorderless?Str::kDisplayBorderless_u17:
+      state.mode==DisplayMode::Exclusive?Str::kDisplayExclusive_u18:Str::kDisplayNotChanged_u19));
+  if(state.error==ERROR_BUSY) ui::StatusChip(T(Str::kDisplayConflict_u20),ui::Warning);
 }
 }

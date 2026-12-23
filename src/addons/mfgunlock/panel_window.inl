@@ -454,8 +454,48 @@ inline float SizedTextWidth(float design_px, const char* text) {
   return ImGui::CalcTextSize(text).x * ui::TextPx(design_px) / ImGui::GetFontSize();
 }
 
-// The footer's language button: a globe and the language; it opens the list.
-inline void FooterLanguage(ImVec2 at, float height) {
+// 1.13.1: the panel's size in the footer, always at hand: the usual ones, the chosen one marked. The slider in
+// General > floating panel takes any other. Returns its right edge.
+inline float FooterScale(float left, float center_y, float right) {
+  using ui::Px;
+  static constexpr int kScales[]{50, 75, 100, 150, 200};
+  const int now = std::clamp(Setting(3), 50, 250);
+  char labels[std::size(kScales)][8];
+  float widths[std::size(kScales)], total = 0.f;
+  for (size_t i = 0; i < std::size(kScales); ++i) {
+    std::snprintf(labels[i], sizeof(labels[i]), "%d%%", kScales[i]);
+    total += widths[i] = SizedTextWidth(12.f, labels[i]) + Px(12.f);
+  }
+  if (left + total > right) return left;
+  const float height = Px(24.f), top = center_y - height * .5f;
+  ImDrawList* draw = ImGui::GetWindowDrawList();
+  draw->AddRectFilled(ImVec2(left, top), ImVec2(left + total, top + height), ImGui::GetColorU32(ui::Glass(0.f, .28f)), Px(7.f));
+  draw->AddRect(ImVec2(left, top), ImVec2(left + total, top + height), ImGui::GetColorU32(ui::Glass(1.f, .12f)), Px(7.f));
+  float x = left;
+  for (size_t i = 0; i < std::size(kScales); ++i) {
+    ImGui::PushID(kScales[i]);
+    ImGui::SetCursorScreenPos(ImVec2(x, top));
+    const bool pressed = ImGui::InvisibleButton("##window_scale", ImVec2(widths[i], height));
+    const bool hovered = ImGui::IsItemHovered(), chosen = kScales[i] == now;
+    ui::Tooltip(T(Str::kPanelWindowScale_w10));
+    ImGui::PopID();
+    const float inset = Px(2.f);
+    if (chosen || hovered)
+      draw->AddRectFilled(ImVec2(x + inset, top + inset), ImVec2(x + widths[i] - inset, top + height - inset),
+                          ImGui::GetColorU32(chosen ? ui::AccentFill() : ui::Glass(1.f, .08f)), Px(5.f));
+    DrawSizedText(draw, x + Px(6.f), center_y, 12.f, chosen ? ui::Bright : ui::FloatingMuted, labels[i]);
+    if (pressed && !chosen) {
+      const bool changed = adv::Changed();  // applies at once
+      adv::Store(adv::kPanelWindow[3], std::to_wstring(kScales[i]));
+      adv::Changed() = changed;
+    }
+    x += widths[i];
+  }
+  return left + total;
+}
+
+// The footer's language button: a globe and the language; it opens the list. Returns its right edge.
+inline float FooterLanguage(ImVec2 at, float height) {
   using ui::Px;
   const char* name = ui::LanguageName();
   const ImVec2 size(Px(14.f) + Px(6.f) + SizedTextWidth(12.f, name) + Px(8.f), height);
@@ -523,6 +563,7 @@ inline void FooterLanguage(ImVec2 at, float height) {
   }
   ImGui::PopStyleColor();
   ImGui::PopStyleVar(4);
+  return at.x - Px(4.f) + size.x;
 }
 
 inline constexpr const char* kWindowName = "MFG Unlock##mfgunlock_window";
@@ -567,6 +608,18 @@ inline bool DrawWindow(reshade::api::effect_runtime* runtime, reshade::api::reso
     ImGui::SetNextWindowSize(size, ImGuiCond_Always);
     ImGui::SetNextWindowPos(ImVec2(display.x * .5f, display.y * .5f), ImGuiCond_Always, ImVec2(.5f, .5f));
   }
+  // 1.13.1: another panel size: the window grows or shrinks with its text, about its center and inside the screen.
+  static float em = 0.f;
+  static ImVec2 last_pos, last_size;
+  if (em > 0.f && em != ui::FloatingEm() && last_size.x > 0.f) {
+    const float ratio = ui::FloatingEm() / em;
+    const ImVec2 size((std::min)(last_size.x * ratio, display.x * .96f), (std::min)(last_size.y * ratio, display.y * .94f));
+    const ImVec2 pos(std::clamp(last_pos.x + (last_size.x - size.x) * .5f, 0.f, display.x - size.x),
+                     std::clamp(last_pos.y + (last_size.y - size.y) * .5f, 0.f, display.y - size.y));
+    ImGui::SetNextWindowSize(size, ImGuiCond_Always);
+    ImGui::SetNextWindowPos(pos, ImGuiCond_Always);
+  }
+  em = ui::FloatingEm();
   ImGui::SetNextWindowSizeConstraints(ImVec2(Px(480.f), Px(360.f)), ImVec2(FLT_MAX, FLT_MAX));
   ui::FloatingStyle() = true;
   // Glass: the blurred game under the tint, a light rim, and a soft sheen at the top.
@@ -595,6 +648,8 @@ inline bool DrawWindow(reshade::api::effect_runtime* runtime, reshade::api::reso
   if (ImGui::Begin(kWindowName, &open, kFlags)) {
     const ImVec2 min = ImGui::GetWindowPos(), max(min.x + ImGui::GetWindowWidth(), min.y + ImGui::GetWindowHeight());
     const float width = max.x - min.x, height = max.y - min.y;
+    last_pos = min;
+    last_size = ImVec2(width, height);
     ImDrawList* draw = ImGui::GetWindowDrawList();
     if (!g_in_renderer) DrawShadow(ImGui::GetBackgroundDrawList(), min, max, rounding);
     if (backdrop != 0) {
@@ -671,21 +726,24 @@ inline bool DrawWindow(reshade::api::effect_runtime* runtime, reshade::api::reso
     ImGui::PopStyleVar();
     ImGui::PopStyleColor();
 
-    // Footer, 40 px: the language at the left; the name, version and keys at the right, 12 px.
+    // Footer, 40 px: the language and the panel's size at the left; the keys at the right, 12 px, where they fit
+    // (1.13.1: the header already has the name and the version).
     {
       const float top = max.y - footer;
       draw->AddLine(ImVec2(min.x, top), ImVec2(max.x, top), ImGui::GetColorU32(ui::Glass(1.f, .10f)));
-      FooterLanguage(ImVec2(min.x + Px(18.f), top + Px(8.f)), footer - Px(16.f));
-      std::string keys = std::string(ui::kName) + " " + ui::kVersion;
+      const float language = FooterLanguage(ImVec2(min.x + Px(18.f), top + Px(8.f)), footer - Px(16.f));
+      const float used = FooterScale(language + Px(12.f), top + footer * .5f, max.x - Px(18.f)) + Px(12.f);
+      std::string keys;
       const std::string shortcut = ShortcutName();
       char part[256];
       if (!shortcut.empty()) {
         std::snprintf(part, sizeof(part), T(Str::kPanelWindowFooterToggle_w9), shortcut.c_str());
-        keys += std::string(" \xc2\xb7 ") + part;
+        keys = std::string(part) + " \xc2\xb7 ";
       }
-      keys += std::string(" \xc2\xb7 ") + T(Str::kPanelWindowFooterEsc_w10);
-      DrawSizedText(draw, max.x - Px(18.f) - SizedTextWidth(12.f, keys.c_str()), top + footer * .5f, 12.f,
-                    ui::FloatingMuted, keys.c_str());
+      keys += T(Str::kPanelWindowFooterEsc_w10);
+      if (used + SizedTextWidth(12.f, keys.c_str()) > max.x - Px(18.f)) keys = T(Str::kPanelWindowFooterEsc_w10);
+      const float keys_x = max.x - Px(18.f) - SizedTextWidth(12.f, keys.c_str());
+      if (keys_x >= used) DrawSizedText(draw, keys_x, top + footer * .5f, 12.f, ui::FloatingMuted, keys.c_str());
     }
   }
   ImGui::End();

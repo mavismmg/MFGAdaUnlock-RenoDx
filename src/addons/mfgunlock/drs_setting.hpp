@@ -17,6 +17,11 @@ constexpr uint32_t kDlssgTargetFrameRate = 0x10CF4125;
 // NVAPI's NGX_DLSS_FG_OVERRIDE_RENDER_PRESET_SELECTION_ID: 0 = the provider's
 // choice, 1..3 = presets A..C.
 constexpr uint32_t kFgPresetSelection = 0x10E41DF1;
+// 1.13.1: NVAPI's NGX_DLSS_SR_OVERRIDE_RENDER_PRESET_SELECTION_ID and the Ray Reconstruction one: the NVIDIA app's
+// preset for this game (0 = none, 0xFFFFFF = its latest). NVIDIA's model reads each once and it wins over the preset
+// the game, or the panel, asks for.
+constexpr uint32_t kSrPresetSelection = 0x10E41DF3;
+constexpr uint32_t kRrPresetSelection = 0x10E41DF7;
 // NVAPI's SL_DLSS_OVERRIDE_ID, the NVIDIA app's Streamline override: 1 makes
 // sl.interposer load NVIDIA's downloaded override plugins ("OTA override
 // enabled via DRS key", sl_dlss_g_override_0 in Cyberpunk 2077).
@@ -45,7 +50,8 @@ constexpr char FgPresetLetter(uint32_t preset) {
 // The reads the hook looks at (logged); the others pass through untouched.
 constexpr bool IsWatched(uint32_t setting_id) {
   return setting_id == kDynamicMaxFrameCount || setting_id == kDlssgMode || setting_id == kDlssgMultiFrameCount ||
-         setting_id == kDlssgTargetFrameRate || setting_id == kFgPresetSelection || setting_id == kSlDlssOverride;
+         setting_id == kDlssgTargetFrameRate || setting_id == kFgPresetSelection || setting_id == kSlDlssOverride ||
+         setting_id == kSrPresetSelection || setting_id == kRrPresetSelection;
 }
 
 struct Answer {
@@ -81,6 +87,12 @@ constexpr Answer Decide(uint32_t setting_id, int result, uint32_t multiplier, ui
   if (setting_id == kSlDlssOverride && (sl_override == 1 || sl_override == 2) && readable)
     return {true, sl_override == 1 ? 1u : 0u};
   return {};
+}
+
+// 1.13.1: with a preset chosen in the panel the model is told that the NVIDIA app has none for this game; the panel's
+// then reaches it through the options, also when it changes. Only over an override that is there.
+constexpr Answer DecideNgxPreset(int result, uint32_t driver_value, bool chosen) {
+  return {result == kNvapiOk && driver_value != 0 && chosen, 0};
 }
 
 // Rewrites the NVDRS_SETTING_V1 that GetSetting returned (`result`) to carry
