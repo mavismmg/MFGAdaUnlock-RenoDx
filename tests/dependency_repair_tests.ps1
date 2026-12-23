@@ -36,6 +36,14 @@ $both=@($plan[0],@{target=$second;before=$before;after=$after;stage=$stage})
 $handle=[IO.File]::Open($second,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
 try { Reject { Invoke-XeTransaction $game $both $closed } 'locked target installed' } finally { $handle.Dispose() }
 Check ((Get-XeDigest $target) -eq $before -and (Get-XeDigest $second) -eq $before) 'partial failure did not roll back'
+# A file an antivirus holds for a moment is replaced once it is let go.
+$held=Join-Path $root 'held.txt';$fresh=Join-Path $root 'fresh.txt'
+[IO.File]::WriteAllText($held,'old');[IO.File]::WriteAllText($fresh,'new')
+$handle=[IO.File]::Open($held,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+$release=[PowerShell]::Create().AddScript({ param($h) Start-Sleep -Milliseconds 500; $h.Dispose() }).AddArgument($handle)
+$pending=$release.BeginInvoke()
+try { Move-XeOver $fresh $held } finally { [void]$release.EndInvoke($pending); $release.Dispose(); $handle.Dispose() }
+Check ([IO.File]::ReadAllText($held) -eq 'new' -and !(Test-Path -LiteralPath $fresh)) 'held file not replaced after release'
 # A prepared journal can be resumed after a crash before state advancement.
 $journal=Invoke-XeTransaction $game $plan $closed
 $j=Get-Content -LiteralPath $journal -Raw | ConvertFrom-Json;$j.state='prepared';Write-XeJournal $j $journal
@@ -143,4 +151,4 @@ Check ([Convert]::ToBase64String([byte[]]$read['license.txt']) -eq [Convert]::To
 Reject { Read-SlZipEntries $reader $zipBytes.LongLength @('bin/x64/missing.dll') } 'missing archive entry accepted'
 $refused={ param([long]$from,[long]$to) $null }
 Check ($null -eq (Read-SlZipEntries $refused $zipBytes.LongLength @('license.txt'))) 'refused range not reported'
-Write-Output 'PASS: install/rollback, new files, closed-game gate, unknown edits, hash failure, locked target, interrupted recovery, junction resolution, install roots, shipped copies, install plan, helper log, temporary cleanup, pinned catalog, Streamline catalog and archive reader'
+Write-Output 'PASS: install/rollback, new files, closed-game gate, unknown edits, hash failure, locked target, held file, interrupted recovery, junction resolution, install roots, shipped copies, install plan, helper log, temporary cleanup, pinned catalog, Streamline catalog and archive reader'

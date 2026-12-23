@@ -183,13 +183,21 @@ function Assert-XePath([string]$Root,[string]$Path) {
   }
   return $full
 }
+# An antivirus or the search indexer may hold a file for a moment just after it is written. A refused replace leaves both
+# files as they were, so it is tried again for up to two seconds.
+function Move-XeOver([string]$From,[string]$To) {
+  for($try=1;;$try++) {
+    try { [IO.File]::Replace($From,$To,[NullString]::Value); return }
+    catch [IO.IOException] { if($try -ge 20) { throw }; Start-Sleep -Milliseconds 100 }
+  }
+}
 function Write-XeJournal($Journal,[string]$Path) {
   $temp=$Path+'.writing'
   $json=$Journal | ConvertTo-Json -Depth 12
   $bytes=[Text.Encoding]::UTF8.GetBytes($json)
   $stream=[IO.File]::Open($temp,[IO.FileMode]::Create,[IO.FileAccess]::Write,[IO.FileShare]::None)
   try { $stream.Write($bytes,0,$bytes.Length); $stream.Flush($true) } finally { $stream.Dispose() }
-  if(Test-Path -LiteralPath $Path) { [IO.File]::Replace($temp,$Path,[NullString]::Value) } else { [IO.File]::Move($temp,$Path) }
+  if(Test-Path -LiteralPath $Path) { Move-XeOver $temp $Path } else { [IO.File]::Move($temp,$Path) }
 }
 function Restore-XeTransaction([string]$JournalPath,[scriptblock]$AssertClosed) {
   & $AssertClosed
@@ -217,7 +225,7 @@ function Restore-XeTransaction([string]$JournalPath,[scriptblock]$AssertClosed) 
       try {
         [IO.File]::Copy($e.backup,$stage,$false)
         if((Get-XeDigest $e.target) -ne $e.after) { throw 'Target changed during rollback.' }
-        [IO.File]::Replace($stage,$e.target,[NullString]::Value)
+        Move-XeOver $stage $e.target
       } finally { if(Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Force } }
     } else {
       if((Get-XeDigest $e.target) -ne $e.after) { throw 'New target changed during rollback.' }
@@ -259,7 +267,7 @@ function Invoke-XeTransaction([string]$Root,$Plan,[scriptblock]$AssertClosed) {
         [IO.File]::Copy($e.stage,$stage,$false)
         if((Get-XeDigest $stage) -ne $e.after) { throw 'Stage copy failed verification.' }
         if((Get-XeDigest $e.target) -ne $e.before) { throw 'Target changed while staging.' }
-        if($e.before) { [IO.File]::Replace($stage,$e.target,[NullString]::Value) } else { [IO.File]::Move($stage,$e.target) }
+        if($e.before) { Move-XeOver $stage $e.target } else { [IO.File]::Move($stage,$e.target) }
         if((Get-XeDigest $e.target) -ne $e.after) { throw 'Installed hash differs.' }
       } finally { if(Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Force } }
       $j.state='applying'; Write-XeJournal $j $journal

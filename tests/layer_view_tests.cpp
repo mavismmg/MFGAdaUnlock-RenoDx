@@ -7,6 +7,7 @@
 #include <dxgi1_4.h>
 
 #include <cstdio>
+#include <functional>
 
 namespace lv = mfgunlock::layerview;
 using Microsoft::WRL::ComPtr;
@@ -135,8 +136,12 @@ int main() {
   lv::Frame none;
   EXPECT(!view.Latest(none));
 
+  // The view only takes inputs of the last 250 ms, and the software device can need longer than that to compile a
+  // format's pipeline: every draw gets fresh ones, as a game gives them each frame.
+  std::function<void()> capture;
   const auto draw = [&](DXGI_FORMAT format, lv::Mode mode, lv::Encoding encoding, std::vector<Pixel>& out, bool drawn = true) {
     auto back = make(format, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, kW, kH, D3D12_RESOURCE_STATE_PRESENT);
+    capture();
     lv::Frame frame;
     EXPECT(view.Latest(frame));
     EXPECT(view.Draw(gpu.queue.Get(), back.Get(), D3D12_RESOURCE_STATE_PRESENT, mode, encoding, frame) == drawn);
@@ -179,10 +184,12 @@ int main() {
   };
   const auto at = [](const std::vector<Pixel>& p, UINT x, UINT y) { return p[y * kW + x]; };
 
-  gpu.Run(D3D12_COMMAND_LIST_TYPE_DIRECT, [&](ID3D12GraphicsCommandList* l) {
-    EXPECT(view.Capture(l, depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, motion.Get(),
-                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, inputs));
-  });
+  capture = [&] {
+    gpu.Run(D3D12_COMMAND_LIST_TYPE_DIRECT, [&](ID3D12GraphicsCommandList* l) {
+      EXPECT(view.Capture(l, depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, motion.Get(),
+                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, inputs));
+    });
+  };
   std::vector<Pixel> p;
   for (DXGI_FORMAT format : {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM}) {
     draw(format, lv::Mode::kDepth, lv::Encoding::kSdr, p);
@@ -212,9 +219,11 @@ int main() {
     lv::internal::Barrier(l, depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   });
   inputs.inverted = false;
-  gpu.Run(D3D12_COMMAND_LIST_TYPE_COMPUTE, [&](ID3D12GraphicsCommandList* l) {
-    EXPECT(view.Capture(l, depth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, D3D12_RESOURCE_STATE_COMMON, inputs));
-  });
+  capture = [&] {
+    gpu.Run(D3D12_COMMAND_LIST_TYPE_COMPUTE, [&](ID3D12GraphicsCommandList* l) {
+      EXPECT(view.Capture(l, depth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr, D3D12_RESOURCE_STATE_COMMON, inputs));
+    });
+  };
   draw(DXGI_FORMAT_R8G8B8A8_UNORM, lv::Mode::kBoth, lv::Encoding::kSdr, p);
   EXPECT(near_to(at(p, 100, 100), 0.f, 0.f, 0.f));  // not inverted: 1 is the far plane
   EXPECT(near_to(at(p, 500, 100), 0.1f, 0.1f, 0.1f) || near_to(at(p, 500, 100), 0.2f, 0.2f, 0.2f));
