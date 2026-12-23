@@ -22,7 +22,8 @@
 >
 > - **Frame generation and DLSS in games without DLSS** (experimental, off by default): 64-bit Direct3D 11, Direct3D 12
 >   and Vulkan games, without anti-cheat. Tested in Resident Evil 2 and 4 Remake and Rise of the Tomb
->   Raider. See [Games without DLSS](docs/add-frame-generation.md#games-without-dlss).
+>   Raider. Made by [dashdogy](https://github.com/dashdogy/MFG-Unlocker) and ported here. See
+>   [Games without DLSS](docs/add-frame-generation.md#games-without-dlss).
 > - **Reviewed panel:** options that do nothing in the current game are locked and say why; panel size in the bottom bar.
 > - **The panel in Ukrainian and French.**
 > - **No restart** for Dynamic MFG's limit and, in most Direct3D 12 games, the DLSS Frame Generation preset.
@@ -601,6 +602,10 @@ Building the addon and the XeMFG backend. See [docs/architecture.md](docs/archit
 
 ## Credits
 
+- [dashdogy/MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker) (MIT): frame generation and DLSS in games without DLSS
+  (2.0.0) is dashdogy's work, ported here from version 1.8.1: finding the depth, the motion and the camera as the game
+  draws, reading the game's FSR or XeSS, and the DirectX 11 and Vulkan bridges. The XeMFG engine and its Vulkan support
+  come from the same project. Thank you.
 - [dashdogy/RTX40MFG-Unlock](https://github.com/dashdogy/RTX40MFG-Unlock)
   provided the foundational reverse engineering and original working ASI
   implementation. Dashdogy diagnosed the midpoint compaction bug, demonstrated
