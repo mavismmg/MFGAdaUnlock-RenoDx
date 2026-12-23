@@ -170,7 +170,9 @@ bool Create11(IDXGIFactory* factory, IUnknown* device, HWND window, const DXGI_S
   if (FAILED(device->QueryInterface(IID_PPV_ARGS(&given))) || !single_overlay::native::Unwrap(given.Get(), native) || !native)
     return false;
   single_overlay::graphics_api::Note(single_overlay::graphics_api::kD3D11);
-  return live::CreateD3D11(factory, native.Get(), window, desc, fullscreen, chain, result);
+  const bool taken = live::CreateD3D11(factory, native.Get(), window, desc, fullscreen, chain, result);
+  if (taken && g_callbacks.discover_ngx != nullptr) g_callbacks.discover_ngx();  // before the game's next call to NGX
+  return taken;
 }
 bool Feeds12(IUnknown* queue, HWND window, const DXGI_SWAP_CHAIN_DESC1& desc) noexcept {
   if (queue == nullptr || !XemfgArmed()) return false;
@@ -252,8 +254,7 @@ Status Read() noexcept {
   out.output_height = status.dlssOutputHeight;
   out.game_sets_resolution = status.gameResolution != 0;
   out.resolution_why = status.resolutionWhy;
-  out.engine_resolution = !std::strcmp(status.resolutionWhy, "at_mode") || !std::strcmp(status.resolutionWhy, "asking") ||
-                          !std::strcmp(status.resolutionWhy, "asked") || status.unityRuntime;
+  out.engine_resolution = status.engineResolution;
   out.shown = g_presented.load();
   return out;
 }

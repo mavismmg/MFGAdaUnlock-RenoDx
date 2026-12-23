@@ -853,6 +853,7 @@ void OnPresentStartDiscovery(reshade::api::command_queue* /*queue*/,
                              uint32_t /*dirty_rect_count*/,
                              const reshade::api::rect* /*dirty_rects*/) {
   mfgunlock::slexit::g_presents.fetch_add(1, std::memory_order_relaxed);
+  mfgunlock::startguard::OnPresent();
   if (mfgunlock::slhost::Hosting() && swapchain != nullptr)
     mfgunlock::slhost::OnPresent(reinterpret_cast<void*>(swapchain->get_native()));
   // 1.11.0 (X4): Dynamic MFG support, asked by the addon when the game never asks.
@@ -1925,7 +1926,10 @@ BOOL APIENTRY DllMain(HMODULE h_module, DWORD fdw_reason, LPVOID lpv_reserved) {
     case DLL_PROCESS_DETACH:
       // Only the game's exit ends the session: ReShade unloading a startup
       // copy is not one, and the marker's count must survive it.
-      if (lpv_reserved != nullptr) mfgunlock::support::EndSession(mfgunlock::backend::Directory());
+      if (lpv_reserved != nullptr) {
+        mfgunlock::support::EndSession(mfgunlock::backend::Directory());
+        mfgunlock::startguard::Disarm();
+      }
       // 1.10.0 (dashdogy B1): an unloading copy takes its crash filter with it.
       else mfgunlock::crash::Uninstall();
 #if defined(MFGUNLOCK_NATIVE_XEMFG) && defined(MFGUNLOCK_XEMFG_VULKAN)

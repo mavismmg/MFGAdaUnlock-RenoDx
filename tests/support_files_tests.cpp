@@ -3,6 +3,7 @@
 #include <fstream>
 #include <iostream>
 
+#include "../src/addons/mfgunlock/start_guard.hpp"
 #include "../src/addons/mfgunlock/support_files.hpp"
 #include "../src/addons/mfgunlock/system_info.hpp"
 
@@ -146,6 +147,7 @@ int main() {
 
   CHECK(IsSupportFile(L"ReShade.log") && IsSupportFile(L"reshade.log1") && IsSupportFile(L"MFGAdaUnlock-XeMFG.log"));
   CHECK(IsSupportFile(L"MFGAdaUnlock.ini"));
+  CHECK(IsSupportFile(L"MFGUnlock-Core.log") && IsSupportFile(L"MFGUnlock-Core.log.prev") && IsSupportFile(L"MFGUnlock-Core-crash.log") && !IsSupportFile(L"MFGUnlock-Core.ini"));
   CHECK(IsSupportFile(L"sl.log") && IsSupportFile(L"SL.LOG") && !IsSupportFile(L"sl.interposer.dll"));
   CHECK(!IsSupportFile(L"ReShade.ini") && !IsSupportFile(L"game.log") && !IsSupportFile(L"save.dat"));
 
@@ -165,6 +167,24 @@ int main() {
   CHECK(fs::file_size(saved.folder / L"ReShade.log") == 8);
   CHECK(fs::exists(saved.folder / L"MFGAdaUnlock.ini") && fs::exists(saved.folder / L"report.txt"));
   CHECK(!fs::exists(saved.folder / L"save.dat") && !fs::exists(saved.folder / L"ReShade.log1"));
+
+  // 1.13.1: the start before this one stopped with the generator on: this one leaves it out, once.
+  {
+    namespace guard = mfgunlock::startguard;
+    const auto starting = folder / guard::kName;
+    { std::ofstream(starting) << 0xFFFFFFF0u; }  // no such process
+    CHECK(guard::LeaveOut(folder) && guard::LeftOut() && !fs::exists(starting));
+    CHECK(guard::LeaveOut(folder));  // the same answer for the whole start
+    guard::OnPresent();              // before anything was armed: not counted
+    guard::Arm();
+    CHECK(fs::exists(starting));
+    for (uint32_t i = 1; i < guard::kDrawing; ++i) guard::OnPresent();
+    CHECK(fs::exists(starting));
+    guard::OnPresent();
+    CHECK(!fs::exists(starting));
+    guard::Arm();  // a later swap chain of a game that already draws
+    CHECK(!fs::exists(starting));
+  }
 
   fs::remove_all(folder);
   std::cout << "PASS: support files\n";

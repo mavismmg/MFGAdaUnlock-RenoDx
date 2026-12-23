@@ -223,6 +223,39 @@ inline bool ReadRdef(const uint8_t* part, uint32_t size, ShaderRegisters* out, u
     return true;
 }
 
+// The names of what a shader reads and writes, one space between them, where it was built with its reflection (RDEF; a
+// DXIL shader carries none here). For the log only: they tell an upscaler built into the engine by its own words.
+inline void ReadNames(const void* code, size_t size, char* out, size_t room) noexcept
+{
+    if (!out || !room) return;
+    out[0] = 0;
+    uint32_t length = 0;
+    const uint8_t* const part = FindPart(code, size, FourCC('R', 'D', 'E', 'F'), length);
+    if (!part || length < 28) return;
+    const uint32_t bindings = ReadWord(part + 8);
+    const size_t offset = ReadWord(part + 12);
+    size_t stride = 32;
+    if (part[17] >= 5 && length >= 44 && ReadWord(part + 28) == FourCC('R', 'D', '1', '1')) stride = ReadWord(part + 40);
+    if ((stride != 32 && stride != 40) || bindings > 4096 || offset + stride * bindings > length) return;
+    size_t used = 0;
+    for (uint32_t index = 0; index < bindings; ++index)
+    {
+        const uint8_t* const record = part + offset + stride * index;
+        Register kind = Register::eNone;
+        if (!RdefKind(ReadWord(record + 4), kind) || (kind != Register::eRead && kind != Register::eWrite)) continue;
+        const size_t name = ReadWord(record);
+        if (name >= length) continue;
+        size_t count = 0;
+        while (name + count < length && part[name + count] > 32 && part[name + count] < 127) ++count;
+        if (!count || name + count >= length || part[name + count]) continue;
+        if (used + count + 2 > room) return;
+        if (used) out[used++] = ' ';
+        std::memcpy(out + used, part + name, count);
+        used += count;
+        out[used] = 0;
+    }
+}
+
 // V1.8.1: the declarations a DXBC program starts with (SHEX or SHDR; d3d11TokenizedProgramFormat.hpp), which no build
 // setting leaves out. Each is an opcode with its length in words, the register's operand (its index as an immediate; from
 // shader model 5.1 on an identifier, the first and the last register), what is particular to it, and from 5.1 on the

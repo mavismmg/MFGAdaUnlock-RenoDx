@@ -42,7 +42,7 @@ void Check(HRESULT hr, const char* what) {
   if (FAILED(hr)) Fail(what, hr);
 }
 constexpr char kShader[] = R"(
-cbuffer Frame : register(b0) { row_major float4x4 vp; row_major float4x4 prev; float4 size; };
+cbuffer Frame : register(b0) { row_major float4x4 vp; row_major float4x4 prev; float4 size; float4 offset; };
 cbuffer PerDraw : register(b1) { uint first; };
 struct V { float4 p : SV_Position; float4 now : TEXCOORD0; float4 old : TEXCOORD1; float3 c : COLOR; float3 w : TEXCOORD2; };
 V SceneVs(uint v : SV_VertexID, uint instance : SV_InstanceID) {
@@ -53,6 +53,7 @@ V SceneVs(uint v : SV_VertexID, uint instance : SV_InstanceID) {
   float3 at = float3((float(n % 24) - 12) * 4, -2 + 1.5 * sin(n * 1.7), (n / 24) * 4 + 3);
   float3 w = n == 0 ? q[i[v]] * float3(400, 0.1, 400) + float3(0, -5, 0) : q[i[v]] * (0.6 + 0.4 * sin(n)) + at;
   V o; o.p = mul(float4(w, 1), vp); o.now = o.p; o.old = mul(float4(w, 1), prev);
+  o.p.xy += offset.xy * o.p.w;  // the camera's sub-pixel jitter, which the vectors leave out
   o.w = w;
   o.c = (0.35 + 0.1 * (v / 6)) * (0.6 + 0.4 * sin(float3(1.3, 2.1, 3.7) * n));
   if (n == 0) o.c = float3(0.2, 0.25, 0.2);
@@ -73,6 +74,55 @@ float4 PostPs(float4 p : SV_Position) : SV_Target {
   return float4(c, 1);
 }
 )";
+// An upscaler built into the engine as shaders of its own, with no DLL, in FSR 2's order: one pass measures the picture, the
+// next makes its vectors from the scene's depth and vectors, the third builds the large image from those, and the last one
+// sharpens it into the output.
+constexpr char kUpscaler[] = R"(
+cbuffer cbFSR2 : register(b0) {
+  int2 iRenderSize; int2 iMaxRenderSize; int2 iDisplaySize; int2 iInputColorResourceDimensions; int2 iLumaMipDimensions;
+  int iLumaMipLevelToUse; int iFrameIndex; float4 fDeviceToViewDepth; float2 fJitter; float2 fMotionVectorScale;
+  float2 fDownscaleFactor;
+};
+Texture2D<float> r_input_depth : register(t0);
+Texture2D<float2> r_input_motion_vectors : register(t1);
+Texture2D<float4> r_input_color : register(t2);
+Texture2D<float2> r_dilated_motion_vectors : register(t3);
+Texture2D<float4> r_internal_upscaled_color : register(t4);
+RWTexture2D<float2> rw_dilated_motion_vectors : register(u0);
+RWTexture2D<float4> rw_internal_upscaled_color : register(u1);
+RWTexture2D<float4> rw_upscaled_output : register(u2);
+RWTexture2D<float2> rw_auto_exposure : register(u3);
+SamplerState s_linear : register(s0);
+[numthreads(64, 1, 1)] void MeasureCs(uint3 p : SV_DispatchThreadID) {
+  if (!p.x) rw_auto_exposure[uint2(0, 0)] = dot(r_input_color.SampleLevel(s_linear, 0.5, 0).rgb, 0.33).xx;
+}
+[numthreads(8, 8, 1)] void DilateCs(uint3 p : SV_DispatchThreadID) {
+  int2 best = p.xy; float near = 1;
+  for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {
+    float d = r_input_depth[int2(p.xy) + int2(x, y)];
+    if (d > 0 && d < near) { near = d; best = int2(p.xy) + int2(x, y); }
+  }
+  rw_dilated_motion_vectors[p.xy] = r_input_motion_vectors[best];
+}
+[numthreads(8, 8, 1)] void AccumulateCs(uint3 p : SV_DispatchThreadID) {
+  float2 size; rw_internal_upscaled_color.GetDimensions(size.x, size.y);
+  float2 uv = (p.xy + 0.5) / size;
+  float4 now = r_input_color.SampleLevel(s_linear, uv + fJitter / float2(iRenderSize), 0);
+  float2 m = r_dilated_motion_vectors.SampleLevel(s_linear, uv, 0);
+  float edge = r_input_depth.SampleLevel(s_linear, uv, 0);
+  float4 old = r_internal_upscaled_color.SampleLevel(s_linear, uv - m, 0);
+  rw_internal_upscaled_color[p.xy] = lerp(old, now, edge < 1 ? 0.5 : 1);
+}
+[numthreads(64, 1, 1)] void SharpenCs(uint3 group : SV_GroupID, uint i : SV_GroupIndex) {
+  uint2 p = group.xy * 16 + uint2(i % 8, i / 8);
+  for (uint k = 0; k < 4; ++k) { uint2 at = p + uint2(k & 1, k >> 1) * 8; rw_upscaled_output[at] = r_internal_upscaled_color[at]; }
+}
+)";
+ComPtr<ID3DBlob> CompileUpscaler(const char* entry) {
+  ComPtr<ID3DBlob> code;
+  Check(D3DCompile(kUpscaler, sizeof(kUpscaler) - 1, nullptr, nullptr, nullptr, entry, "cs_5_0", 0, 0, &code, nullptr), entry);
+  return code;
+}
 ComPtr<ID3DBlob> Compile(const char* entry, const char* target) {
   ComPtr<ID3DBlob> code, errors;
   const HRESULT hr = D3DCompile(kShader, sizeof(kShader) - 1, nullptr, nullptr, nullptr, entry, target, 0, 0, &code, &errors);
@@ -84,8 +134,13 @@ ComPtr<ID3DBlob> Compile(const char* entry, const char* target) {
 }
 struct Frame {
   XMFLOAT4X4 vp, prev;
-  float size[4];
+  float size[4], offset[4];
 };
+float Halton(UINT index, UINT base) {
+  float f = 1, r = 0;
+  for (; index; index /= base) r += (f /= float(base)) * float(index % base);
+  return r;
+}
 constexpr UINT kDraws = 320, kPerDraw = 3;  // a game draws its scene in many calls
 XMMATRIX View(double t, UINT w, UINT h) {
   const float x = float(std::sin(t * 1.5) * 6), yaw = float(std::sin(t * 1.3) * 0.8);
@@ -95,12 +150,14 @@ XMMATRIX View(double t, UINT w, UINT h) {
 
 struct App {
   bool velocity = false;
+  bool fsr2 = false;  // DirectX 12: the scene at two thirds, made large by an upscaler built into the app
   HWND window = nullptr;
   UINT width = 1280, height = 720;
   virtual ~App() = default;
   virtual void Start() = 0;
   virtual HRESULT Draw(const Frame& frame) = 0;
   virtual void Resize() = 0;
+  virtual void Choose() {}
   virtual HRESULT Removed() = 0;
   virtual void Stop() = 0;  // lets go of the swap chain, with the GPU idle
 };
@@ -140,6 +197,7 @@ struct Ngx11 {
   HMODULE core = nullptr;
   NVSDK_NGX_Parameter* parameters = nullptr;
   NVSDK_NGX_Handle* handle = nullptr;
+  bool old = false;  // by the interface of 2021, as Rise of the Tomb Raider: by number, one block of parameters for the process
   template <class F> F Entry(const char* name) {
     const auto found = reinterpret_cast<F>(GetProcAddress(core, name));
     if (!found) Fail(name, 0, 77);
@@ -153,6 +211,14 @@ struct Ngx11 {
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     const std::wstring folder = std::filesystem::path(exe).parent_path().wstring();
     const wchar_t* paths[]{folder.c_str()};
+    if (old) {
+      using InitExt = NVSDK_NGX_Result(NVSDK_CONV*)(unsigned long long, const wchar_t*, ID3D11Device*, NVSDK_NGX_Version, const void*);
+      static wchar_t none[2]{};
+      const void* common[3]{nullptr, nullptr, none};
+      Good(Entry<InitExt>("NVSDK_NGX_D3D11_Init_Ext")(100201611, L".", device, NVSDK_NGX_Version(0x13), common), "NGX 11 old init");
+      Good(Entry<NVSDK_NGX_Result(NVSDK_CONV*)(NVSDK_NGX_Parameter**)>("NVSDK_NGX_D3D11_GetParameters")(&parameters), "NGX 11 old parameters");
+      return;
+    }
     NVSDK_NGX_FeatureCommonInfo info{};
     info.PathListInfo = {paths, 1};
     using Init = NVSDK_NGX_Result(NVSDK_CONV*)(const char*, NVSDK_NGX_EngineType, const char*, const wchar_t*, ID3D11Device*, NVSDK_NGX_Version, const NVSDK_NGX_FeatureCommonInfo*);
@@ -168,13 +234,15 @@ struct Ngx11 {
     Good(Entry<NVSDK_NGX_Result(NVSDK_CONV*)()>("NVSDK_NGX_D3D11_Shutdown")(), "NGX 11 shutdown");
     parameters = nullptr;
   }
-  void Create(ID3D11DeviceContext* context, UINT width, UINT height) {
+  void Create(ID3D11DeviceContext* context, UINT width, UINT height, UINT out_width, UINT out_height) {
+    if (handle) Good(Entry<NVSDK_NGX_Result(NVSDK_CONV*)(NVSDK_NGX_Handle*)>("NVSDK_NGX_D3D11_ReleaseFeature")(handle), "NGX 11 release");
+    handle = nullptr;
     parameters->Set(NVSDK_NGX_Parameter_Width, width);
     parameters->Set(NVSDK_NGX_Parameter_Height, height);
-    parameters->Set(NVSDK_NGX_Parameter_OutWidth, width);
-    parameters->Set(NVSDK_NGX_Parameter_OutHeight, height);
-    parameters->Set(NVSDK_NGX_Parameter_PerfQualityValue, int(NVSDK_NGX_PerfQuality_Value_DLAA));
-    parameters->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, int(NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure));
+    parameters->Set(NVSDK_NGX_Parameter_OutWidth, out_width);
+    parameters->Set(NVSDK_NGX_Parameter_OutHeight, out_height);
+    parameters->Set(NVSDK_NGX_Parameter_PerfQualityValue, int(width == out_width ? NVSDK_NGX_PerfQuality_Value_DLAA : NVSDK_NGX_PerfQuality_Value_MaxQuality));
+    parameters->Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags, int(NVSDK_NGX_DLSS_Feature_Flags_IsHDR | NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | (old ? 0 : NVSDK_NGX_DLSS_Feature_Flags_AutoExposure)));
     using CreateFn = NVSDK_NGX_Result(NVSDK_CONV*)(ID3D11DeviceContext*, NVSDK_NGX_Feature, NVSDK_NGX_Parameter*, NVSDK_NGX_Handle**);
     Good(Entry<CreateFn>("NVSDK_NGX_D3D11_CreateFeature")(context, NVSDK_NGX_Feature_SuperSampling, parameters, &handle), "NGX 11 create");
   }
@@ -197,6 +265,9 @@ struct Ngx11 {
 
 struct App11 final : App {
   bool dlss = false, probe = false;  // the game's own DLSS; only the start and end of NGX before it
+  bool low = false;                  // the scene drawn at two thirds of the size, for DLSS to upscale
+  bool active = false;               // DLSS chosen in the menu; `late` turns it on a third of the way in
+  UINT rw = 0, rh = 0;
   Ngx11 ngx;
   ComPtr<ID3D11Texture2D> color_tex, motion_tex, depth_tex, output_tex;
   ComPtr<ID3D11Device> device;
@@ -213,11 +284,13 @@ struct App11 final : App {
     ComPtr<ID3D11Texture2D> image;
     Check(chain->GetBuffer(0, IID_PPV_ARGS(&image)), "GetBuffer 11");
     Check(device->CreateRenderTargetView(image.Get(), nullptr, &back), "back buffer view");
-    D3D11_TEXTURE2D_DESC d{width, height, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT,
+    rw = active && low ? width * 2 / 3 : width;
+    rh = active && low ? height * 2 / 3 : height;
+    D3D11_TEXTURE2D_DESC d{rw, rh, 1, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {1, 0}, D3D11_USAGE_DEFAULT,
                            D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, 0, 0};
     ComPtr<ID3D11Texture2D> color, motion, depth;
     Check(device->CreateTexture2D(&d, nullptr, &color), "color");
-    d.Format = DXGI_FORMAT_R16G16_FLOAT;
+    d.Format = wide ? DXGI_FORMAT_R32G32_FLOAT : DXGI_FORMAT_R16G16_FLOAT;
     Check(device->CreateTexture2D(&d, nullptr, &motion), "motion");
     d.Format = DXGI_FORMAT_R32_TYPELESS;
     d.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
@@ -229,14 +302,23 @@ struct App11 final : App {
     Check(device->CreateRenderTargetView(color.Get(), nullptr, &color_rtv), "color rtv");
     Check(device->CreateRenderTargetView(motion.Get(), nullptr, &motion_rtv), "motion rtv");
     Check(device->CreateShaderResourceView(color.Get(), nullptr, &color_srv), "color srv");
-    if (!dlss) return;
+    if (!active) return;
     color_tex = color; motion_tex = motion; depth_tex = depth;
     d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
     d.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+    d.Width = width; d.Height = height;
     Check(device->CreateTexture2D(&d, nullptr, &output_tex), "output");
     color_srv.Reset();
     Check(device->CreateShaderResourceView(output_tex.Get(), nullptr, &color_srv), "output srv");
-    ngx.Create(context.Get(), width, height);
+    ngx.Create(context.Get(), rw, rh, width, height);
+  }
+  bool chosen = false, wide = false;
+  void Probe() {  // what the options menu asks: on a device of its own, gone before the game's DLSS starts
+    const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
+    ComPtr<ID3D11Device> first;
+    Check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &level, 1, D3D11_SDK_VERSION, &first, nullptr, nullptr), "first device");
+    ngx.Start(first.Get());
+    ngx.End(first.Get());
   }
   void Start() override {
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
@@ -251,12 +333,8 @@ struct App11 final : App {
     const auto desc = ChainDesc(width, height);
     Check(factory->CreateSwapChainForHwnd(device.Get(), window, &desc, nullptr, nullptr, &chain), "swap chain 11");
     if (dlss || probe) {
-      ComPtr<ID3D11Device> first;  // of its own, gone before the game's DLSS starts
-      Check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &level, 1, D3D11_SDK_VERSION, &first, nullptr, nullptr), "first device");
-      ngx.Start(first.Get());
-      ngx.End(first.Get());
-      first.Reset();
-      if (dlss) ngx.Start(device.Get());
+      Probe();
+      if (dlss && active) ngx.Start(device.Get());
     }
     const auto a = Compile("SceneVs", "vs_5_0"), b = Compile("ScenePs", "ps_5_0"), c = Compile("FullVs", "vs_5_0"),
                d = Compile("PostPs", "ps_5_0");
@@ -286,8 +364,8 @@ struct App11 final : App {
     context->ClearRenderTargetView(color_rtv.Get(), sky);
     if (velocity) context->ClearRenderTargetView(motion_rtv.Get(), zero);
     context->ClearDepthStencilView(depth_dsv.Get(), D3D11_CLEAR_DEPTH, 1, 0);
-    const D3D11_VIEWPORT view{0, 0, float(width), float(height), 0, 1};
-    context->RSSetViewports(1, &view);
+    const D3D11_VIEWPORT view{0, 0, float(width), float(height), 0, 1}, scene_view{0, 0, float(rw), float(rh), 0, 1};
+    context->RSSetViewports(1, &scene_view);
     context->RSSetState(raster.Get());
     context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ID3D11RenderTargetView* targets[2]{color_rtv.Get(), motion_rtv.Get()};
@@ -300,9 +378,9 @@ struct App11 final : App {
       context->VSSetConstantBuffers(1, 1, per_draw[i].GetAddressOf());
       context->DrawInstanced(36, kPerDraw, 0, 0);
     }
-    if (dlss) {
+    if (active) {
       context->OMSetRenderTargets(0, nullptr, nullptr);
-      ngx.Evaluate(context.Get(), color_tex.Get(), depth_tex.Get(), motion_tex.Get(), output_tex.Get(), width, height);
+      ngx.Evaluate(context.Get(), color_tex.Get(), depth_tex.Get(), motion_tex.Get(), output_tex.Get(), rw, rh);
       context->RSSetViewports(1, &view);
       context->RSSetState(raster.Get());
       context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
@@ -316,6 +394,17 @@ struct App11 final : App {
     ID3D11ShaderResourceView* none = nullptr;
     context->PSSetShaderResources(0, 1, &none);
     return chain->Present(1, 0);
+  }
+  void Choose() override {  // DLSS picked in the menu: the scene's targets are made again, the chain stays
+    if ((!dlss && !probe) || active || chosen) return;
+    chosen = true;
+    Probe();
+    if (!dlss) return;
+    active = true;
+    ngx.Start(device.Get());
+    context->ClearState();
+    back.Reset(); color_rtv.Reset(); motion_rtv.Reset(); color_srv.Reset(); depth_dsv.Reset();
+    Targets();
   }
   void Resize() override {
     context->ClearState();
@@ -334,6 +423,7 @@ struct App11 final : App {
 
 struct App12 final : App {
   static constexpr UINT kFrames = 3;
+  static constexpr D3D12_RESOURCE_STATES kRead = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
   ComPtr<ID3D12Device> device;
   ComPtr<ID3D12CommandQueue> queue;
   ComPtr<IDXGISwapChain3> chain;
@@ -347,6 +437,11 @@ struct App12 final : App {
   UINT64 value = 0, done[kFrames]{};
   HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
   UINT rtv_size = 0;
+  UINT scene_width = 0, scene_height = 0;
+  ComPtr<ID3D12RootSignature> up_root;
+  ComPtr<ID3D12PipelineState> up_pass[4];
+  ComPtr<ID3D12Resource> dilated, upscaled[2], sharpened, exposure;
+  UINT turn = 0, up_frame = 0;
   unsigned char* mapped = nullptr;
   D3D12_CPU_DESCRIPTOR_HANDLE Rtv(UINT i) {
     auto h = rtvs->GetCPUDescriptorHandleForHeapStart();
@@ -358,14 +453,85 @@ struct App12 final : App {
     Check(fence->SetEventOnCompletion(target, event), "event");
     WaitForSingleObject(event, INFINITE);
   }
+  ComPtr<ID3D12Resource> Image(UINT w, UINT h, DXGI_FORMAT format) {
+    D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
+    D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, w, h, 1, 1, format, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS};
+    ComPtr<ID3D12Resource> out;
+    Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, kRead, nullptr, IID_PPV_ARGS(&out)), "image");
+    return out;
+  }
+  // The upscaler's textures, and for each of its two turns five to read and four to write.
+  void Upscaler() {
+    dilated = Image(scene_width, scene_height, DXGI_FORMAT_R16G16_FLOAT);
+    for (auto& image : upscaled) image = Image(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    sharpened = Image(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    exposure = Image(1, 1, DXGI_FORMAT_R16G16_FLOAT);
+    const UINT step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    auto at = srvs->GetCPUDescriptorHandleForHeapStart();
+    device->CreateShaderResourceView(sharpened.Get(), nullptr, at);
+    for (UINT t = 0; t < 2; ++t) {
+      D3D12_SHADER_RESOURCE_VIEW_DESC far_view{DXGI_FORMAT_R32_FLOAT, D3D12_SRV_DIMENSION_TEXTURE2D, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING};
+      far_view.Texture2D.MipLevels = 1;
+      ID3D12Resource* const reads[]{depth.Get(), motion.Get(), color.Get(), dilated.Get(), upscaled[t ^ 1].Get()};
+      for (auto* r : reads) { at.ptr += step; device->CreateShaderResourceView(r, r == depth.Get() ? &far_view : nullptr, at); }
+      ID3D12Resource* const writes[]{dilated.Get(), upscaled[t].Get(), sharpened.Get(), exposure.Get()};
+      for (auto* r : writes) { at.ptr += step; device->CreateUnorderedAccessView(r, nullptr, nullptr, at); }
+      // The last pass reads what the one before it wrote: a table of its own.
+      for (UINT k = 0; k < 5; ++k) { at.ptr += step; device->CreateShaderResourceView(upscaled[t].Get(), nullptr, at); }
+      for (UINT k = 0; k < 4; ++k) { at.ptr += step; device->CreateUnorderedAccessView(sharpened.Get(), nullptr, nullptr, at); }
+    }
+  }
+  void StartUpscaler() {
+    D3D12_DESCRIPTOR_RANGE ranges[2]{{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 4, 0, 0, 5}};
+    D3D12_ROOT_PARAMETER table[2]{};
+    table[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    table[0].DescriptorTable = {2, ranges};
+    table[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
+    D3D12_STATIC_SAMPLER_DESC linear{D3D12_FILTER_MIN_MAG_MIP_LINEAR, D3D12_TEXTURE_ADDRESS_MODE_CLAMP, D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+                                     D3D12_TEXTURE_ADDRESS_MODE_CLAMP};
+    const D3D12_ROOT_SIGNATURE_DESC rs{2, table, 1, &linear, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+    ComPtr<ID3DBlob> blob, errors;
+    Check(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &blob, &errors), "serialize the upscaler's");
+    Check(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&up_root)), "the upscaler's root");
+    const char* const entries[4]{"DilateCs", "AccumulateCs", "SharpenCs", "MeasureCs"};
+    for (UINT k = 0; k < 4; ++k) {
+      const auto code = CompileUpscaler(entries[k]);
+      D3D12_COMPUTE_PIPELINE_STATE_DESC d{up_root.Get(), {code->GetBufferPointer(), code->GetBufferSize()}};
+      Check(device->CreateComputePipelineState(&d, IID_PPV_ARGS(&up_pass[k])), entries[k]);
+    }
+  }
+  void Upscale(D3D12_GPU_VIRTUAL_ADDRESS numbers) {
+    const UINT step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    const auto pass = [&](UINT k, UINT table, ID3D12Resource* out, UINT w, UINT h, UINT side = 8) {
+      Move(out, kRead, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      list->SetPipelineState(up_pass[k].Get());
+      auto at = srvs->GetGPUDescriptorHandleForHeapStart();
+      at.ptr += UINT64(1 + table * 9) * step;
+      list->SetComputeRootDescriptorTable(0, at);
+      list->Dispatch((w + side - 1) / side, (h + side - 1) / side, 1);
+      Move(out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kRead);
+    };
+    Move(depth.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    list->SetComputeRootSignature(up_root.Get());
+    list->SetComputeRootConstantBufferView(1, numbers);
+    pass(3, turn * 2, exposure.Get(), 1, 1);
+    pass(0, turn * 2, dilated.Get(), scene_width, scene_height);
+    pass(1, turn * 2, upscaled[turn].Get(), width, height);
+    pass(2, turn * 2 + 1, sharpened.Get(), width, height, 16);
+    Move(depth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    turn ^= 1;
+  }
   ComPtr<ID3D12Resource> Texture(DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE& clear) {
     D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT};
-    D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, width, height, 1, 1, format, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, flags};
+    D3D12_RESOURCE_DESC d{D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, scene_width, scene_height, 1, 1, format, {1, 0}, D3D12_TEXTURE_LAYOUT_UNKNOWN, flags};
     ComPtr<ID3D12Resource> out;
     Check(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, state, &clear, IID_PPV_ARGS(&out)), "texture");
     return out;
   }
   void Targets() {
+    scene_width = fsr2 ? width * 2 / 3 : width;
+    scene_height = fsr2 ? height * 2 / 3 : height;
     for (UINT i = 0; i < kFrames; ++i) {
       Check(chain->GetBuffer(i, IID_PPV_ARGS(&buffers[i])), "GetBuffer 12");
       device->CreateRenderTargetView(buffers[i].Get(), nullptr, Rtv(i));
@@ -373,14 +539,15 @@ struct App12 final : App {
     const D3D12_CLEAR_VALUE sky{DXGI_FORMAT_R16G16B16A16_FLOAT, {{0.4f, 0.6f, 0.9f, 1}}}, zero{DXGI_FORMAT_R16G16_FLOAT, {}};
     D3D12_CLEAR_VALUE far_value{DXGI_FORMAT_D32_FLOAT, {}};
     far_value.DepthStencil.Depth = 1;
-    color = Texture(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, sky);
-    motion = Texture(DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, zero);
+    color = Texture(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, kRead, sky);
+    motion = Texture(DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, kRead, zero);
     depth = Texture(DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE, far_value);
     device->CreateRenderTargetView(color.Get(), nullptr, Rtv(kFrames));
     device->CreateRenderTargetView(motion.Get(), nullptr, Rtv(kFrames + 1));
     D3D12_DEPTH_STENCIL_VIEW_DESC dsv{DXGI_FORMAT_D32_FLOAT, D3D12_DSV_DIMENSION_TEXTURE2D};
     device->CreateDepthStencilView(depth.Get(), &dsv, dsvs->GetCPUDescriptorHandleForHeapStart());
-    device->CreateShaderResourceView(color.Get(), nullptr, srvs->GetCPUDescriptorHandleForHeapStart());
+    if (fsr2) Upscaler();
+    else device->CreateShaderResourceView(color.Get(), nullptr, srvs->GetCPUDescriptorHandleForHeapStart());
   }
   ComPtr<ID3D12PipelineState> Pipeline(const char* vs, const char* ps, bool scene_pass) {
     const auto v = Compile(vs, "vs_5_0"), p = Compile(ps, "ps_5_0");
@@ -427,7 +594,7 @@ struct App12 final : App {
     };
     heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, kFrames + 2, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, rtvs);
     heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, dsvs);
-    heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, srvs);
+    heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 37, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, srvs);
     rtv_size = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
     D3D12_ROOT_PARAMETER params[3]{};
@@ -442,6 +609,7 @@ struct App12 final : App {
     Check(device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&root)), "root");
     scene = Pipeline("SceneVs", "ScenePs", true);
     post = Pipeline("FullVs", "PostPs", false);
+    if (fsr2) StartUpscaler();
     for (auto& a : allocators) Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&a)), "allocator");
     Check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocators[0].Get(), nullptr, IID_PPV_ARGS(&list)), "list");
     list->Close();
@@ -460,20 +628,32 @@ struct App12 final : App {
   HRESULT Draw(const Frame& frame) override {
     const UINT i = chain->GetCurrentBackBufferIndex();
     Wait(done[i]);
-    std::memcpy(mapped + 512 * i, &frame, sizeof(frame));
+    Frame shown = frame;
+    if (fsr2) {  // FSR 2's own offsets, given to the camera and told to the upscaler
+      const UINT step = up_frame++ % 18 + 1;
+      const float x = Halton(step, 2) - 0.5f, y = Halton(step, 3) - 0.5f, w = float(scene_width), h = float(scene_height);
+      shown.offset[0] = 2 * x / w;
+      shown.offset[1] = -2 * y / h;
+      const int sizes[12]{int(scene_width), int(scene_height), int(scene_width), int(scene_height), int(width), int(height),
+                          int(scene_width), int(scene_height), int(scene_width / 32), int(scene_height / 32), 4, int(up_frame)};
+      const float rest[10]{0, 0, 0, 0, x, y, -1, -1, w / float(width), h / float(height)};  // its vectors: from the frame before to this one
+      std::memcpy(mapped + 512 * i + 256, sizes, sizeof(sizes));
+      std::memcpy(mapped + 512 * i + 256 + sizeof(sizes), rest, sizeof(rest));
+    }
+    std::memcpy(mapped + 512 * i, &shown, sizeof(shown));
     Check(allocators[i]->Reset(), "reset allocator");
     Check(list->Reset(allocators[i].Get(), scene.Get()), "reset list");
     list->SetGraphicsRootSignature(root.Get());
     list->SetDescriptorHeaps(1, srvs.GetAddressOf());
     list->SetGraphicsRootConstantBufferView(0, constants->GetGPUVirtualAddress() + 512 * i);
     list->SetGraphicsRootDescriptorTable(1, srvs->GetGPUDescriptorHandleForHeapStart());
-    const D3D12_VIEWPORT view{0, 0, float(width), float(height), 0, 1};
+    const D3D12_VIEWPORT view{0, 0, float(scene_width), float(scene_height), 0, 1}, whole{0, 0, float(width), float(height), 0, 1};
     const D3D12_RECT rect{0, 0, LONG(width), LONG(height)};
     list->RSSetViewports(1, &view);
     list->RSSetScissorRects(1, &rect);
     list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    Move(color.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
-    if (velocity) Move(motion.Get(), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    Move(color.Get(), kRead, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    if (velocity) Move(motion.Get(), kRead, D3D12_RESOURCE_STATE_RENDER_TARGET);
     const float sky[4]{0.4f, 0.6f, 0.9f, 1}, zero[4]{};
     list->ClearRenderTargetView(Rtv(kFrames), sky, 0, nullptr);
     if (velocity) list->ClearRenderTargetView(Rtv(kFrames + 1), zero, 0, nullptr);
@@ -485,8 +665,10 @@ struct App12 final : App {
       list->SetGraphicsRoot32BitConstant(2, i * kPerDraw, 0);
       list->DrawInstanced(36, kPerDraw, 0, 0);
     }
-    Move(color.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    if (velocity) Move(motion.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    Move(color.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, kRead);
+    if (velocity) Move(motion.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, kRead);
+    if (fsr2) Upscale(constants->GetGPUVirtualAddress() + 512 * i + 256);
+    list->RSSetViewports(1, &whole);
     Move(buffers[i].Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
     const auto back = Rtv(i);
     list->OMSetRenderTargets(1, &back, FALSE, nullptr);
@@ -515,6 +697,43 @@ struct App12 final : App {
     chain.Reset();
   }
 };
+// What reaches the screen, after everything the addon does to it: a black or a stopped picture.
+struct Screen {
+  static constexpr int kSide = 48, kApart = 8;
+  unsigned looks = 0, black = 0, frozen = 0, covered = 0;
+  unsigned at = 0;
+  uint64_t last = 0;
+  HDC memory = CreateCompatibleDC(nullptr);
+  HBITMAP bitmap = nullptr;
+  DWORD* pixels = nullptr;
+  void Look(HWND window) {
+    if (!bitmap) {
+      BITMAPINFO info{{sizeof(BITMAPINFOHEADER), kSide * kApart, -kSide, 1, 32, BI_RGB}};
+      bitmap = CreateDIBSection(memory, &info, DIB_RGB_COLORS, reinterpret_cast<void**>(&pixels), nullptr, 0);
+      SelectObject(memory, bitmap);
+    }
+    RECT r{};
+    GetClientRect(window, &r);
+    POINT at{r.right / 2 - kSide * kApart / 2, r.bottom / 2};
+    ClientToScreen(window, &at);
+    // Another window over it is not this app's picture.
+    if (WindowFromPoint({at.x + kSide * kApart / 2, at.y + kSide / 2}) != window || WindowFromPoint(at) != window) return void(++covered);
+    HDC desktop = GetDC(nullptr);
+    BitBlt(memory, 0, 0, kSide * kApart, kSide, desktop, at.x, at.y, SRCCOPY);
+    ReleaseDC(nullptr, desktop);
+    GdiFlush();
+    uint64_t sum = 0, hash = 1469598103934665603ull;
+    for (int i = 0; i < kSide * kSide * kApart; ++i) {
+      const DWORD c = pixels[i] & 0xffffff;
+      sum += (c & 255) + (c >> 8 & 255) + (c >> 16);
+      hash = (hash ^ c) * 1099511628211ull;
+    }
+    ++looks;
+    if (sum / (kSide * kSide * kApart) < 12) ++black;
+    if (hash == last && !frozen++) this->at = looks;
+    last = hash;
+  }
+};
 LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM a, LPARAM b) {
   if (m == WM_CLOSE) return 0;
   return DefWindowProcW(w, m, a, b);
@@ -525,12 +744,18 @@ int main(int argc, char** argv) {
   if (argc < 2) Fail("usage: scene_app <11|12> [seconds] [--velocity] [--resize]");
   const int api = std::atoi(argv[1]);
   double seconds = 10;
-  bool velocity = false, resize = false, orderly = true, dlss11 = false, ngx11 = false;
+  bool velocity = false, resize = false, orderly = true, dlss11 = false, ngx11 = false, low = false, late = false, old = false, wide = false, fsr2 = false;
   for (int i = 2; i < argc; ++i) {
     if (!std::strcmp(argv[i], "--velocity")) velocity = true;
+    else if (!std::strcmp(argv[i], "--mod")) LoadLibraryW(L"stuck_mod.dll");  // a mod that waits for the game to run
     else if (!std::strcmp(argv[i], "--resize")) resize = true;
+    else if (!std::strcmp(argv[i], "--fsr2")) fsr2 = velocity = true;       // DirectX 12: an upscaler built into the app
     else if (!std::strcmp(argv[i], "--dlss11")) dlss11 = velocity = true;  // DirectX 11: the game's own DLSS, in every frame
     else if (!std::strcmp(argv[i], "--ngx11")) ngx11 = true;               // DirectX 11: it only starts and ends NGX
+    else if (!std::strcmp(argv[i], "--low")) low = true;                    // with --dlss11: it upscales
+    else if (!std::strcmp(argv[i], "--wide")) wide = true;                  // with --dlss11: vectors of two 32-bit floats
+    else if (!std::strcmp(argv[i], "--old")) old = true;                    // with --dlss11: NGX's interface of 2021
+    else if (!std::strcmp(argv[i], "--late")) late = true;                  // with --dlss11: turned on a third of the way in
     else if (!std::strcmp(argv[i], "--abrupt")) orderly = false;  // ends without letting go of anything
     else seconds = std::atof(argv[i]);
   }
@@ -543,9 +768,14 @@ int main(int argc, char** argv) {
   static App11 app11;
   static App12 app12;
   app11.dlss = dlss11;
+  app11.wide = wide;
   app11.probe = ngx11;
+  app11.low = low;
+  app11.ngx.old = old;
+  app11.active = dlss11 && !late;
   App& app = api == 11 ? static_cast<App&>(app11) : app12;
   app.velocity = velocity;
+  app.fsr2 = fsr2;
   RECT rect{0, 0, LONG(app.width), LONG(app.height)};
   AdjustWindowRect(&rect, WS_OVERLAPPEDWINDOW, FALSE);
   app.window = CreateWindowExW(WS_EX_TOPMOST, c.lpszClassName, L"scene_app", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 60 + int(GetCurrentProcessId() % 16) * 40, 60 + int(GetCurrentProcessId() % 7) * 40, rect.right - rect.left,
@@ -555,6 +785,7 @@ int main(int argc, char** argv) {
   app.Start();
   const auto start = std::chrono::steady_clock::now();
   unsigned frames = 0;
+  Screen screen;
   int resizes = 0;
   HRESULT last = S_OK;
   double before = 0;
@@ -572,6 +803,8 @@ int main(int argc, char** argv) {
       SetWindowPos(app.window, nullptr, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
       app.Resize();
     }
+    if (late && t > seconds / 3) app.Choose();
+    if (frames % 40 == 39) screen.Look(app.window);
     Frame frame{};
     XMStoreFloat4x4(&frame.vp, View(t, app.width, app.height));
     XMStoreFloat4x4(&frame.prev, View(before, app.width, app.height));
@@ -579,12 +812,15 @@ int main(int argc, char** argv) {
     frame.size[1] = float(app.height);
     before = t;
     last = app.Draw(frame);
-    ++frames;
+    if (++frames == 1)
+      if (const HANDLE running = OpenEventW(EVENT_MODIFY_STATE, FALSE, (L"scene_app_running_" + std::to_wstring(GetCurrentProcessId())).c_str()))
+        SetEvent(running);
     if (FAILED(last)) break;
   }
   const HRESULT removed = app.Removed();
   std::printf("scene_app: frames %u, last present 0x%08lx, device 0x%08lx\n", frames, static_cast<unsigned long>(last),
               static_cast<unsigned long>(removed));
+  std::printf("scene_app: screen looks %u, black %u, frozen %u, covered %u, stopped at look %u\n", screen.looks, screen.black, screen.frozen, screen.covered, screen.at);
   std::fflush(stdout);
   if (orderly) {
     app.Stop();

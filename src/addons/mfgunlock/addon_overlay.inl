@@ -1871,11 +1871,15 @@ void DrawPanel(reshade::api::effect_runtime* runtime, bool window) {
   const unsigned int advertised_max_generated =
       mfgunlock::framecount::g_advertised_max_generated.load(
           std::memory_order_relaxed);
-  const unsigned int dynamic_max_generated =
+  unsigned int dynamic_max_generated =
       advertised_max_generated != 0
           ? advertised_max_generated
           : mfgunlock::framecount::g_runtime_max_generated.load(
                 std::memory_order_relaxed);
+  // 1.13.1: Dynamic MFG stays under the ceiling its runtime holds, which can change while the game runs.
+  if (const uint32_t ceiling = mfgunlock::drsoverride::g_answered_value.load(std::memory_order_relaxed);
+      ceiling != 0 && ceiling != UINT32_MAX && (dynamic_max_generated == 0 || ceiling < dynamic_max_generated))
+    dynamic_max_generated = ceiling;
 
   const bool restart_pending =
       configured_enabled != enabled ||
@@ -2187,6 +2191,7 @@ void DrawPanel(reshade::api::effect_runtime* runtime, bool window) {
   }
   mfgunlock::ui::SessionNotice(xmx_support_report);
   mfgunlock::ui::SafeModeNotice();
+  if(mfgunlock::startguard::LeftOut()) mfgunlock::ui::Notice(T(Str::kStartLeftOut_e35));
   if(dynamic_applied) mfgunlock::ui::Description(T(Str::kDynamicMfgIsChoosingThe_bef7));
   if(sleep_status_available && (driver_vsync_active || gsync_active))
     mfgunlock::ui::Description(driver_vsync_active && gsync_active?T(Str::kDriverVsyncGSyncActive_1e98):driver_vsync_active?T(Str::kDriverVsyncActive_d54c):T(Str::kGSyncActive_351c));

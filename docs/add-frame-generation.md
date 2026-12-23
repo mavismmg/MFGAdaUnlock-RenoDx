@@ -5,7 +5,7 @@ Part of the [MFG Unlock](../README.md) documentation. Sections: [DLSS frame gene
 ## DLSS frame generation in games without it
 
 Experimental, off by default (1.10.0). Turn on **Add frame generation** under
-**Games without frame generation** on the panel's General page
+**DLSS/DLAA and frame generation in games without them** on the panel's General page
 (`[DLSSG] AddFrameGeneration=1` in `MFGAdaUnlock.ini`) and restart the game. It
 covers three kinds of games; the panel shows which route runs and its status.
 
@@ -120,6 +120,8 @@ Where the depth and the motion vectors come from:
 DLSS, with NVIDIA's generator and XeMFG DLSS-G only (XeMFG CUDA adds frame generation alone):
 
 - In a game with FSR or XeSS, DLSS runs in its place, at the quality chosen in the game.
+- In Direct3D 12 this also covers FSR 2 built into the game itself, with no DLL, when its
+  sharpening is on. If the mod does not recognise it, the game's own upscaler keeps running.
 - In other games it is DLAA (better antialiasing, no performance gain) when the game
   renders at the screen's resolution. **DLSS mode** asks for a smaller internal
   resolution in games made with Unity and Unreal Engine, by FromSoftware, and in Fallout 4. **Performance** is the default.

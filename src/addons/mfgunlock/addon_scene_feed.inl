@@ -14,6 +14,7 @@ inline bool OptionOn() {
   static const bool on = [] {
     const auto ini = mfgunlock::backend::Directory() / L"MFGAdaUnlock.ini";
     return !mfgunlock::support::g_safe_mode.load(std::memory_order_relaxed) &&
+           !mfgunlock::startguard::LeaveOut(mfgunlock::backend::Directory()) &&
            (GetPrivateProfileIntW(L"DLSSG", L"AddFrameGeneration", 0, ini.c_str()) != 0 ||
             GetPrivateProfileIntW(L"DLSSG", L"HostStreamline", 0, ini.c_str()) != 0) &&
            (mfgunlock::backend::active == mfgunlock::backend::Kind::DlssG ||
@@ -58,6 +59,7 @@ inline void Startup() {
     mfgunlock::slmodule::HostLoaded(module);
     mfgunlock::slexit::Watch(module);
   };
+  callbacks.before_chain = &mfgunlock::slhost::internal::BeforeChain;
   callbacks.game_frame = [] {
     if (const auto notify = mfgunlock::slhost::internal::on_game_frame.load(std::memory_order_relaxed)) notify();
   };

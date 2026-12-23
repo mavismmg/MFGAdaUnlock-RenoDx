@@ -40,8 +40,10 @@
 #include "scene_feed/feed_host.hpp"
 #include "backend_selection.hpp"
 #include "force_fg.hpp"
+#include "plugin_hooks.hpp"
 #include "sl_exit.hpp"
 #include "sl_module.hpp"
+#include "start_guard.hpp"
 #include "streamline_location.hpp"
 #include "swapchain_format_guard.hpp"
 #include "ngx_hook.hpp"
@@ -138,7 +140,7 @@ inline void SetReport(const std::string& text) {
 inline bool Wanted() {
   static const bool wanted = [] {
     const auto ini = backend::Directory() / L"MFGAdaUnlock.ini";
-    return backend::Read() == backend::Kind::DlssG &&
+    return backend::Read() == backend::Kind::DlssG && !startguard::LeaveOut(backend::Directory()) &&
            (GetPrivateProfileIntW(L"DLSSG", L"HostStreamline", 0, ini.c_str()) != 0 ||
             GetPrivateProfileIntW(L"DLSSG", L"AddFrameGeneration", 0, ini.c_str()) != 0);
   }();
@@ -277,6 +279,15 @@ inline bool AttachDevice(IUnknown* queue) {
   return true;
 }
 // Streamline's proxy for this factory, created once.
+// Before a swap chain with the generator is made, on either route (scene_feed/feed_chain.cpp has the other).
+inline void BeforeChain() {
+  startguard::Arm();
+  const auto freed = pluginhooks::ReleaseAll();
+  if (freed.restored != 0)
+    reshade::log::message(reshade::log::level::info,
+                          ("mfgunlock: " + std::to_string(freed.restored) + " hook(s) of " + freed.by +
+                           " taken out of MFG Unlock's own sl.dlss_g.dll: the game would wait for them forever.").c_str());
+}
 inline IDXGIFactory2* Proxy(IDXGIFactory* native) {
   if (proxy_factory != nullptr) return proxy_factory;
   IDXGIFactory2* base = nullptr;
@@ -319,6 +330,7 @@ inline HRESULT STDMETHODCALLTYPE CreateForHwnd(IDXGIFactory2* self, IUnknown* qu
   }
   inside_creation = true;
   const scguard::Watch watch;
+  BeforeChain();
   const HRESULT hr = proxy->CreateSwapChainForHwnd(queue, window, desc, fullscreen, output, chain);
   inside_creation = false;
   if (SUCCEEDED(hr) && StepAside(watch, reinterpret_cast<IUnknown**>(chain)))
@@ -346,6 +358,7 @@ inline HRESULT STDMETHODCALLTYPE CreateLegacy(IDXGIFactory* self, IUnknown* queu
   if (proxy == nullptr) return real_legacy(self, queue, desc, chain);
   inside_creation = true;
   const scguard::Watch watch;
+  BeforeChain();
   const HRESULT hr = proxy->CreateSwapChain(queue, desc, chain);
   inside_creation = false;
   if (SUCCEEDED(hr) && StepAside(watch, reinterpret_cast<IUnknown**>(chain))) return real_legacy(self, queue, desc, chain);

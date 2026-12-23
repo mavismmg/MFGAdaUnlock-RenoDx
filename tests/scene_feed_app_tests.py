@@ -28,6 +28,7 @@ ap.add_argument('--case', nargs='*')
 ap.add_argument('--keep', type=pathlib.Path)
 ap.add_argument('--multiplier', type=int, default=2, help='asked for in the ini, and expected')
 ap.add_argument('--ini', default='', help='more lines for MFGAdaUnlock.ini, separated by ;')
+ap.add_argument('--game-dlss', type=pathlib.Path, help='the nvngx_dlss.dll beside the app in dlss11 and ngx11 cases')
 ap.add_argument('--updater', action='store_true', help="leave NVIDIA's updater on, as in a real game")
 a = ap.parse_args()
 module = [a.standalone] if a.standalone else [a.addon, a.reshade]
@@ -40,8 +41,8 @@ BACKENDS = {'dlssg': ['[Backend]', 'Selected=DLSSG', '[DLSSG]', 'AddFrameGenerat
             'xmx': ['[Backend]', 'Selected=DLSSG', '[DLSSG]', 'AddFrameGeneration=1', 'XmxGenerator=1'],
             'xemfg': ['[Backend]', 'Selected=XeMFG', '[XeFG]', f'Multiplier={a.multiplier}', '[DLSSG]', 'AddFrameGeneration=1']}
 CASES = [f'dx{api}-{backend}{more}' for api in (12, 11) for backend in BACKENDS for more in ('-velocity', '')]
-CASES += [f'dx11-{backend}-{more}' for backend in BACKENDS for more in ('dlss11', 'ngx11')] if a.updater else []
-CASES += [f'dx{api}-{backend}-velocity-resize' for api in (12, 11) for backend in BACKENDS] + ['dx12-off', 'dx11-off']
+CASES += [f'dx11-{backend}-{more}' for backend in BACKENDS for more in ('dlss11', 'dlss11-low-late', 'dlss11-low-wide', 'ngx11')] if a.updater else []
+CASES += [f'dx{api}-{backend}-velocity-resize' for api in (12, 11) for backend in BACKENDS] + ['dx12-off', 'dx11-off', 'dx12-dlssg-velocity-mod', 'dx11-dlssg-velocity-mod', 'dx12-dlssg-host-mod'] + [f'dx12-{b}-fsr2' for b in BACKENDS]
 if a.vk_app:  # by hand, as host_vulkan_after_d3d12_tests.py: the Vulkan layer is the standalone's
     CASES = [f'vk-{backend}{more}' for backend in BACKENDS for more in ('-velocity', '', '-velocity-resize')] + ['vk-off']
 NL = '\r\n'
@@ -75,9 +76,11 @@ def run(case):
     ini = [] if backend == 'off' else BACKENDS[backend]
     (d / 'MFGAdaUnlock.ini').write_text(NL.join(ini + a.ini.split(';') + ['']))
     args = [str(d / f'{name}.exe')] + ([] if vulkan else [api]) + [str(a.seconds)]
-    args += [f'--{x}' for x in ('velocity', 'resize', 'abrupt', 'dlss11', 'ngx11') if x in parts]
-    if 'dlss11' in parts or 'ngx11' in parts:  # as the game ships it
-        shutil.copy2(a.streamline / 'nvngx_dlss.dll', d / 'nvngx_dlss.dll')
+    args += [f'--{x}' for x in ('velocity', 'resize', 'abrupt', 'dlss11', 'low', 'late', 'old', 'wide', 'mod', 'ngx11', 'fsr2') if x in parts]
+    if 'dlss11' in parts or 'ngx11' in parts or 'host' in parts:  # as the game ships it
+        shutil.copy2(a.game_dlss or a.streamline / 'nvngx_dlss.dll', d / 'nvngx_dlss.dll')
+    if 'mod' in parts:
+        shutil.copy2(a.app.parent / 'stuck_mod.dll', d / 'stuck_mod.dll')
     try:
         # To a file: NVIDIA's nvngx_update.exe outlives the app and would keep a pipe open.
         with open(d / 'out.txt', 'w') as shown_file:
@@ -85,11 +88,19 @@ def run(case):
         out = (d / 'out.txt').read_text(errors='ignore').strip()
     except subprocess.TimeoutExpired:
         out, code = '(hung)', -1
+    seen = re.search(r'screen looks (\d+), black (\d+), frozen (\d+)', out)
     log = ''.join(p.read_text(errors='ignore') for p in d.glob('*.log'))
     problems = []
     if code != 0 or f'{name}: frames' not in out:
         problems.append(f'the app ended with {code}')
-    if backend == 'off':
+    if seen and int(seen[1]) and (int(seen[2]) * 4 > int(seen[1]) or int(seen[3]) * 4 > int(seen[1])):
+        problems.append('the screen was black or stood still')
+    if 'fsr2' in parts and not ('takes 853x480 to 1280x720' in log and 'names: ' in log and 'rw_upscaled_output' in log):
+        problems.append("the app's own upscaler was not written down")
+    if 'host' in parts:  # a game with DLSS it never uses (sl_host.hpp): nothing to generate from, but it has to run
+        if "the game's swap chain is Streamline's" not in log:
+            problems.append('Streamline did not make the swap chain')
+    elif backend == 'off':
         if 'scene feed' in log.lower():
             problems.append('the feed ran with the option off')
     elif backend == 'xemfg':
@@ -102,6 +113,8 @@ def run(case):
     else:
         # One sample every 5 s while it runs ("slDLSSGGetState reports" logs each number only once).
         shown = [int(n) for n in re.findall(r'presented=(\d+) max=\d+ tagged=', log)]
+        if 'resize' in parts:  # the samples can all fall on the moment after a resize: what it settled on counts too
+            shown += [int(n) for n in re.findall(r'slDLSSGGetState reports (\d+) frame', log)[-1:]]
         states = re.findall(r'status seat=(\S+) state=(\S+) depth=(\d) .*?motion=(\S+)', log)
         dlss = re.findall(r'status dlss=(\S+) quality=(\S+) why=(\S+) (\d+x\d+ -> \d+x\d+)', log)
         print(f'  {case}: presented {shown}, feed {states[-1:]}, DLSS {dlss[-1:]}')
@@ -118,6 +131,12 @@ def run(case):
         if 'dlss11' in parts:  # the game's own DLSS keeps running; what it is given feeds the generator
             if "the game's dlss call feeds the generator" not in log:
                 problems.append("the game's own DLSS call was not read")
+        elif 'fsr2' in parts:  # an upscaler with no DLL: DLSS runs in its place, from its passes
+            if "DLSS took the place of the game's fsr2 upscaler: 853x480 -> 1280x720" not in log:
+                problems.append("DLSS did not take the place of the app's own upscaler")
+            replaced = [int(n) for n in re.findall(r'status game_inputs .*?replaced=(\d+)', log)]
+            if not replaced or replaced[-1] < 60:
+                problems.append(f'DLSS took its place only on {replaced[-1:]} frames')
         elif not dlss or dlss[-1][0] != 'running':
             problems.append('DLSS did not run')
     print(f'{case}: {" | ".join(out.splitlines())[-900:]} -> {"FAIL " + "; ".join(problems) if problems else "ok"}')

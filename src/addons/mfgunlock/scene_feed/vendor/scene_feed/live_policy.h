@@ -516,6 +516,7 @@ inline uint32_t VelocityRank(DXGI_FORMAT viewFormat) noexcept
     case DXGI_FORMAT_R16G16_SNORM: return 5;
     case DXGI_FORMAT_R32G32_FLOAT: return 4;
     case DXGI_FORMAT_R16G16B16A16_UNORM: return 3;   // Unreal 4.26 and later keep depth beside the vector
+    case DXGI_FORMAT_R16G16B16A16_SNORM: return 3;   // MFG Unlock 1.13.1: RE Engine (Resident Evil 4)
     case DXGI_FORMAT_R8G8_UNORM: return 2;
     case DXGI_FORMAT_R8G8_SNORM: return 2;
     default: return 0;
@@ -531,7 +532,8 @@ inline DXGI_FORMAT TypedVelocityFormat(DXGI_FORMAT format) noexcept
     case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
     case DXGI_FORMAT_R8G8_TYPELESS: return DXGI_FORMAT_R8G8_UNORM;
     case DXGI_FORMAT_R16G16_FLOAT: case DXGI_FORMAT_R16G16_UNORM: case DXGI_FORMAT_R16G16_SNORM: case DXGI_FORMAT_R32G32_FLOAT:
-    case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_UNORM: case DXGI_FORMAT_R8G8_UNORM: case DXGI_FORMAT_R8G8_SNORM:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_UNORM: case DXGI_FORMAT_R16G16B16A16_SNORM:
+    case DXGI_FORMAT_R8G8_UNORM: case DXGI_FORMAT_R8G8_SNORM:
         return format;
     default:
         return DXGI_FORMAT_UNKNOWN;
@@ -4668,5 +4670,66 @@ struct Pose
         std::memcpy(p, moved, sizeof(p));
     }
 };
+
+// ---------------------------------------------------------------- MFG Unlock: FSR 2 built into a game's engine
+// What its passes' constant buffer says (FidelityFX FSR 2's cbFSR2, MIT). Two layouts have shipped: 2.0's (render size,
+// display size, ...) and 2.1's on (render size, largest render size, display size, ...). Both hold the ratio of the two
+// sizes right after the vectors' scale, which is what makes the read sure: sizes the caller knows, and that ratio.
+struct Fsr2Constants
+{
+    bool found = false;
+    uint32_t layout = 0;                       // 20 or 21; 0: neither, found by the ratio and FSR's own jitter sequence
+    uint32_t renderWidth = 0, renderHeight = 0;
+    float jitterX = 0.0f, jitterY = 0.0f;      // pixels of the render size
+    float scaleX = 0.0f, scaleY = 0.0f;        // stored vector x scale = share of the picture
+};
+// Whether (x, y) is an offset of FSR's sequence (Halton 2, 3 about 0), whatever way up its axes are.
+inline bool Fsr2Jitter(float x, float y) noexcept
+{
+    for (uint32_t index = 1; index <= 128; ++index)
+        if (std::fabs(std::fabs(x) - std::fabs(Halton(index, 2) - 0.5f)) < 2e-5f && std::fabs(std::fabs(y) - std::fabs(Halton(index, 3) - 0.5f)) < 2e-5f)
+            return true;
+    return false;
+}
+inline Fsr2Constants ReadFsr2(const float* values, uint32_t floats, uint32_t width, uint32_t height, uint32_t outWidth, uint32_t outHeight) noexcept
+{
+    Fsr2Constants out;
+    if (!values || !width || !height || !outWidth || !outHeight) return out;
+    const auto whole = [&](uint32_t at) { uint32_t v = 0; std::memcpy(&v, values + at, sizeof(v)); return v; };
+    const auto close = [](float a, float b) { return std::isfinite(a) && std::fabs(a - b) < 2e-3f; };
+    const auto take = [&](uint32_t jitter, uint32_t scale, uint32_t renderWidth, uint32_t renderHeight) {
+        const float x = values[jitter], y = values[jitter + 1], sx = values[scale], sy = values[scale + 1];
+        if (!close(values[scale + 2], float(renderWidth) / float(outWidth)) || !close(values[scale + 3], float(renderHeight) / float(outHeight))) return false;
+        if (!std::isfinite(x) || !std::isfinite(y) || std::fabs(x) > 1.0f || std::fabs(y) > 1.0f) return false;
+        if (!std::isfinite(sx) || !std::isfinite(sy) || std::fabs(sx) < 1e-5f || std::fabs(sy) < 1e-5f || std::fabs(sx) > 4.0f || std::fabs(sy) > 4.0f)
+            return false;
+        out.found = true;
+        out.renderWidth = renderWidth;
+        out.renderHeight = renderHeight;
+        out.jitterX = x;
+        out.jitterY = y;
+        out.scaleX = sx;
+        out.scaleY = sy;
+        return true;
+    };
+    struct { uint32_t layout, display, jitter, scale; } const known[]{{21, 4, 16, 18}, {20, 2, 10, 22}};
+    for (const auto& k : known) {
+        if (floats < k.scale + 4) continue;
+        const uint32_t w = whole(0), h = whole(1);
+        if (w < 64 || h < 64 || w > width || h > height || whole(k.display) != outWidth || whole(k.display + 1) != outHeight) continue;
+        if (take(k.jitter, k.scale, w, h)) {
+            out.layout = k.layout;
+            return out;
+        }
+    }
+    // An engine's own order: the ratio with the scale before it, and before those an offset that is one of FSR's.
+    const uint32_t most = floats < 128u ? floats : 128u;
+    for (uint32_t scale = 2; scale + 4 <= most; ++scale) {
+        if (!close(values[scale + 2], float(width) / float(outWidth)) || !close(values[scale + 3], float(height) / float(outHeight))) continue;
+        for (uint32_t jitter = 0; jitter + 2 <= scale; ++jitter)
+            if (Fsr2Jitter(values[jitter], values[jitter + 1]) && take(jitter, scale, width, height)) return out;
+    }
+    return out;
+}
 
 }

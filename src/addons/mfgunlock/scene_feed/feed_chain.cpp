@@ -494,6 +494,7 @@ bool CreateSeatChain(IDXGIFactory2* factory, IUnknown* queue, HWND window, const
 
   const uint64_t changes = callbacks().format_changes ? callbacks().format_changes() : 0;
   ComPtr<IDXGISwapChain1> created;
+  if (callbacks().before_chain != nullptr) callbacks().before_chain();
   t_creating = true;
   HRESULT hr;
   {

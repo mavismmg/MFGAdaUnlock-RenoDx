@@ -119,7 +119,9 @@
         const bool in_use = answered == mfgunlock::drsoverride::CeilingValue(configured, profile == UINT32_MAX ? 0 : profile);
         const bool live = mfgunlock::drsoverride::g_ceiling_live.load(std::memory_order_relaxed);
         if (configured != 0 && answered != UINT32_MAX && in_use) {
-          ceiling_status = T(Str::kAppliedNvidiaSRuntimeRead_6950);
+          char in_use_text[96]{};  // the value too: it follows a change made while the game runs
+          std::snprintf(in_use_text, sizeof(in_use_text), T(Str::kAppliedNvidiaSRuntimeRead_6950), answered + 1);
+          ceiling_status = in_use_text;
         } else if (live && answered != UINT32_MAX && !in_use &&
                    !mfgunlock::livesettings::g_ceiling_needs_restart.load(std::memory_order_relaxed)) {
           ceiling_status = T(Str::kDlssgPresetPending_n115);  // 1.13.1: at the game's next frame
@@ -270,7 +272,7 @@
       if (vk_host == static_cast<int>(mfgunlock::slhost::State::kGameStreamline)) vk_host = 0;
 #endif
       const bool add_running = force_running || mfgunlock::slhost::Wanted() || vk_host != 0;
-      if (ui::SectionHeader(T(Str::kGamesWithoutFg_p2), add_wanted || add_running, T(Str::kExperimentalTag_p3))) {
+      if (ui::SectionHeader(T(Str::kFeedSection_e36), add_wanted || add_running, T(Str::kExperimentalTag_p3))) {
         ui::Card add_card("##add_fg_card");
         toggle(adv::kRoutes[3], T(Str::kAddFgToggle_p8));
 #if defined(MFGUNLOCK_NATIVE_XEMFG)

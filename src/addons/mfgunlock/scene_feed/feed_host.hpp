@@ -66,6 +66,7 @@ struct Callbacks {
   bool (*xefg_is_ours)() = nullptr;  // MFG Unlock may load libxess_fg.dll itself (XeMFG, XeMFG DLSS-G)
   std::wstring (*streamline_folder)() = nullptr;     // without a trailing separator
   void (*interposer_loaded)(HMODULE module) = nullptr;  // before its slInit
+  void (*before_chain)() = nullptr;                  // just before Streamline makes the swap chain
   void (*game_frame)() = nullptr;                    // each frame the game presents on the DLSS-G route
   // Swap chains made by ReShade so far whose format another addon changed under Streamline (RenoDX's HDR upgrade).
   uint64_t (*format_changes)() = nullptr;

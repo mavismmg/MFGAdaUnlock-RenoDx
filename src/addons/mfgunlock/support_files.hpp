@@ -170,7 +170,8 @@ inline void EndSession(const std::filesystem::path& folder, DWORD pid = GetCurre
 inline bool IsSupportFile(std::wstring name) {
   std::transform(name.begin(), name.end(), name.begin(), [](wchar_t c) { return wchar_t(std::towlower(c)); });
   const bool log = name.find(L".log") != std::wstring::npos;
-  if (name.rfind(L"reshade", 0) == 0) return log;
+  // 1.13.1: the standalone's own log, and the one of the start before it (standalone/prepare_core.py).
+  if (name.rfind(L"reshade", 0) == 0 || name.rfind(L"mfgunlock-core", 0) == 0) return log;
   // 1.10.0: also the crash record and its dump ([Diagnostics] CrashDump=1).
   if (name.rfind(L"mfgadaunlock", 0) == 0)
     return log || name.ends_with(L".ini") || name == L"mfgadaunlock-crash.txt" ||

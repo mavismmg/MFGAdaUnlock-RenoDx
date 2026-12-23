@@ -25,7 +25,6 @@ inline constexpr DWORD kPatienceMs = 1500;
 inline constexpr DWORD kLastFramesMs = 150;
 inline std::atomic<HMODULE> g_module{nullptr};
 inline std::atomic<uint32_t> g_presents{0};  // seen by ReShade, generated frames included
-inline std::atomic<void (*)()> g_owed{nullptr};  // what waited for Streamline to be shut down (ngx11_hooks.hpp)
 using ExitProcessFn = void(WINAPI*)(UINT);
 inline ExitProcessFn g_exit = nullptr;
 
@@ -50,7 +49,6 @@ inline DWORD WINAPI TurnOff(void*) {
       // The plug-in's own clean-up as Windows unloads it still reads sl.common's freed state (1 crash and 2 hangs in 100
       // runs). Shut down here, it has none left to do. Not under a thread that still presents: it is in the plug-in's code.
       const bool ended = !still && shutdown != nullptr && shutdown() == sl::Result::eOk;
-      if (const auto owed = g_owed.load(); ended && owed != nullptr) owed();
       reshade::log::message(reshade::log::level::info, ended ? "mfgunlock: the game ends; Streamline was shut down first."
                                                              : "mfgunlock: the game ends; DLSS-G was turned off first.");
     }

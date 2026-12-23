@@ -250,6 +250,7 @@ struct Status
     // upscaler (or frame generation) call feeds the generator, the feed leaves the game's resolution alone, so the menu
     // hides its DLSS mode and points at the game's setting. Steady over the frames between calls (kGameRecentFrames).
     uint32_t gameResolution = 0;
+    bool engineResolution = false;           // the game's engine takes an internal resolution from the feed, whatever the mode
     uint64_t gameCalls = 0, gameReplaced = 0;
     uint32_t gameFrameGeneration = 0;
     bool gameFrameGenerationOn = false;

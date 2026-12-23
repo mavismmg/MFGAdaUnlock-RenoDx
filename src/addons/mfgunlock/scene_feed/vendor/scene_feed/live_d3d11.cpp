@@ -367,6 +367,7 @@ void FormatText(DXGI_FORMAT format, char* text, size_t count) noexcept
     case DXGI_FORMAT_R16G16_SNORM: name = "R16G16_SNORM"; break;
     case DXGI_FORMAT_R32G32_FLOAT: name = "R32G32_FLOAT"; break;
     case DXGI_FORMAT_R16G16B16A16_UNORM: name = "R16G16B16A16_UNORM"; break;
+    case DXGI_FORMAT_R16G16B16A16_SNORM: name = "R16G16B16A16_SNORM"; break;
     case DXGI_FORMAT_R8G8_UNORM: name = "R8G8_UNORM"; break;
     case DXGI_FORMAT_R8G8_SNORM: name = "R8G8_SNORM"; break;
     default: break;
@@ -732,6 +733,13 @@ struct State
     ComPtr<ID3D11DeviceContext1> immediate1_;   // the same context, where it has the interface: the discards' table
     ComPtr<ID3D11DeviceContext> recorder_;      // a deferred context of ours: Present's command list is recorded on it
     ComPtr<ID3D11ComputeShader> convert_, convertMs_;
+    // MFG Unlock 1.13.1: vectors of two 32-bit floats (Rise of the Tomb Raider) on their way to the shared texture of two
+    // 16-bit ones: a copy a shader can read, and what it writes.
+    ComPtr<ID3D11ComputeShader> narrow_;
+    ComPtr<ID3D11Texture2D> wide_;
+    ComPtr<ID3D11ShaderResourceView> wideRead_;
+    ComPtr<ID3D11UnorderedAccessView> narrowWrite_;
+    bool narrowFailed_ = false;
     ComPtr<ID3D11Buffer> depthParams_;
     uint32_t depthValues_[4]{};
     uint32_t depthBlock_ = 0;                   // the kSkip bit that keeps depth from being converted here (0: none)
@@ -1241,6 +1249,9 @@ struct State
     void CloseRetired(bool all) noexcept;
     bool EnsureSharedDepth(DepthChannel& channel, uint32_t width, uint32_t height) noexcept;
     bool ConvertDepth(DepthChannel& channel) noexcept;
+    void DispatchImmediate(ID3D11ComputeShader* shader, ID3D11Buffer* params, ID3D11ShaderResourceView* source, ID3D11UnorderedAccessView* target,
+        uint32_t width, uint32_t height, ID3D11Texture2D* scratch, ID3D11Texture2D* shared) noexcept;
+    bool NarrowVelocity(const Target& source, const live_policy::SceneRegion& region) noexcept;
     bool ConvertDepthImmediate(DepthChannel& channel, ID3D11ShaderResourceView* source, ID3D11UnorderedAccessView* target, uint32_t width,
         uint32_t height) noexcept;
     void Picked(bool depthKind, uint64_t key) noexcept;
@@ -2982,7 +2993,12 @@ void State::CopyVelocity(const Target& source, const char* why, bool probe) noex
     Shared& shared = probe ? otherVelocity_ : sharedVelocity_;
     // Cut to the part of the target the scene was drawn in (alpha.29; from its top-left).
     const live_policy::SceneRegion region = FrameRegion(source.width, source.height);
-    if (!shared.texture || shared.width != region.width || shared.height != region.height || shared.format != source.format)
+    const bool narrow = source.format == DXGI_FORMAT_R32G32_FLOAT;
+    if (narrow) {
+        // Another target the feed only compares with has no such copy: it goes without.
+        if (probe || !NarrowVelocity(source, region)) { Skip(kSkipVelocityShare); return; }
+    }
+    else if (!shared.texture || shared.width != region.width || shared.height != region.height || shared.format != source.format)
     {
         if (shared.failedWidth == region.width && shared.failedHeight == region.height && shared.failedFormat == source.format)
         {
@@ -3004,7 +3020,7 @@ void State::CopyVelocity(const Target& source, const char* why, bool probe) noex
         Publish(shared, texture, handle, region.width, region.height, source.format);
     }
     const D3D11_BOX box{region.x, region.y, 0, region.x + region.width, region.y + region.height, 1};
-    CopyWhole(shared.texture.Get(), source.texture.Get(), source.subresource, region.part ? &box : nullptr);
+    if (!narrow) CopyWhole(shared.texture.Get(), source.texture.Get(), source.subresource, region.part ? &box : nullptr);
     if (probe) {
         otherVelocityFrame_ = frame_;
         copiedVelocity_ = source.key;
@@ -3013,7 +3029,7 @@ void State::CopyVelocity(const Target& source, const char* why, bool probe) noex
     velocityRegion_ = region;
     velocityFreshFrame_ = frame_;
     kept_.velocityKey = source.key;
-    kept_.velocityFormat = source.format;
+    kept_.velocityFormat = narrow ? DXGI_FORMAT_R16G16_FLOAT : source.format;
     kept_.velocityDraws = source.frameDraws;
     tracking_.velocityWhy = why;
 }
@@ -3116,6 +3132,14 @@ bool State::EnsureSharedDepth(DepthChannel& channel, uint32_t width, uint32_t he
 bool State::ConvertDepthImmediate(DepthChannel& channel, ID3D11ShaderResourceView* source, ID3D11UnorderedAccessView* target, uint32_t width,
     uint32_t height) noexcept
 {
+    DispatchImmediate(channel.copy.samples > 1 ? convertMs_.Get() : convert_.Get(), depthParams_.Get(), source, target, width, height,
+        channel.scratch.Get(), channel.shared.texture.Get());
+    return true;
+}
+
+void State::DispatchImmediate(ID3D11ComputeShader* ours, ID3D11Buffer* params, ID3D11ShaderResourceView* source, ID3D11UnorderedAccessView* target,
+    uint32_t width, uint32_t height, ID3D11Texture2D* scratch, ID3D11Texture2D* shared) noexcept
+{
     ID3D11DeviceContext* const context = immediate_.Get();
     ID3D11ComputeShader* shader = nullptr;
     ID3D11ClassInstance* instances[D3D11_SHADER_MAX_INTERFACES]{};
@@ -3135,8 +3159,8 @@ bool State::ConvertDepthImmediate(DepthChannel& channel, ID3D11ShaderResourceVie
     UINT start = 0, size = 0;
     if (immediate1_) immediate1_->CSGetConstantBuffers1(0,1,&previous,&start,&size);
     else context->CSGetConstantBuffers(0,1,&previous);
-    context->CSSetConstantBuffers(0,1,depthParams_.GetAddressOf());
-    context->CSSetShader(channel.copy.samples > 1 ? convertMs_.Get() : convert_.Get(), nullptr, 0);
+    context->CSSetConstantBuffers(0,1,&params);
+    context->CSSetShader(ours, nullptr, 0);
     context->CSSetShaderResources(0, 1, &source);
     context->CSSetUnorderedAccessViews(0, 1, &target, nullptr);
     context->Dispatch((width + 7) / 8, (height + 7) / 8, 1);
@@ -3147,7 +3171,7 @@ bool State::ConvertDepthImmediate(DepthChannel& channel, ID3D11ShaderResourceVie
     context->CSSetShader(shader, instanceCount ? instances : nullptr, instanceCount);
     context->CSSetShaderResources(0, 1, &gameSource);
     context->CSSetUnorderedAccessViews(0, 1, &gameTarget, nullptr);
-    if (channel.scratch) context->CopyResource(channel.shared.texture.Get(), channel.scratch.Get());
+    if (scratch) context->CopyResource(shared, scratch);
     if (predicate) context->SetPredication(predicate, predicateValue);
 
     if (shader) shader->Release();
@@ -3156,6 +3180,46 @@ bool State::ConvertDepthImmediate(DepthChannel& channel, ID3D11ShaderResourceVie
     if (gameSource) gameSource->Release();
     if (gameTarget) gameTarget->Release();
     if (predicate) predicate->Release();
+}
+
+// The game's vectors through a copy of ours (theirs may still be bound as a target) into the shared texture.
+bool State::NarrowVelocity(const Target& source, const live_policy::SceneRegion& region) noexcept
+{
+    if (narrowFailed_) return false;
+    const auto fail = [&](const char* step) {
+        narrowFailed_ = true;
+        LogLine(L"vectors of two 32-bit floats cannot be handed over: %hs", step);
+        return false;
+    };
+    if (!narrow_ && (FAILED(device_->CreateComputeShader(dxbc::VectorsCS.pShaderBytecode, dxbc::VectorsCS.BytecodeLength, nullptr, &narrow_)) || !narrow_))
+        return fail("shader");
+    Shared& shared = sharedVelocity_;
+    if (!shared.texture || !wide_ || !narrowWrite_ || shared.width != region.width || shared.height != region.height || shared.format != DXGI_FORMAT_R16G16_FLOAT)
+    {
+        D3D11_TEXTURE2D_DESC desc{};
+        desc.Width = region.width;
+        desc.Height = region.height;
+        desc.MipLevels = desc.ArraySize = 1;
+        desc.Format = DXGI_FORMAT_R32G32_FLOAT;
+        desc.SampleDesc.Count = 1;
+        desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        wide_.Reset(); wideRead_.Reset(); narrowWrite_.Reset();
+        if (FAILED(device_->CreateTexture2D(&desc, nullptr, &wide_)) || FAILED(device_->CreateShaderResourceView(wide_.Get(), nullptr, &wideRead_)))
+            return fail("copy");
+        ComPtr<ID3D11Texture2D> texture;
+        HANDLE handle = nullptr;
+        if (!CreateShared(device_.Get(), region.width, region.height, DXGI_FORMAT_R16G16_FLOAT,
+                D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE, texture, handle)) return fail("shared_texture");
+        if (FAILED(device_->CreateUnorderedAccessView(texture.Get(), nullptr, &narrowWrite_))) {
+            CloseHandle(handle);
+            return fail("view");
+        }
+        Publish(shared, texture, handle, region.width, region.height, DXGI_FORMAT_R16G16_FLOAT);
+        LogLine(L"vectors of two 32-bit floats: handed over as two 16-bit ones, %ux%u", region.width, region.height);
+    }
+    const D3D11_BOX box{region.x, region.y, 0, region.x + region.width, region.y + region.height, 1};
+    CopyWhole(wide_.Get(), source.texture.Get(), source.subresource, region.part ? &box : nullptr);
+    DispatchImmediate(narrow_.Get(), nullptr, wideRead_.Get(), narrowWrite_.Get(), region.width, region.height, nullptr, nullptr);
     return true;
 }
 
@@ -3856,6 +3920,11 @@ void State::Release() noexcept
     swapping_ = false;
     depthBlock_ = 0;
     convert_.Reset();
+    narrow_.Reset();
+    wide_.Reset();
+    wideRead_.Reset();
+    narrowWrite_.Reset();
+    narrowFailed_ = false;
     convertMs_.Reset();
     depthParams_.Reset();
     recorder_.Reset();

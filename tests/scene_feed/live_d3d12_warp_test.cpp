@@ -2135,10 +2135,22 @@ int RunTaa(bool checked)
     if (!traced.others) return Fail("TAA: the half-size effect was not met on the way back from the screen");
     if (traced.temporal != 1 || !live12::PassLayout()) return Fail("TAA: a half-size effect was taken for a second anti-aliasing pass");
 
-    // V1.8.1: the scene's depth stays usable while both queues read it at once, and only once the presenting queue is known
-    // to come after the compute queue's read.
+    // V1.8.1: the scene's depth stays usable while both queues read it at once. MFG Unlock 1.13.1: also where nothing says
+    // that the presenting queue comes after the compute queue's read (RE Engine): it is read by a shader, in its state.
     if (!capture.depthFresh) return Fail("TAA: no depth before the second queue");
-    for (const int step : {2, 2, 1, 2})
+    const auto sameDepth = [&] {
+        Readback game, copy;
+        if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), nullptr))
+            || !RecordReadback(device.Get(), list.Get(), depth.Get(), depthResting, game)
+            || !RecordReadback(device.Get(), list.Get(), capture.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, copy)
+            || FAILED(list->Close())) return false;
+        ID3D12CommandList* const lists[] = {list.Get()};
+        queue->ExecuteCommandLists(1, lists);
+        std::vector<uint8_t> a, b;
+        if (!drain() || !Texels(game, a) || !Texels(copy, b) || a.size() != b.size()) return false;
+        return a == b && std::any_of(a.begin(), a.end(), [](uint8_t value) { return value != 0; });
+    };
+    for (const int step : {2, 2, 1, 1, 2, 1})
     {
         sharing = step;
         const bool ran = frame(++index, false);
@@ -2146,7 +2158,7 @@ int RunTaa(bool checked)
         live12::Describe(line, sizeof(line));
         std::printf("TAA depth on two queues: joined=%d fresh=%d %s\n", int(step == 2), int(capture.depthFresh), line);
         if (!ran) return Fail("TAA: a frame whose depth two queues read");
-        if (capture.depthFresh != (step == 2)) return Fail("TAA: the depth two queues read");
+        if (!capture.depthFresh || !sameDepth()) return Fail("TAA: the depth two queues read");
     }
 
     live12::Detach();

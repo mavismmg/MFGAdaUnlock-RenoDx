@@ -2515,6 +2515,44 @@ int Run(bool singleThreaded)
             }
             if (live11::OfferGameInput(typed,&why) || std::strcmp(why,"no_open_frame")) return Fail("a late DLSS offer taken");
             live11::EndFrame();
+            // MFG Unlock 1.13.1: vectors of two 32-bit floats (Rise of the Tomb Raider), which DirectX 11 cannot share: they
+            // arrive as two 16-bit ones, and the game's compute stage is as it left it.
+            {
+                std::vector<float> wide(size_t(kWidth) * kHeight * 2);
+                for (size_t p = 0; p < wide.size(); p += 2) { wide[p] = 0.5f; wide[p+1] = -0.25f; }
+                D3D11_TEXTURE2D_DESC wideDesc = colourDesc;
+                wideDesc.Format = DXGI_FORMAT_R32G32_FLOAT;
+                const D3D11_SUBRESOURCE_DATA wideData{wide.data(), UINT(kWidth * 2 * sizeof(float)), 0};
+                ComPtr<ID3D11Texture2D> wideMotion, vectors;
+                ComPtr<ID3D11ShaderResourceView> mine, still;
+                if (FAILED(device->CreateTexture2D(&wideDesc, &wideData, &wideMotion))
+                    || FAILED(device->CreateShaderResourceView(wideMotion.Get(), nullptr, &mine))) return Fail("the wide vectors' texture");
+                typed.motion = wideMotion.Get();
+                for (int turn = 0; turn < 3; ++turn) {
+                    sceneFrame();
+                    immediate->CSSetShaderResources(0, 1, mine.GetAddressOf());
+                    if (!live11::OfferGameInput(typed,&why) || *why) return Fail("vectors of two 32-bit floats rejected");
+                    still.Reset();
+                    immediate->CSGetShaderResources(0, 1, &still);
+                    if (still != mine) return Fail("the game's compute stage was not put back");
+                    capture = {};
+                    live11::CaptureFrame(capture);
+                    if (capture.gameInput != 6 || !capture.velocityFresh || capture.velocityFormat != DXGI_FORMAT_R16G16_FLOAT)
+                        return Fail("vectors of two 32-bit floats not captured");
+                    vectors.Reset();
+                    std::vector<uint8_t> bytes;
+                    if (FAILED(device1->OpenSharedResource1(capture.velocity.handle,IID_PPV_ARGS(&vectors))) || !vectors
+                        || !ReadBack(device.Get(),immediate.Get(),vectors.Get(),4,bytes)) return Fail("the narrowed vectors' readback");
+                    const uint16_t expected[] = {0x3800,0xB400};
+                    for (size_t p = 0; p < bytes.size(); p += 4)
+                        if (std::memcmp(expected,bytes.data()+p,4)) return Fail("the narrowed vectors are not the game's");
+                    live11::EndFrame();
+                }
+                ID3D11ShaderResourceView* const none = nullptr;
+                immediate->CSSetShaderResources(0, 1, &none);
+                typed.motion = velocity.Get();
+                std::printf("DX11 vectors of two 32-bit floats: handed over as two 16-bit ones\n");
+            }
             // Without a call the next frame is the observer's again.
             sceneFrame();
             capture = {};

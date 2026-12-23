@@ -22,7 +22,10 @@ inline constexpr const wchar_t* kModel = L"nvngx_dlssg.dll";
 inline constexpr const wchar_t* kStreamlinePlugin = L"sl.dlss_g.dll";
 inline constexpr const char* kModelInput = "DLSSG.Backbuffer";      // NVSDK_NGX_DLSSG_Parameter_Backbuffer
 // Folders that hold the mod's own or another tool's copies of the runtimes.
-inline constexpr const wchar_t* kSkippedFolders[] = { L"MFGUnlock-Streamline", L"RTXMFG-Streamline", L"RTXMFG-XeSS", L"OptiScaler", L"reshade-shaders" };
+inline constexpr const wchar_t* kSkippedFolders[] = { L"MFGUnlock-Streamline", L"RTXMFG-Streamline", L"RTXMFG-XeSS", L"OptiScaler", L"reshade-shaders",
+    // MFG Unlock: an upscaler mod of Resident Evil 4's, with Streamline and DLSS of its own. Left behind without its DLL it
+    // made the game look like one that has DLSS; running, its modules are seen by InputModuleLoaded.
+    L"RE4RS" };
 inline constexpr uint32_t kMostEntries = 40000;
 inline constexpr int kGameDepth = 6, kEngineDepth = 8;
 

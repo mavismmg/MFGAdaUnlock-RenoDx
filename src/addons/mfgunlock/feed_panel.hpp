@@ -75,7 +75,11 @@ inline bool Draw(bool dlssg, bool hosted = false) {
   });
   ImGui::PopID();
   if (on) {
-    if (!s.game_sets_resolution && !s.depth_empty) advanced::DrawOption(advanced::kFeedDlssMode);
+    // The modes only where the engine takes a size from the feed: anywhere else picking one changes nothing.
+    if (!s.game_sets_resolution && !s.depth_empty) {
+      if (s.engine_resolution) advanced::DrawOption(advanced::kFeedDlssMode);
+      else if (s.feeding && s.resolution_why[0] != '\0') Description(T(Str::kFeedNoModes_e37));
+    }
     if (s.dlss_running) {
       if (s.render_width == s.output_width && s.render_height == s.output_height)
         std::snprintf(line, sizeof(line), T(Str::kFeedDlaaRunning_e25), s.output_width, s.output_height);

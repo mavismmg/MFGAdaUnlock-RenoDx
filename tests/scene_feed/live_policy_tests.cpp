@@ -284,6 +284,7 @@ void TestFormats()
     CHECK(VelocityRank(DXGI_FORMAT_R16G16_SNORM) == 5u);
     CHECK(VelocityRank(DXGI_FORMAT_R32G32_FLOAT) == 4u);
     CHECK(VelocityRank(DXGI_FORMAT_R16G16B16A16_UNORM) == 3u);
+    CHECK(VelocityRank(DXGI_FORMAT_R16G16B16A16_SNORM) == 3u && !UnormVelocity(DXGI_FORMAT_R16G16B16A16_SNORM));
     CHECK(VelocityRank(DXGI_FORMAT_R8G8_UNORM) == 2u);
     CHECK(VelocityRank(DXGI_FORMAT_R8G8_SNORM) == 2u);
     // Scene colour, integer and typeless formats are no candidates.
@@ -1385,6 +1386,39 @@ void TestAuditRetries()
         expected = std::min(expected * 2, kRetryFramesMax);
     }
     CHECK(expected == kRetryFramesMax);
+}
+
+// MFG Unlock: FSR 2 built into an engine, read from its passes' constants.
+void TestFsr2Constants()
+{
+    float v[64]{};
+    const auto whole = [&](uint32_t at, uint32_t value) { std::memcpy(v + at, &value, sizeof(value)); };
+    // 2.1 and later.
+    whole(0, 1706); whole(1, 960); whole(2, 1706); whole(3, 960); whole(4, 2560); whole(5, 1440);
+    v[16] = -0.375f; v[17] = -0.0556f; v[18] = 1.0f; v[19] = -1.0f; v[20] = 1706.0f / 2560.0f; v[21] = 960.0f / 1440.0f;
+    Fsr2Constants read = ReadFsr2(v, 32, 1706, 960, 2560, 1440);
+    CHECK(read.found && read.layout == 21 && read.renderWidth == 1706 && read.jitterX == -0.375f && read.scaleY == -1.0f);
+    CHECK(!ReadFsr2(v, 21, 1706, 960, 2560, 1440).found && !ReadFsr2(nullptr, 32, 1706, 960, 2560, 1440).found);
+    CHECK(!ReadFsr2(v, 32, 1706, 960, 3840, 2160).found);
+    // A scene drawn into part of its textures (dynamic resolution).
+    whole(0, 1280); whole(1, 720); v[20] = v[21] = 0.5f;
+    read = ReadFsr2(v, 32, 1706, 960, 2560, 1440);
+    CHECK(read.found && read.renderWidth == 1280 && read.renderHeight == 720);
+    v[16] = 3.0f;                                          // no offset is that large
+    CHECK(!ReadFsr2(v, 32, 1706, 960, 2560, 1440).found);
+    // 2.0.
+    std::memset(v, 0, sizeof(v));
+    whole(0, 1706); whole(1, 960); whole(2, 2560); whole(3, 1440);
+    v[8] = 1.0f / 2560; v[9] = 1.0f / 1440; v[10] = 0.25f; v[11] = 0.1f; v[22] = 0.5f; v[23] = -0.5f; v[24] = 1706.0f / 2560.0f; v[25] = 960.0f / 1440.0f;
+    read = ReadFsr2(v, 40, 1706, 960, 2560, 1440);
+    CHECK(read.found && read.layout == 20 && read.jitterX == 0.25f && read.scaleX == 0.5f);
+    // An order of the engine's own: only with an offset that is one of FSR's.
+    std::memset(v, 0, sizeof(v));
+    v[5] = Halton(4, 2) - 0.5f; v[6] = -(Halton(4, 3) - 0.5f); v[12] = 1.0f / 1706; v[13] = 1.0f / 960; v[14] = 1706.0f / 2560.0f; v[15] = 960.0f / 1440.0f;
+    read = ReadFsr2(v, 40, 1706, 960, 2560, 1440);
+    CHECK(read.found && !read.layout && read.jitterX == v[5] && read.jitterY == v[6] && read.scaleX == v[12]);
+    v[5] = 0.2222f;
+    CHECK(!ReadFsr2(v, 40, 1706, 960, 2560, 1440).found);
 }
 
 // motionkeep.3: a texture whose kind of vectors was proven before gets its next chance soon, however often it is rejected,
@@ -5876,6 +5910,7 @@ int main()
     TestGameClock();
     TestLayoutMemory();
     TestAuditHeld();
+    TestFsr2Constants();
     if (gFailures)
     {
         std::printf("live policy: %d failed\n", gFailures);

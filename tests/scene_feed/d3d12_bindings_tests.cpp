@@ -306,6 +306,25 @@ void TestRdef()
     CHECK(Same(found[0], Register::eConstants, 0, 0, 0));
     CHECK(Same(found[1], Register::eRead, 1, 0, 2));
     CHECK(Same(found[2], Register::eWrite, 0, 2, UINT32_MAX));
+    // The names of what it reads and writes, in order; one that runs past the part, or no room for it, is left out.
+    std::vector<uint8_t> named = part;
+    const auto name = [&](uint32_t binding, const char* text) {
+        Put(named, 60 + size_t(binding) * 40, uint32_t(named.size()));
+        for (const char* at = text; ; ++at) { named.push_back(uint8_t(*at)); if (!*at) break; }
+    };
+    name(0, "cbFrame");
+    name(1, "r_color");
+    name(3, "rw_output");
+    char names[64];
+    std::vector<uint8_t> namedCode = Container(FourCC('R', 'D', 'E', 'F'), named);
+    ReadNames(namedCode.data(), namedCode.size(), names, sizeof(names));
+    CHECK(!std::strcmp(names, "r_color rw_output"));
+    ReadNames(namedCode.data(), namedCode.size(), names, 12);
+    CHECK(!std::strcmp(names, "r_color"));
+    Put(named, 60 + 40, 0x7FFFFFFFu);
+    namedCode = Container(FourCC('R', 'D', 'E', 'F'), named);
+    ReadNames(namedCode.data(), namedCode.size(), names, sizeof(names));
+    CHECK(!std::strcmp(names, "rw_output"));
     // Neither part: nothing to read.
     const std::vector<uint8_t> other = Container(FourCC('S', 'H', 'E', 'X'), part);
     CHECK(!ReadShader(other.data(), other.size(), found, 8, count));

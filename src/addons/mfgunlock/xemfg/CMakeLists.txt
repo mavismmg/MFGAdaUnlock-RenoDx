@@ -184,6 +184,11 @@ add_executable(scene_app "${CMAKE_SOURCE_DIR}/scene_app.cpp")
 target_compile_definitions(scene_app PRIVATE NOMINMAX UNICODE _UNICODE)
 target_include_directories(scene_app PRIVATE "${RENODX_SOURCE_DIR}/external/Streamline/external/ngx-sdk/include")
 target_link_libraries(scene_app PRIVATE d3d11 d3d12 dxgi dxguid d3dcompiler user32 advapi32)
+# 1.13.1: a mod that hooks MFG Unlock's sl.dlss_g.dll and waits for the game, as REFramework does.
+add_library(stuck_mod SHARED "${CMAKE_SOURCE_DIR}/stuck_mod.cpp")
+target_compile_definitions(stuck_mod PRIVATE NOMINMAX UNICODE _UNICODE)
+target_include_directories(stuck_mod PRIVATE "${RENODX_SOURCE_DIR}/external/Detours/include")
+target_link_libraries(stuck_mod PRIVATE "${RENODX_SOURCE_DIR}/external/Detours/lib.X64/detours.lib")
 # 1.12.0 plan (DLSS 5, N0.1): the NGX feature ids the driver's NGX core answers for (a research tool, no test).
 add_executable(ngx_feature_probe "${CMAKE_SOURCE_DIR}/ngx_feature_probe.cpp")
 target_compile_definitions(ngx_feature_probe PRIVATE NOMINMAX UNICODE _UNICODE)
