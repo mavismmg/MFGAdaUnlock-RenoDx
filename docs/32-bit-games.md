@@ -48,6 +48,9 @@ To remove it, delete `vulkan-1.dll`, `MFGUnlock-Helper64`, `MFGUnlock32.log` and
 - DirectX 9 and 11 only, and only through DXVK. DirectX 8 needs DXVK's `d3d8.dll` too, and was not tried.
 - Characters and objects that move on their own can leave trails: these games give no motion vectors, so the camera's
   movement is worked out from the picture.
+- With DLSS or DLAA on, the game's interface (text, icons, thin lines) can shimmer slightly or look a little softer.
+  `Jitter=0` under `[SceneFeed]` in `MFGUnlock-Helper64\MFGAdaUnlock.ini` avoids it, with rougher edges in the picture.
+- DLSS and DLAA need the game's own multisample antialiasing off (**Edge Smoothing** in The Sims 3).
 - DLSS-G stops while the game's window is not in front.
 - With the panel open, a controller still moves the game.
 - ReShade's effects and other mods that are a `d3d9.dll`, `d3d11.dll` or `dxgi.dll` cannot stand beside DXVK's.

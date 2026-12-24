@@ -2112,7 +2112,7 @@ int Checks(Game& game)
             return Fail("the picture camera on a picture that stands still");
         compose::CollectFill(report);
 
-        // After 2.1.0: a still scene of fine texture, drawn at another part of a pixel every frame as while DLSS runs. The
+        // 2.1.1: a still scene of fine texture, drawn at another part of a pixel every frame as while DLSS runs. The
         // camera did not move, and what is left of the measuring has to stay too small for DLSS to smear the texture.
         game.picture = Picture::eJittered;
         compose::Inputs jittered = pictured;

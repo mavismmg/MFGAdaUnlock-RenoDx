@@ -18,6 +18,14 @@
 >   `dxgi.dll` (or `winmm.dll`, `dinput8.dll`, `version.dll`). It has ReShade's core and MFG Unlock inside.
 
 > [!NOTE]
+> ### New in 2.1.1
+>
+> - **Better DLAA in 32-bit games:** smoother edges, with fine textures kept sharp. Tested in Grand Theft Auto IV and The Sims 3.
+> - **More precise motion** in games without DLSS that give no motion vectors.
+>
+> See the [2.1.1 release notes](docs/releases/2.1.1.md).
+
+> [!NOTE]
 > ### New in 2.1.0
 >
 > - **Frame generation and DLAA in 32-bit DirectX 9 and DirectX 11 games** (experimental), with DXVK and a separate

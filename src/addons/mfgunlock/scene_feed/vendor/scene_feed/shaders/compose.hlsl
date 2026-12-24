@@ -983,7 +983,7 @@ float CoarseCost(int2 origin, int2 shift)
 }
 
 // The same on the luma: the block's FLOW_BLOCK x FLOW_BLOCK luma texels at the middles of its coarse texels, against
-// the frame before moved by `shift` luma texels and the jitter's own step. MFG Unlock (after 2.1.0): without the step a
+// the frame before moved by `shift` luma texels and the jitter's own step. MFG Unlock 2.1.1: without the step a
 // block's best place was a whole texel to one side of it, everywhere the same side, and a camera that stood still was
 // measured as moving by up to half a pixel (0.67 px a place in the test scene): DLSS blurred the picture on that.
 float FineCost(int2 origin, int2 shift)
@@ -1017,7 +1017,7 @@ float Between(float before, float least, float after)
     return clamp(0.5 * (before - after) / (larger - least), -0.5, 0.5);
 }
 
-// MFG Unlock (after 2.1.0): the block's place to a few hundredths of a texel. The costs above compare a picture read
+// MFG Unlock 2.1.1: the block's place to a few hundredths of a texel. The costs above compare a picture read
 // between its texels with one read on them, on a half-size luma whose finest detail folds over: on real pictures of one
 // scene moved by known parts of a pixel they were 0.17 px off at a typical place, and 0.1 px all one way over a frame,
 // enough for DLSS to smear a fine texture. Here both pictures are smoothed alike and read half of the part of a texel
