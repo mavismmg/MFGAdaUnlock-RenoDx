@@ -40,6 +40,7 @@ To remove it, delete `vulkan-1.dll`, `MFGUnlock-Helper64`, `MFGUnlock32.log` and
 |---|---|---|---|
 | Tomb Raider (2013) | DirectX 11 | RTX 4070 SUPER | DLSS-G 2x and DLAA |
 | Grand Theft Auto IV: The Complete Edition | DirectX 9 | RTX 4070 SUPER | DLSS-G 2x and DLAA |
+| The Sims 3 | DirectX 9 | RTX 4070 SUPER | DLSS-G 2x; DLAA only with the game's Edge Smoothing off |
 
 ## Limits
 

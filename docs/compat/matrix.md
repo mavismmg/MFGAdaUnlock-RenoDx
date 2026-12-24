@@ -4,7 +4,7 @@
 One row per report. The same game can appear more than once: per backend, per GPU, per runtime version.
 A row from the README before 1.10.0 was tested on an RTX 40 unless its notes say otherwise.
 
-165 reports; 135 working, 2 partially, 9 not working.
+166 reports; 136 working, 2 partially, 9 not working.
 
 | Game | Backend | API | GPU | Streamline | Frame generation file | Result | Notes | Source | Date |
 |---|---|---|---|---|---|---|---|---|---|
@@ -160,6 +160,7 @@ A row from the README before 1.10.0 was tested on an RTX 40 unless its notes say
 | The Medium | DLSS-G | DX12 |  | 2.14.16 | 310.9.16 | Untested | Add frame generation; status 0x10 fixed in 1.11.0, awaiting confirmation | field report, MFG Unlock 1.11.0 test builds | 2026-11-21 |
 | The Medium | XeMFG DLSS-G | DX12 |  | 2.14.16 | 310.9.16 | Untested | Add frame generation; history reset almost every frame in 1.10.x, expected fixed with status 0x10 in 1.11.0 | field report, MFG Unlock 1.11.0 test builds | 2026-11-21 |
 | The Outer Worlds 2 | XeMFG DLSS-G | DX12 | RTX 3060 Ti | 2.14.16+ |  | Not working | Frame generation accepted, never created; sl.log pending | Calledme_kev's RTX 3060 Ti list (Opti Discord), MFG Unlock 1.9.0 | 2026-11-10 |
+| The Sims 3 | DLSS-G | DX9 (DXVK) | RTX 4070 SUPER | 2.14.16 |  | Working | 32-bit, with DXVK and MFGUnlock-Helper64; frame generation 2x; DLAA only with the game's Edge Smoothing off | MFG Unlock 2.1.0, maintainer test | 2026-12-24 |
 | The Sinking City 2 | DLSS-G | DX12 | RTX 40 |  |  | Working |  | README (before 1.10.0) |  |
 | The Witcher 3: Wild Hunt (next-gen) | XeMFG | DX12 | RTX 40 |  |  | Working | Turn off the game's **VSync** for correct frame pacing on CUDA. Fixed in 1.5.3: changing path tracing or other graphics settings with frame generation on no longer loses the graphics device | README (before 1.10.0) |  |
 | The Witcher 3: Wild Hunt (next-gen) | XeMFG DLSS-G | DX12 | RTX 40 |  |  | Working |  | README (before 1.10.0) |  |

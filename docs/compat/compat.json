@@ -1998,6 +1998,18 @@
    "notes": "32-bit, with DXVK and MFGUnlock-Helper64; 2x and DLAA; panel and overlay",
    "source": "MFG Unlock 2.1.0 test builds, maintainer test",
    "date": "2026-12-24"
+  },
+  {
+   "game": "The Sims 3",
+   "backend": "DLSS-G",
+   "api": "DX9 (DXVK)",
+   "gpu": "RTX 4070 SUPER",
+   "streamline": "2.14.16",
+   "provider": "",
+   "result": "Working",
+   "notes": "32-bit, with DXVK and MFGUnlock-Helper64; frame generation 2x; DLAA only with the game's Edge Smoothing off",
+   "source": "MFG Unlock 2.1.0, maintainer test",
+   "date": "2026-12-24"
   }
  ]
 }

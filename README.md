@@ -21,7 +21,7 @@
 > ### New in 2.1.0
 >
 > - **Frame generation and DLAA in 32-bit DirectX 9 and DirectX 11 games** (experimental), with DXVK and a separate
->   download, `mfgunlock-32bit.zip`. Tested in Tomb Raider (2013) and Grand Theft Auto IV. See
+>   download, `mfgunlock-32bit.zip`. Tested in Tomb Raider (2013), Grand Theft Auto IV and The Sims 3. See
 >   [32-bit games](docs/32-bit-games.md).
 > - **DLSS or DLAA without frame generation** in games without DLSS.
 > - **Fixes:** frame generation lost for the rest of the session, freezes after a resolution change, DLSS 5 crashing as
