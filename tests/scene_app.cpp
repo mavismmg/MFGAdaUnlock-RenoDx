@@ -956,11 +956,12 @@ int main(int argc, char** argv) {
   if (argc < 2) Fail("usage: scene_app <11|12> [seconds] [--velocity] [--resize]");
   const int api = std::atoi(argv[1]);
   double seconds = 10;
-  bool velocity = false, resize = false, orderly = true, dlss11 = false, ngx11 = false, low = false, late = false, old = false, wide = false, fsr2 = false, fsr1 = false, second = false, panel = false, grab = false, hold = false, turns = false;
+  bool velocity = false, resize = false, orderly = true, dlss11 = false, ngx11 = false, low = false, late = false, old = false, wide = false, fsr2 = false, fsr1 = false, second = false, panel = false, grab = false, hold = false, turns = false, still = false;
   for (int i = 2; i < argc; ++i) {
     if (!std::strcmp(argv[i], "--velocity")) velocity = true;
     else if (!std::strcmp(argv[i], "--mod")) LoadLibraryW(L"stuck_mod.dll");  // a mod that waits for the game to run
     else if (!std::strcmp(argv[i], "--resize")) resize = true;
+    else if (!std::strcmp(argv[i], "--still")) still = true;                // the camera stands
     else if (!std::strcmp(argv[i], "--fsr2")) fsr2 = velocity = true;       // DirectX 12: an upscaler built into the app
     else if (!std::strcmp(argv[i], "--fsr1")) fsr1 = fsr2 = velocity = true;  // the same, with FSR 1 after the app's own anti-aliasing
     else if (!std::strcmp(argv[i], "--dlss11")) dlss11 = velocity = true;  // DirectX 11: the game's own DLSS, in every frame
@@ -1032,8 +1033,8 @@ int main(int argc, char** argv) {
     if (late && t > seconds / 3) app.Choose();
     if (frames % 40 == 39) screen.Look(app.window);
     Frame frame{};
-    XMStoreFloat4x4(&frame.vp, View(t, app.width, app.height));
-    XMStoreFloat4x4(&frame.prev, View(before, app.width, app.height));
+    XMStoreFloat4x4(&frame.vp, View(still ? 2 : t, app.width, app.height));
+    XMStoreFloat4x4(&frame.prev, View(still ? 2 : before, app.width, app.height));
     frame.size[0] = float(app.width);
     frame.size[1] = float(app.height);
     before = t;

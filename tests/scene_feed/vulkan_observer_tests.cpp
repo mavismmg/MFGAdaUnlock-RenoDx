@@ -115,6 +115,43 @@ void TestNeverCleared()
     CHECK(suspended.End(1) && suspended.Draws() == 41);
     CHECK(!suspended.End(0));
 }
+void TestJitter()
+{
+    CHECK(!JitterOf(0).x && !JitterOf(0).y);
+    for (uint32_t step = 1; step <= kJitterSteps; ++step) {
+        const auto offset = JitterOf(step);
+        CHECK((offset.x || offset.y) && std::fabs(offset.x) < 0.5f && std::fabs(offset.y) < 0.5f);
+    }
+    // The scene's draws: compared with the depth, by the pipeline or by what was set last.
+    CHECK(ComparesDepth(eDepthTest, false, true) && !ComparesDepth(0, true, false) && !ComparesDepth(eDepthTest | eAnyDepth, true, false));
+    CHECK(ComparesDepth(eDynamicTest, true, false) && !ComparesDepth(eDynamicTest | eDepthTest, false, false));
+    CHECK(!ComparesDepth(eDepthTest | eDynamicCompare, true, true) && ComparesDepth(eDepthTest | eDynamicCompare | eAnyDepth, true, false));
+    // Y up as Vulkan writes it, DXVK's half a pixel, and what is not the whole target.
+    CHECK(CoversTarget(0, 0, 1280, 720, 1280, 720) && CoversTarget(0.5f, 720.5f, 1280, -720, 1280, 720));
+    CHECK(!CoversTarget(0, 0, 640, 720, 1280, 720) && !CoversTarget(640, 720, 1280, -720, 1280, 720) && !CoversTarget(0, 720, 1280, 720, 1280, 720));
+    JitterUse use;
+    use.Add(0, 3, 2);
+    CHECK(!use.Mixed() && !use.step);
+    use.Add(100, 0, 2);
+    CHECK(!use.Mixed() && use.step == 2);
+    use.Add(0, 60, 2);
+    CHECK(use.Mixed());
+    use = {};
+    use.Add(100, 0, 2);
+    use.Add(1, 0, 3);
+    CHECK(use.Mixed());
+    // One step a frame, by the pass into the window's image: a second run of the scene's depth keeps the offset.
+    FrameStep step;
+    CHECK(step.Take() && !step.Take());
+    for (int frame = 0; frame < 20; ++frame) { step.Back(); step.Back(); step.Present(); CHECK(step.Take() && !step.Take()); }
+    // Presents of frames recorded before do not start one in the middle; without such a pass they do.
+    for (int present = 0; present < 3; ++present) step.Present();
+    CHECK(!step.Take());
+    for (uint32_t present = 0; present <= FrameStep::kWithout; ++present) step.Present();
+    CHECK(step.Take() && !step.Take());
+    step.Present();
+    CHECK(step.Take());
+}
 }
 
 int main()
@@ -125,6 +162,7 @@ int main()
     TestSecondRun();
     TestNeverCleared();
     TestTurns();
+    TestJitter();
     if (gFailures) { std::printf("%d check(s) failed\n", gFailures); return 1; }
     std::printf("vulkan observer: all checks passed\n");
     return 0;

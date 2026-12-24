@@ -51,6 +51,8 @@ public:
         uint64_t key = 0;
         uint32_t draws = 0;                                 // behind it: of several copies in a frame the most is taken
         bool reversedKnown = false, reversed = false;
+        uint32_t jitter = 0;                                // what the scene's draws were moved by (JitterOf)
+        bool jitterMixed = false;
     };
     bool RecordFound(VkCommandBuffer command, const Found& found) noexcept;
     // The game records this command buffer anew: what was copied on it and never submitted will not be.

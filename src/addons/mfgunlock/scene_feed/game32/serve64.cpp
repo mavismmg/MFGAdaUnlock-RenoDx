@@ -7,6 +7,7 @@
 #include "scene_feed/bridge_back.h"
 #include "scene_feed/live.h"
 #include "scene_feed/vulkan_front.h"
+#include "scene_feed/vulkan_observer.h"
 #include "single_module.h"
 
 #include <algorithm>
@@ -195,8 +196,15 @@ private:
         scene.gameScaleX = frame.scaleX;
         scene.gameScaleY = frame.scaleY;
         scene.jitterDeclared = frame.jitterDeclared != 0;
-        scene.gameJitterX = frame.jitterX;
-        scene.gameJitterY = frame.jitterY;
+        if (scene.jitterDeclared) {
+            scene.gameJitterX = frame.jitterX;
+            scene.gameJitterY = frame.jitterY;
+        } else {
+            scene.jittered = frame.jittered != 0;
+            scene.jitterMixed = frame.jittered == 2;
+            scene.jitterX = frame.jitterX;
+            scene.jitterY = frame.jitterY;
+        }
         scene.gameReset = frame.gameReset != 0;
         return scene;
     }
@@ -327,6 +335,7 @@ public:
                 Hands(shared, false);
                 result = remote_->Present(shared.frame);
                 Hands(shared, true);
+                shared.jitter = vulkan_observer::JitterAsked();
                 gPresents.store(remote_->Presents(), std::memory_order_relaxed);
                 shared.shown = mfgunlock::scenefeed::Read().shown;
                 break;

@@ -6,7 +6,8 @@
 // It counts the draws of every pass by the depth image they went to. At each present the busiest scene-sized one is the
 // scene's (live_policy::DepthPicker, the rule of the DirectX observers), and vulkan_observer_policy.h says after which of
 // its passes to copy it. Nothing of the game's is changed but this: its depth and vector images may be copied from
-// (TRANSFER_SRC), and what a pass draws into its depth is kept (storeOp STORE).
+// (TRANSFER_SRC), what a pass draws into its depth is kept (storeOp STORE), and while SetJitter is on the scene's draws
+// go through its viewports moved by a part of a pixel.
 //
 // The wrappers of overlay_vulkan.cpp call in here. Everything but the draw count takes a lock; a draw only adds to a
 // record of its command buffer, which the game records from one thread at a time.
@@ -60,8 +61,27 @@ void RenderingBegins(VkCommandBuffer command, const VkRenderingInfo& info) noexc
 void Drawn(VkCommandBuffer command, uint32_t draws) noexcept;
 void ClearedInside(VkCommandBuffer command, uint32_t count, const VkClearAttachment* attachments) noexcept;
 void ClearedDepth(VkImage image, float value) noexcept;
+// Before a draw (Drawn follows it): the viewports the command buffer needs for it, moved or the game's own.
+void Drawing(VkCommandBuffer command) noexcept;
 void Executed(VkCommandBuffer primary, const VkCommandBuffer* secondaries, uint32_t count) noexcept;
 void Ended(VkCommandBuffer command) noexcept;
+
+// ---- the sub-pixel jitter. DLSS at the screen's size needs a scene that is rasterised a fraction of a pixel away in every
+// frame, and no game without an upscaler does that. The offset changes where the game begins to record a frame, and goes
+// with the depth's copy to the present that shows it (InputRing::Found). Only for DirectX games on DXVK: a game made for
+// Vulkan has as a rule an anti-aliasing of its own over several frames, which an offset it knows nothing of shakes.
+void SetJitter(bool on) noexcept;
+bool JitterAsked() noexcept;            // the 64-bit helper passes it on to the game's process (game32/serve64.cpp)
+// The window's images, which the front made.
+void BackImages(const VkImage* images, uint32_t count) noexcept;
+void PipelinesCreated(VkDevice device, uint32_t count, const VkGraphicsPipelineCreateInfo* infos, const VkPipeline* pipelines) noexcept;
+void PipelineDestroyed(VkPipeline pipeline) noexcept;
+void PipelineBound(VkCommandBuffer command, VkPipeline pipeline) noexcept;
+// After the game's own call, with the function to set them by: one of the two.
+void ViewportsSet(VkCommandBuffer command, uint32_t first, uint32_t count, const VkViewport* viewports, PFN_vkCmdSetViewport set,
+    PFN_vkCmdSetViewportWithCountEXT setWithCount) noexcept;
+void DepthTestSet(VkCommandBuffer command, bool on) noexcept;
+void DepthCompareSet(VkCommandBuffer command, VkCompareOp compare) noexcept;
 
 // ---- the present. `fed`: an upscaler call of the game's gave this frame its inputs.
 void Present(uint32_t width, uint32_t height, bool fed) noexcept;

@@ -76,7 +76,7 @@ def run(case):
     ini = [] if backend == 'off' else BACKENDS[backend]
     (d / 'MFGAdaUnlock.ini').write_text(NL.join(ini + a.ini.split(';') + ['']))
     args = [str(d / f'{name}.exe')] + ([] if vulkan else [api]) + [str(a.seconds)]
-    args += [f'--{x}' for x in ('velocity', 'resize', 'abrupt', 'dlss11', 'low', 'late', 'old', 'wide', 'mod', 'ngx11', 'fsr2', 'fsr1') if x in parts]
+    args += [f'--{x}' for x in ('velocity', 'still', 'resize', 'abrupt', 'dlss11', 'low', 'late', 'old', 'wide', 'mod', 'ngx11', 'fsr2', 'fsr1') if x in parts]
     if 'dlss11' in parts or 'ngx11' in parts or 'host' in parts:  # as the game ships it
         shutil.copy2(a.game_dlss or a.streamline / 'nvngx_dlss.dll', d / 'nvngx_dlss.dll')
     if 'mod' in parts:

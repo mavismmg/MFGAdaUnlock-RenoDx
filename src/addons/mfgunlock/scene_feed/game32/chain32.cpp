@@ -8,6 +8,7 @@
 #include "scene_feed/live_bridge.h"
 #include "scene_feed/live_host.h"
 #include "scene_feed/vulkan_front.h"
+#include "scene_feed/vulkan_observer.h"
 #include "single_module.h"
 
 #include <algorithm>
@@ -171,6 +172,7 @@ private:
     {
         state_ = State::eFailed;
         input::Block(0);
+        vulkan_observer::SetJitter(false);
         if (!process_) return;
         // Ours, started above, and of no more use: a helper that hangs must not keep the game's window.
         if (WaitForSingleObject(process_, 0) != WAIT_OBJECT_0) {
@@ -252,7 +254,10 @@ public:
                 vulkan_front::Describe(text, sizeof(text));
                 Log(L"scene sent=%d %hs", scene.depth != nullptr, text);
             }
-        }, [](const Shared& from) { input::Block(from.blocked); });
+        }, [](const Shared& from) {
+            input::Block(from.blocked);
+            vulkan_observer::SetJitter(from.jitter != 0);
+        });
         // Whatever this queue does next (the bridge's `released`, the next copy into this buffer) comes after the helper's
         // work with this frame. Where there is no helper any more nobody else would raise it.
         if (hr == DXGI_ERROR_DEVICE_REMOVED) shown_->Signal(number);
@@ -435,8 +440,9 @@ private:
         frame.gameReset = scene.gameReset;
         frame.scaleX = scene.gameScaleX;
         frame.scaleY = scene.gameScaleY;
-        frame.jitterX = scene.gameJitterX;
-        frame.jitterY = scene.gameJitterY;
+        frame.jitterX = scene.jitterDeclared ? scene.gameJitterX : scene.jitterX;
+        frame.jitterY = scene.jitterDeclared ? scene.gameJitterY : scene.jitterY;
+        frame.jittered = scene.jitterMixed ? 2 : scene.jittered ? 1 : 0;
         std::erase_if(textures_, [&](const Known& known) {
             if (known.used + kIdlePresents > number_ || frame.drops == kDrops) return false;
             frame.drop[frame.drops++] = known.id;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // A 32-bit DirectX 9 game for tests: a textured floor and boxes, a camera that moves. With DXVK's d3d9.dll beside it.
 //   dx9_app.exe [--seconds 15] [--fps 60] [--size 1280x720] [--resize | --resizes N] [--off] [--kill-helper N]
+//              [--hud] [--still] [--at 80,60]     an interface over the scene's own depth; a camera that stands; the window's place
 #include <windows.h>
 #include <d3d9.h>
 #include <tlhelp32.h>
@@ -44,11 +45,12 @@ void KillHelper() {
 }
 }
 int main(int argc, char** argv) {
+  int left = 80, top = 60; bool hud = false, still = false;
   double seconds = 15, fps = 60, kill = 0; bool resize = false, off = false; int many = 0; int width = 1280, height = 720;
   for (int i = 1; i < argc; ++i) {
     const auto is = [&](const char* name) { return !strcmp(argv[i], name); };
     if (is("--seconds")) seconds = atof(argv[++i]); else if (is("--fps")) fps = atof(argv[++i]); else if (is("--size")) sscanf_s(argv[++i], "%dx%d", &width, &height);
-    else if (is("--resize")) resize = true; else if (is("--resizes")) many = atoi(argv[++i]); else if (is("--off")) off = true; else if (is("--kill-helper")) kill = atof(argv[++i]);
+    else if (is("--resize")) resize = true; else if (is("--resizes")) many = atoi(argv[++i]); else if (is("--off")) off = true; else if (is("--hud")) hud = true; else if (is("--still")) still = true; else if (is("--at")) sscanf_s(argv[++i], "%d,%d", &left, &top); else if (is("--kill-helper")) kill = atof(argv[++i]);
   }
   setvbuf(stdout, nullptr, _IONBF, 0);
   SetProcessDPIAware();
@@ -60,7 +62,7 @@ int main(int argc, char** argv) {
   }
   WNDCLASSW c{}; c.lpfnWndProc = Proc; c.hInstance = GetModuleHandleW(nullptr); c.lpszClassName = L"dx9_app"; c.hCursor = LoadCursor(nullptr, IDC_ARROW); RegisterClassW(&c);
   RECT r{0, 0, width, height}; AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-  const HWND window = CreateWindowW(c.lpszClassName, L"dx9_app", WS_OVERLAPPEDWINDOW | WS_VISIBLE, 80, 60, r.right - r.left, r.bottom - r.top, nullptr, nullptr, c.hInstance, nullptr);
+  const HWND window = CreateWindowW(c.lpszClassName, L"dx9_app", WS_OVERLAPPEDWINDOW | WS_VISIBLE, left, top, r.right - r.left, r.bottom - r.top, nullptr, nullptr, c.hInstance, nullptr);
   SetForegroundWindow(window);
   const HMODULE d3d9 = LoadLibraryW(L"d3d9.dll");
   const auto make = reinterpret_cast<IDirect3D9*(WINAPI*)(UINT)>(GetProcAddress(d3d9, "Direct3DCreate9"));
@@ -68,7 +70,7 @@ int main(int argc, char** argv) {
   D3DPRESENT_PARAMETERS p{}; p.Windowed = TRUE; p.SwapEffect = D3DSWAPEFFECT_DISCARD; p.BackBufferFormat = D3DFMT_X8R8G8B8; p.BackBufferWidth = width; p.BackBufferHeight = height;
   p.hDeviceWindow = window; p.EnableAutoDepthStencil = TRUE; p.AutoDepthStencilFormat = D3DFMT_D24S8; p.PresentationInterval = D3DPRESENT_INTERVAL_IMMEDIATE;
   if (!api || FAILED(api->CreateDevice(0, D3DDEVTYPE_HAL, window, D3DCREATE_HARDWARE_VERTEXPROCESSING, &p, &device))) { puts("dx9_app: no device"); return 1; }
-  IDirect3DTexture9* texture = nullptr; device->CreateTexture(256, 256, 1, 0, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &texture, nullptr);
+  IDirect3DTexture9* texture = nullptr; device->CreateTexture(256, 256, 0, D3DUSAGE_AUTOGENMIPMAP, D3DFMT_A8R8G8B8, D3DPOOL_MANAGED, &texture, nullptr);
   D3DLOCKED_RECT lock; texture->LockRect(0, &lock, nullptr, 0); srand(7);
   for (int y = 0; y < 256; ++y) for (int x = 0; x < 256; ++x) {
     const int tile = ((x >> 5) ^ (y >> 5)) & 1, grain = rand() % 60;
@@ -81,7 +83,7 @@ int main(int argc, char** argv) {
   const double begin = Now(); double next = begin, second = begin, worst = 0, last = begin; unsigned frames = 0, total = 0; int step = 0; const DWORD memory = FreeMegabytes(); bool killed = false;
   while (!gQuit && Now() - begin < seconds) {
     for (MSG m; PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE);) { TranslateMessage(&m); DispatchMessageW(&m); }
-    const double t = Now() - begin;
+    const double t = Now() - begin, where = still ? 2 : t;
     if (many ? t > 6 + step * 1.4 && step < many : resize && t > seconds * 0.6 + step * 1.5 && step < 3) {
       static constexpr int sizes[3][2] = {{1600, 900}, {960, 540}, {1280, 720}};
       p.BackBufferWidth = width = sizes[step % 3][0]; p.BackBufferHeight = height = sizes[step % 3][1]; ++step;
@@ -89,13 +91,26 @@ int main(int argc, char** argv) {
       const HRESULT hr = device->Reset(&p); printf("dx9_app: resized to %dx%d 0x%08lX\n", width, height, hr); if (FAILED(hr)) return 1;
     }
     if (kill && !killed && t > kill) { killed = true; KillHelper(); }
-    const D3DMATRIX view = Look(float(std::sin(t * 0.7) * 6), float(20 - 20 * std::cos(t * 0.075)), float(std::sin(t * 0.5) * 0.3)), lens = Lens(float(width) / float(height));
+    const D3DMATRIX view = Look(float(std::sin(where * 0.7) * 6), float(20 - 20 * std::cos(where * 0.075)), float(std::sin(where * 0.5) * 0.3)), lens = Lens(float(width) / float(height));
     device->SetTransform(D3DTS_VIEW, &view); device->SetTransform(D3DTS_PROJECTION, &lens);
     device->SetRenderState(D3DRS_LIGHTING, FALSE); device->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE); device->SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
-    device->SetTexture(0, texture); device->SetFVF(D3DFVF_XYZ | D3DFVF_TEX1); device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR); device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR);
+    device->SetTexture(0, texture); device->SetFVF(D3DFVF_XYZ | D3DFVF_TEX1); device->SetSamplerState(0, D3DSAMP_MINFILTER, D3DTEXF_LINEAR); device->SetSamplerState(0, D3DSAMP_MAGFILTER, D3DTEXF_LINEAR); device->SetSamplerState(0, D3DSAMP_MIPFILTER, D3DTEXF_LINEAR);
     device->Clear(0, nullptr, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER, D3DCOLOR_XRGB(120, 160, 210), 1.0f, 0);
     device->BeginScene();
     for (size_t i = 0; i < scene.size(); i += 24) device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, UINT((std::min)(scene.size() - i, size_t(24)) / 3), &scene[i], sizeof(Vertex));
+    if (hud) {  // as most games of the time: the depth stays bound and is not tested. Bars of one pixel, and thin ones.
+      struct Flat { float x, y, z, w; DWORD colour; };
+      std::vector<Flat> bars;
+      const auto bar = [&](float x, float y, float w, float h, DWORD colour) {
+        const float a = x - 0.5f, b = y - 0.5f, c = a + w, d = b + h;
+        for (const Flat& v : {Flat{a, b, 0, 1, colour}, Flat{c, b, 0, 1, colour}, Flat{c, d, 0, 1, colour}, Flat{a, b, 0, 1, colour}, Flat{c, d, 0, 1, colour}, Flat{a, d, 0, 1, colour}}) bars.push_back(v);
+      };
+      bar(20, 20, 200, 80, 0xFF101010);
+      for (int i = 0; i < 40; ++i) bar(float(30 + i * 2), 30, 1, 60, 0xFFFFFFFF);
+      for (int i = 0; i < 20; ++i) bar(120, float(30 + i * 3), 90, 1, 0xFFFFD040);
+      device->SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE); device->SetTexture(0, nullptr); device->SetFVF(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+      device->DrawPrimitiveUP(D3DPT_TRIANGLELIST, UINT(bars.size() / 3), bars.data(), sizeof(Flat));
+    }
     device->EndScene();
     const HRESULT shown = device->Present(nullptr, nullptr, nullptr, nullptr);
     if (FAILED(shown)) { printf("dx9_app: present 0x%08lX\n", shown); return 1; }

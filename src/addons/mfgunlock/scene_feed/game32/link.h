@@ -15,7 +15,7 @@
 
 namespace scene_feed::game32
 {
-inline constexpr uint32_t kVersion = 2;
+inline constexpr uint32_t kVersion = 3;
 inline constexpr uint32_t kBuffers = 3;      // bridge::kPresentBuffers
 inline constexpr uint32_t kDrops = 16;
 inline constexpr uint32_t kInputs = 64;
@@ -57,8 +57,8 @@ struct Frame
     uint32_t reversedKnown, reversed;
     uint32_t depthTargets, velocityCandidates;
     uint32_t gameInput, jitterDeclared, gameReset;
-    float scaleX, scaleY, jitterX, jitterY;
-    uint32_t reserved;
+    float scaleX, scaleY, jitterX, jitterY;     // the call's own where jitterDeclared, else the observer's
+    uint32_t jittered;              // the observer's: 0 not moved, 1 moved, 2 by more than one offset
 };
 // A keyboard or mouse message of the game's window, for the panel. The place is in parts of the window (kInputScale: all).
 struct Input
@@ -79,8 +79,9 @@ struct Shared
     uint8_t hdr[32];
     char why[96];                   // the step a failed request stopped at
     uint32_t inputs, blocked;       // with ePresent: the events since the last one; the answer
+    uint32_t jitter, reserved;      // the answer to ePresent: the game's side is to move the scene (vulkan_observer::SetJitter)
     Input input[kInputs];
 };
 static_assert(offsetof(Shared, chain) == 24 && sizeof(Chain) == 64 && sizeof(Texture) == 40 && sizeof(Frame) == 216);
-static_assert(sizeof(Shared) == 24 + 64 + 216 + 16 + 32 + 96 + 8 + 20 * kInputs);
+static_assert(sizeof(Shared) == 24 + 64 + 216 + 16 + 32 + 96 + 16 + 20 * kInputs);
 }

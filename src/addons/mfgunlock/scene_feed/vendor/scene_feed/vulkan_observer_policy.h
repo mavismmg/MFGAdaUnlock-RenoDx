@@ -3,6 +3,7 @@
 // them on the CPU. Formats and layouts are numbers of vulkan_core.h.
 #include "scene_feed/live_policy.h"
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 namespace scene_feed::vulkan_observer
@@ -13,6 +14,62 @@ constexpr bool StencilToo(int32_t format) noexcept { return format >= 128 && for
 constexpr uint32_t VelocityRank(int32_t format) noexcept { return format == 83 ? 6u : format == 103 ? 4u : 0u; }
 // VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL and DEPTH_READ_ONLY_OPTIMAL name the depth half of a depth-stencil image alone.
 constexpr bool DepthHalfLayout(int32_t layout) noexcept { return layout == 1000241000 || layout == 1000241001; }
+
+// ---- the sub-pixel jitter (vulkan_observer.h SetJitter)
+// The offsets of a frame, by a number: 0 is none, 1..kJitterSteps the sequence the DirectX feeds use at the screen's size.
+constexpr uint32_t kJitterSteps = 8;
+inline live_policy::JitterOffset JitterOf(uint32_t step) noexcept
+{
+    return step ? live_policy::JitterAt(step - 1, kJitterSteps) : live_policy::JitterOffset{};
+}
+
+// What of a pipeline says whether its draws are the scene's: they are compared with the depth. The interface and
+// full-screen passes are not, even with the scene's depth bound, and stay where the game put them.
+enum PipelineBits : uint8_t { eDepthTest = 1, eAnyDepth = 2, eDynamicTest = 4, eDynamicCompare = 8, eDynamicViewport = 16, eDynamicViewportCount = 32 };
+constexpr bool AnyDepth(int32_t compare) noexcept { return compare == 0 || compare == 7; }     // VK_COMPARE_OP_NEVER, ALWAYS
+constexpr bool ComparesDepth(uint8_t pipeline, bool test, bool any) noexcept
+{
+    return (pipeline & eDynamicTest ? test : (pipeline & eDepthTest) != 0) && !(pipeline & eDynamicCompare ? any : (pipeline & eAnyDepth) != 0);
+}
+// A viewport over the whole target. Vulkan's height is negative where y runs up, and DXVK moves DirectX 9's by half a pixel.
+inline bool CoversTarget(float x, float y, float width, float height, uint32_t targetWidth, uint32_t targetHeight) noexcept
+{
+    if (height < 0.0f) { y += height; height = -height; }
+    return std::fabs(x) <= 1.0f && std::fabs(y) <= 1.0f && std::fabs(width - float(targetWidth)) <= 1.0f
+        && std::fabs(height - float(targetHeight)) <= 1.0f;
+}
+
+// How the scene's draws of one run were rasterised.
+struct JitterUse
+{
+    uint32_t moved = 0, still = 0, step = 0;
+    bool steps = false;                 // more than one offset
+    void Add(uint32_t movedDraws, uint32_t stillDraws, uint32_t offset) noexcept
+    {
+        still += stillDraws;
+        if (!movedDraws) return;
+        steps = steps || (moved && step != offset);
+        moved += movedDraws;
+        step = offset;
+    }
+    // A few draws that could not be moved do not take the frame's offset away; many do.
+    bool Mixed() const noexcept { return steps || (moved && uint64_t(still) * 4 > moved); }
+};
+
+// When a new frame begins where the game records, which can be frames ahead of its presents (DXVK): with the first pass
+// of the scene after one into the window's image. A game that never draws into that image is told by its presents.
+class FrameStep
+{
+public:
+    void Back() noexcept { due_ = true; without_ = 0; }
+    void Present() noexcept { if (without_ < kWithout) ++without_; else due_ = true; }
+    bool Take() noexcept { const bool due = due_; due_ = false; return due; }
+    static constexpr uint32_t kWithout = 8;
+
+private:
+    bool due_ = true;
+    uint32_t without_ = 0;
+};
 
 // When to copy an attachment. A frame draws its scene in one or many passes, and what the image holds after the last of
 // them is wanted, but nothing says that a pass is the last. So the passes are counted from one clear to the next, and the

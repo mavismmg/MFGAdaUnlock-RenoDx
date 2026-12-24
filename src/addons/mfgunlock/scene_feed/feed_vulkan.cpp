@@ -515,6 +515,7 @@ template<uint32_t Kind> struct ObservedDrawTag
 {
     template<typename Fn, typename... Args> static void Call(Fn original, VkCommandBuffer command, Args... args)
     {
+        if (observer::Counting() && !Inside()) observer::Drawing(command);
         original(command, args...);
         if (observer::Counting() && !Inside()) observer::Drawn(command, Count(args...));
     }
@@ -530,6 +531,7 @@ struct ObservedDrawMultiTag
 {
     static void Call(PFN_vkCmdDrawMultiEXT original, VkCommandBuffer command, uint32_t draws, const VkMultiDrawInfoEXT* info, uint32_t instances, uint32_t first, uint32_t stride)
     {
+        if (observer::Counting() && !Inside()) observer::Drawing(command);
         original(command, draws, info, instances, first, stride);
         if (observer::Counting() && !Inside()) observer::Drawn(command, draws);
     }
@@ -539,6 +541,7 @@ struct ObservedDrawMultiIndexedTag
     static void Call(PFN_vkCmdDrawMultiIndexedEXT original, VkCommandBuffer command, uint32_t draws, const VkMultiDrawIndexedInfoEXT* info, uint32_t instances, uint32_t first,
         uint32_t stride, const int32_t* offset)
     {
+        if (observer::Counting() && !Inside()) observer::Drawing(command);
         original(command, draws, info, instances, first, stride, offset);
         if (observer::Counting() && !Inside()) observer::Drawn(command, draws);
     }
@@ -558,6 +561,65 @@ struct ObservedClearDepthTag
     {
         original(command, image, layout, value, ranges, range);
         if (!Inside() && value && observer::Counting()) observer::ClearedDepth(image, value->depth);
+    }
+};
+// The scene's sub-pixel jitter (vulkan_observer.h SetJitter): the viewports the game set, and which draws are the scene's.
+struct ObservedPipelinesTag
+{
+    static VkResult Call(PFN_vkCreateGraphicsPipelines original, VkDevice device, VkPipelineCache cache, uint32_t count,
+        const VkGraphicsPipelineCreateInfo* infos, const VkAllocationCallbacks* allocator, VkPipeline* pipelines)
+    {
+        const VkResult result = original(device, cache, count, infos, allocator, pipelines);
+        if (!Inside() && result >= VK_SUCCESS) observer::PipelinesCreated(device, count, infos, pipelines);
+        return result;
+    }
+};
+struct ObservedDestroyPipelineTag
+{
+    static void Call(PFN_vkDestroyPipeline original, VkDevice device, VkPipeline pipeline, const VkAllocationCallbacks* allocator)
+    {
+        if (!Inside() && observer::Follows(device)) observer::PipelineDestroyed(pipeline);
+        original(device, pipeline, allocator);
+    }
+};
+struct ObservedBindPipelineTag
+{
+    static void Call(PFN_vkCmdBindPipeline original, VkCommandBuffer command, VkPipelineBindPoint point, VkPipeline pipeline)
+    {
+        original(command, point, pipeline);
+        if (point == VK_PIPELINE_BIND_POINT_GRAPHICS && observer::Counting() && !Inside()) observer::PipelineBound(command, pipeline);
+    }
+};
+struct ObservedViewportsTag
+{
+    static void Call(PFN_vkCmdSetViewport original, VkCommandBuffer command, uint32_t first, uint32_t count, const VkViewport* viewports)
+    {
+        original(command, first, count, viewports);
+        if (observer::Counting() && !Inside()) observer::ViewportsSet(command, first, count, viewports, original, nullptr);
+    }
+};
+struct ObservedViewportsCountTag
+{
+    static void Call(PFN_vkCmdSetViewportWithCountEXT original, VkCommandBuffer command, uint32_t count, const VkViewport* viewports)
+    {
+        original(command, count, viewports);
+        if (observer::Counting() && !Inside()) observer::ViewportsSet(command, 0, count, viewports, nullptr, original);
+    }
+};
+struct ObservedDepthTestTag
+{
+    static void Call(PFN_vkCmdSetDepthTestEnableEXT original, VkCommandBuffer command, VkBool32 on)
+    {
+        original(command, on);
+        if (observer::Counting() && !Inside()) observer::DepthTestSet(command, on != VK_FALSE);
+    }
+};
+struct ObservedDepthCompareTag
+{
+    static void Call(PFN_vkCmdSetDepthCompareOpEXT original, VkCommandBuffer command, VkCompareOp compare)
+    {
+        original(command, compare);
+        if (observer::Counting() && !Inside()) observer::DepthCompareSet(command, compare);
     }
 };
 struct ExecuteCommandsTag
@@ -638,6 +700,16 @@ void Fill(std::vector<Entry>& entries) {
   Add<59, ObservedDrawMultiIndexedTag, void, VkCommandBuffer, uint32_t, const VkMultiDrawIndexedInfoEXT*, uint32_t, uint32_t, uint32_t, const int32_t*>(entries, "vkCmdDrawMultiIndexedEXT", observe);
   Add<60, ObservedClearAttachmentsTag, void, VkCommandBuffer, uint32_t, const VkClearAttachment*, uint32_t, const VkClearRect*>(entries, "vkCmdClearAttachments", observe);
   Add<61, ObservedClearDepthTag, void, VkCommandBuffer, VkImage, VkImageLayout, const VkClearDepthStencilValue*, uint32_t, const VkImageSubresourceRange*>(entries, "vkCmdClearDepthStencilImage", observe);
+  Add<62, ObservedPipelinesTag, VkResult, VkDevice, VkPipelineCache, uint32_t, const VkGraphicsPipelineCreateInfo*, const VkAllocationCallbacks*, VkPipeline*>(entries, "vkCreateGraphicsPipelines", observe);
+  Add<63, ObservedDestroyPipelineTag, void, VkDevice, VkPipeline, const VkAllocationCallbacks*>(entries, "vkDestroyPipeline", observe);
+  Add<64, ObservedBindPipelineTag, void, VkCommandBuffer, VkPipelineBindPoint, VkPipeline>(entries, "vkCmdBindPipeline", observe);
+  Add<65, ObservedViewportsTag, void, VkCommandBuffer, uint32_t, uint32_t, const VkViewport*>(entries, "vkCmdSetViewport", observe);
+  Add<66, ObservedViewportsCountTag, void, VkCommandBuffer, uint32_t, const VkViewport*>(entries, "vkCmdSetViewportWithCount", observe);
+  Add<67, ObservedViewportsCountTag, void, VkCommandBuffer, uint32_t, const VkViewport*>(entries, "vkCmdSetViewportWithCountEXT", observe);
+  Add<68, ObservedDepthTestTag, void, VkCommandBuffer, VkBool32>(entries, "vkCmdSetDepthTestEnable", observe);
+  Add<69, ObservedDepthTestTag, void, VkCommandBuffer, VkBool32>(entries, "vkCmdSetDepthTestEnableEXT", observe);
+  Add<70, ObservedDepthCompareTag, void, VkCommandBuffer, VkCompareOp>(entries, "vkCmdSetDepthCompareOp", observe);
+  Add<71, ObservedDepthCompareTag, void, VkCommandBuffer, VkCompareOp>(entries, "vkCmdSetDepthCompareOpEXT", observe);
 }
 
 bool Install() noexcept {

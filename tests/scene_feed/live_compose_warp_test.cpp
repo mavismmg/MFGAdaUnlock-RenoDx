@@ -325,8 +325,8 @@ bool InPanel(UINT x, UINT y) noexcept
 
 // What the game shows: the moving picture; the same with its lower half standing still; the ledge; the picture
 // standing still; the moving picture with the figure standing still in it; the bands; a fast
-// turn past a plain wall; or the moving picture under the panel.
-enum class Picture { eMoving, eLowerStill, eLedge, eStill, eFigureStill, eBands, ePlainWall, ePanel };
+// turn past a plain wall; the moving picture under the panel; or a fine texture that stands still, drawn with jitter.
+enum class Picture { eMoving, eLowerStill, eLedge, eStill, eFigureStill, eBands, ePlainWall, ePanel, eJittered };
 // The plain wall (Mirror's Edge Catalyst, 22 Dec): the picture moves kTurnX pixels a frame, and the wall in its middle
 // rows shows nothing but a soft shading that stays put on the screen: a step of 255 every eight pixels.
 constexpr int kTurnX = 120;
@@ -336,8 +336,30 @@ uint8_t WallShade(UINT x) noexcept
     return uint8_t(60u + x / 8u);
 }
 
+// Where frame `frame` of Picture::eJittered is drawn, in pixels: as the mod moves a game's view while DLSS runs.
+void JitterAt(int frame, float& x, float& y) noexcept
+{
+    constexpr float kX[] = {0.0f, -0.25f, 0.25f, -0.375f, 0.125f, -0.125f, 0.375f, -0.4375f};
+    constexpr float kY[] = {-0.1667f, 0.1667f, -0.3889f, -0.0556f, 0.2778f, -0.2778f, 0.0556f, 0.3889f};
+    x = kX[frame & 7];
+    y = kY[frame & 7];
+}
+
+// Its texture: a shade of its own for every texel, one texel to 2.3 pixels, read between them as a game's sampler does.
+uint8_t FineShade(float x, float y) noexcept
+{
+    const float u = x / 2.3f + 16.0f, v = y / 2.3f + 16.0f;
+    const int column = int(u), row = int(v);
+    const float right = u - float(column), down = v - float(row);
+    const auto at = [&](int c, int r) { return float(Shade(c * kBlock, r * kBlock)); };
+    return uint8_t(0.5f + (at(column, row) * (1.0f - right) + at(column + 1, row) * right) * (1.0f - down)
+        + (at(column, row + 1) * (1.0f - right) + at(column + 1, row + 1) * right) * down);
+}
+
 void Paint(const Source& image, int frame, Picture picture, int moveX = kMoveX, int moveY = kMoveY) noexcept
 {
+    float jitterX = 0.0f, jitterY = 0.0f;
+    JitterAt(frame, jitterX, jitterY);
     for (UINT y = 0; y < image.height; ++y)
     {
         uint8_t* const row = image.Row(y);
@@ -347,6 +369,7 @@ void Paint(const Source& image, int frame, Picture picture, int moveX = kMoveX, 
         {
             const int moved = still || (picture == Picture::eFigureStill && InFigure(x, y)) ? 0 : frame;
             const uint8_t shade = picture == Picture::eLedge ? (y < kLedgeRow ? kLedgeAbove : kLedgeBelow)
+                : picture == Picture::eJittered ? FineShade(float(x) - jitterX, float(y) - jitterY)
                 : picture == Picture::eBands ? Shade(int(x) - BandMove(y) * frame, int(y))
                 : wall ? WallShade(x) : turning ? Shade(int(x) - kTurnX * frame, int(y))
                 : picture == Picture::ePanel && InPanel(x, y) ? kPanelShade
@@ -2088,6 +2111,31 @@ int Checks(Game& game)
             || !MotionIs(gpu, feed, kWidth, kHeight, 0.01f, "the picture camera on a still picture", unmoved))
             return Fail("the picture camera on a picture that stands still");
         compose::CollectFill(report);
+
+        // After 2.1.0: a still scene of fine texture, drawn at another part of a pixel every frame as while DLSS runs. The
+        // camera did not move, and what is left of the measuring has to stay too small for DLSS to smear the texture.
+        game.picture = Picture::eJittered;
+        compose::Inputs jittered = pictured;
+        for (int index = 0; index < 10; ++index)
+        {
+            float beforeX = 0.0f, beforeY = 0.0f, nowX = 0.0f, nowY = 0.0f;
+            JitterAt(game.frame - 1, beforeX, beforeY);
+            JitterAt(game.frame, nowX, nowY);
+            jittered.jitterStepX = beforeX - nowX;
+            jittered.jitterStepY = beforeY - nowY;
+            if (!game.Present(jittered, feed)) return Fail("a jittered still picture's frame");
+            if (index >= 2 && (!feed.pictureMotion
+                || !MotionIs(gpu, feed, kWidth, kHeight, 0.3f, "the picture camera on a jittered still picture", unmoved)))
+                return Fail("the picture camera took the jitter for a camera that moves");
+            if (index == 1) {
+                compose::CollectFill(report);
+                report = compose::FillReport{};
+            }
+        }
+        compose::CollectFill(report);
+        ShowFill("picture camera, jittered still picture", report);
+        // Each place's own error: 0.24 of a pixel before it was refined, 0.05 after.
+        if (report.fitted < 4 || !(report.miss < 0.1 * report.fitted)) return Fail("the picture camera on a jittered still picture: its places");
 
         // With the scene's depth, of known direction, and still no vectors: the fit reads the depth, the output keeps
         // it, and the motion is the picture's. The cockpit moves with the picture here, and is filled like the rest.

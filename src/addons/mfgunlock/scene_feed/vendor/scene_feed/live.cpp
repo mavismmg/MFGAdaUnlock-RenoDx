@@ -892,7 +892,9 @@ live_policy::DlssMode ModeLocked(Feed& feed, double* scale = nullptr) noexcept
 
 void SetObserverJitter(const Feed& feed, float x, float y) noexcept
 {
-    if (Observes11(feed)) live11::SetJitter(x, y);
+    // The Vulkan observer has the offsets itself: the game records ahead of the presents they would be set at.
+    if (feed.vulkan) vulkan_observer::SetJitter(x != 0.0f || y != 0.0f);
+    else if (Observes11(feed)) live11::SetJitter(x, y);
     else live12::SetJitter(x, y);
 }
 

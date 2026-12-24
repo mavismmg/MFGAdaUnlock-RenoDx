@@ -4,6 +4,7 @@
 #include "scene_feed/vulkan_front_device.h"
 #include "scene_feed/vulkan_input_ring.h"
 #include "scene_feed/vulkan_observer.h"
+#include "scene_feed/vulkan_observer_policy.h"
 #include "single_module.h"
 #include <algorithm>
 #include <array>
@@ -491,6 +492,11 @@ private:
         scene.depthKey = depth.key;
         scene.depthDraws = depth.draws;
         scene.depthTargets = 1;
+        scene.jittered = depth.jitter != 0;
+        scene.jitterMixed = depth.jitterMixed;
+        const live_policy::JitterOffset jitter = vulkan_observer::JitterOf(depth.jitter);
+        scene.jitterX = jitter.x;
+        scene.jitterY = jitter.y;
         if (taken.motion) {
             const InputRing::Found& motion = taken.foundMotion;
             scene.velocity = taken.motion;
@@ -1314,6 +1320,7 @@ bool GetImages(VkSwapchainKHR chain, uint32_t* count, VkImage* images, VkResult&
         if (!images) { *count = has; result = VK_SUCCESS; return true; }
         const uint32_t given = std::min(*count, has);
         for (uint32_t i = 0; i < given; ++i) images[i] = set->images[i].image;
+        vulkan_observer::BackImages(images, given);
         *count = given;
         result = given < has ? VK_INCOMPLETE : VK_SUCCESS;
         return true;
