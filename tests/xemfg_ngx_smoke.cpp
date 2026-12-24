@@ -66,7 +66,7 @@ int main(int argc,char** argv) {
   try {
     const unsigned multiplier=argc>1?unsigned(std::stoul(argv[1])):4;
     bool expectOff=false,exclusive=false,exclusiveFirst=false,exclusiveCreate=false,borderless=false,hdr10=false;
-    bool pipelined=false,doubleEvaluate=false;
+    bool pipelined=false,doubleEvaluate=false,late=false;
     for(int i=2;i<argc;++i) {
       const std::string arg=argv[i];
       expectOff|=arg=="--dlss-sr-default-off";
@@ -83,6 +83,8 @@ int main(int argc,char** argv) {
       pipelined|=arg=="--dlss-sr-pipelined";
       // Two DLSS evaluations in one frame are one source frame.
       doubleEvaluate|=arg=="--dlss-sr-double";
+      // 2.1.0: DLSS created before the adapter hooked NGX (a module that maps late).
+      late|=arg=="--dlss-sr-late";
     }
     exclusiveFirst|=exclusiveCreate; exclusive|=exclusiveFirst;
     auto reshade=LoadLibraryW(L".\\dxgi.dll"); Require(reshade,"ReShade");
@@ -198,6 +200,10 @@ int main(int argc,char** argv) {
     params.Set(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,int(NVSDK_NGX_DLSS_Feature_Flags_DepthInverted|NVSDK_NGX_DLSS_Feature_Flags_MVLowRes));
     params.Set(NVSDK_NGX_Parameter_Width,desc.Width); params.Set(NVSDK_NGX_Parameter_Height,desc.Height);
     NVSDK_NGX_Handle* feature{};
+    if(late) {
+      feature=static_cast<NVSDK_NGX_Handle*>(Import<void*(*)()>(ngx,"FixtureNgxCreateUnseen")());
+      params.Set(NVSDK_NGX_Parameter_Color,motion.Get()); params.Set(NVSDK_NGX_Parameter_Output,motion.Get());
+    } else
     Require(NVSDK_NGX_SUCCEED(create(list.Get(),NVSDK_NGX_Feature_SuperSampling,&params,&feature)) && feature,"DLSS-SR feature");
     submit();
     unsigned frame{},evaluated{};

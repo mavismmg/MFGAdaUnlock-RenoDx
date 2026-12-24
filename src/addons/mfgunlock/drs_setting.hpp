@@ -54,6 +54,14 @@ constexpr bool IsWatched(uint32_t setting_id) {
          setting_id == kSrPresetSelection || setting_id == kRrPresetSelection;
 }
 
+// 2.1.0: the NVIDIA app's Dynamic frame generation (kDlssgMode 4) with a target: NVIDIA's runtime then picks the
+// multiplier itself, whatever count was asked for, and generates nothing while 2x would pass the target (Resident Evil 4:
+// 70 FPS with a target of 114, so frames came only on dips; The Witcher 3 with the same target: 38 FPS, a steady 3x).
+constexpr uint32_t kDlssgModeDynamic = 4;
+constexpr bool AppDynamicHolds(uint32_t mode, uint32_t target_fps, double game_fps) {
+  return mode == kDlssgModeDynamic && target_fps != 0 && game_fps * 2.0 > static_cast<double>(target_fps);
+}
+
 struct Answer {
   bool answer = false;
   uint32_t value = 0;

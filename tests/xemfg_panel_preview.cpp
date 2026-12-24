@@ -27,6 +27,7 @@ Status Snapshot(){ return State().status; }
 // DLSS-SR opt-in (1.5.1): the preview shows a Streamline game, where it is never offered.
 namespace ngx { bool Configured() noexcept { return false; } bool Suggested() noexcept { return false; }
 bool Save(bool) { return true; } int Saved() noexcept { return -1; } }
+namespace synthetic { bool Awaiting(const char*) noexcept { return false; } }
 bool OwnsPresentationHooks() noexcept {return true;}
 bool StreamlineStopping() noexcept {return false;}
 bool D3D12DiagnosticsForced() {return false;}

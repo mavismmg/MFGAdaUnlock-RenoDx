@@ -55,7 +55,7 @@ namespace
 {
 constexpr UINT kWidth = 640, kHeight = 360, kShadowSize = 512;
 constexpr int kFrames = 6, kSceneDraws = 24, kShadowDraws = 40;
-constexpr DXGI_FORMAT kVelocityFormat = DXGI_FORMAT_R16G16_FLOAT;
+DXGI_FORMAT kVelocityFormat = DXGI_FORMAT_R16G16_FLOAT;   // RunTaa runs again with RE Engine's
 static_assert(kSceneDraws >= int(scene_feed::live_policy::kMinSceneDraws) && kShadowDraws > kSceneDraws);
 
 // The jitter cases' rectangle runs from the target's top left corner to (kEdgeX, kEdgeY) pixels. A pixel is drawn when
@@ -1560,7 +1560,7 @@ int RunTaa(bool checked)
     ComPtr<ID3D12Resource> depth, velocity, picture, output, image, history[2];
     const D3D12_RESOURCE_FLAGS stored = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     if (!texture(DXGI_FORMAT_R32_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE, &farReversed, depth)
-        || !texture(DXGI_FORMAT_R16G16_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, velocity)
+        || !texture(kVelocityFormat == DXGI_FORMAT_R16G16_FLOAT ? DXGI_FORMAT_R16G16_TYPELESS : DXGI_FORMAT_R16G16B16A16_TYPELESS, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, velocity)
         || !texture(DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, nullptr, picture)
         || !texture(DXGI_FORMAT_R16G16B16A16_FLOAT, stored, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, output)
         || !texture(DXGI_FORMAT_R16G16B16A16_FLOAT, stored, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, history[0])
@@ -1794,8 +1794,8 @@ int RunTaa(bool checked)
         read.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         read.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         read.Texture2D.MipLevels = 1;
-        read.Format = DXGI_FORMAT_R32_FLOAT;
-        if (i % 6 < 4) device->CreateShaderResourceView(depth.Get(), &read, place);
+        read.Format = i % 6 == 1 ? kVelocityFormat : DXGI_FORMAT_R32_FLOAT;   // 2.1.0: the motion vectors beside it
+        if (i % 6 < 4) device->CreateShaderResourceView(i % 6 == 1 ? velocity.Get() : depth.Get(), &read, place);
         else device->CreateUnorderedAccessView(i < 6 ? sideHistory.Get() : sideOutput.Get(), nullptr, nullptr, place);
     }
     int sharing = 0;         // 1: read on both queues, 2: and joined before the present
@@ -2138,11 +2138,11 @@ int RunTaa(bool checked)
     // V1.8.1: the scene's depth stays usable while both queues read it at once. MFG Unlock 2.0.0: also where nothing says
     // that the presenting queue comes after the compute queue's read (RE Engine): it is read by a shader, in its state.
     if (!capture.depthFresh) return Fail("TAA: no depth before the second queue");
-    const auto sameDepth = [&] {
+    const auto same = [&](ID3D12Resource* theirs, D3D12_RESOURCE_STATES state, ID3D12Resource* ours) {
         Readback game, copy;
         if (FAILED(allocator->Reset()) || FAILED(list->Reset(allocator.Get(), nullptr))
-            || !RecordReadback(device.Get(), list.Get(), depth.Get(), depthResting, game)
-            || !RecordReadback(device.Get(), list.Get(), capture.depth, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, copy)
+            || !RecordReadback(device.Get(), list.Get(), theirs, state, game)
+            || !RecordReadback(device.Get(), list.Get(), ours, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, copy)
             || FAILED(list->Close())) return false;
         ID3D12CommandList* const lists[] = {list.Get()};
         queue->ExecuteCommandLists(1, lists);
@@ -2150,6 +2150,8 @@ int RunTaa(bool checked)
         if (!drain() || !Texels(game, a) || !Texels(copy, b) || a.size() != b.size()) return false;
         return a == b && std::any_of(a.begin(), a.end(), [](uint8_t value) { return value != 0; });
     };
+    const auto sameDepth = [&] { return same(depth.Get(), depthResting, capture.depth); };
+    const auto sameVelocity = [&] { return same(velocity.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, capture.velocity); };
     for (const int step : {2, 2, 1, 1, 2, 1})
     {
         sharing = step;
@@ -2159,6 +2161,9 @@ int RunTaa(bool checked)
         std::printf("TAA depth on two queues: joined=%d fresh=%d %s\n", int(step == 2), int(capture.depthFresh), line);
         if (!ran) return Fail("TAA: a frame whose depth two queues read");
         if (!capture.depthFresh || !sameDepth()) return Fail("TAA: the depth two queues read");
+        // 2.1.0: and the motion vectors. Resident Evil 4's were refused in every frame.
+        if (!capture.velocityFresh || capture.velocityFormat != kVelocityFormat || !sameVelocity())
+            return Fail("TAA: the motion vectors two queues read");
     }
 
     live12::Detach();
@@ -2174,7 +2179,10 @@ int main(int argc, char** argv)
     const bool checked = argc > 1 && !std::strcmp(argv[1], "--debug-layer");
     const int observer = Run(checked);
     if (observer == 1) return observer;
-    const int taa = RunTaa(checked);
+    int taa = RunTaa(checked);
+    if (taa != 0) return taa;
+    kVelocityFormat = DXGI_FORMAT_R16G16B16A16_SNORM;
+    taa = RunTaa(checked);
     if (taa != 0) return taa;
     return observer;
 }

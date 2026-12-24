@@ -136,6 +136,7 @@ struct Counters {
 };
 inline Counters g_counters;
 inline std::atomic<uint64_t> g_constants_tick{0}, g_last_log{0};
+inline std::atomic_bool g_constants_called{false};  // the game called slSetConstants at least once
 inline std::atomic_bool g_d3d12{true};
 // [FrameWarp] KeepHud for the game's render thread (the tag hook), refreshed at each Present: the settings' cache
 // is the panel's thread's.
@@ -238,6 +239,7 @@ inline void Locate() {
 
 // ---- framecount.hpp's slSetConstants hook: the camera, and what it teaches.
 inline void OnConstants(const sl::Constants& values, uint32_t id) {
+  g_constants_called.store(true, std::memory_order_relaxed);
   const math::Axes camera{math::FromFloats(&values.cameraRight.x), math::FromFloats(&values.cameraUp.x),
                           math::FromFloats(&values.cameraFwd.x)};
   if (!math::Sound(camera)) return;
@@ -752,8 +754,12 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
   const HWND window = static_cast<HWND>(swapchain->get_hwnd());
   input::SetWindow(window);
   // Not at load: Start makes a thread and waits for it, which under the loader lock would never return.
-  static std::once_flag started;
-  std::call_once(started, [] { input::Start(g_self_module); });
+  // 2.1.0: nor before the game's first slSetConstants. Without a camera nothing is ever warped, and the game's mouse
+  // was taken over for nothing.
+  if (g_constants_called.load(std::memory_order_relaxed)) {
+    static std::once_flag started;
+    std::call_once(started, [] { input::Start(g_self_module); });
+  }
   g_keep_hud.store(Setting(kKeepHud) != 0, std::memory_order_relaxed);
   Locate();
   // Generated or not: an evaluation of NVIDIA's frame generation in the last 100 ms not yet matched to a present.

@@ -1358,3 +1358,4 @@
 /* kFeedSpatial_u49 */ "El juego amplía su propia imagen (FSR 1 o una escala de renderizado inferior al 100%), así que DLSS no puede funcionar. Desactívalo en el juego para usar DLAA.",
 /* kFeedGenerationDesc_v1 */ "Desactivado: solo funciona DLSS o DLAA, sin generar fotogramas. Se aplica durante el juego.",
 /* kFeedGenerationOff_v2 */ "La generación de fotogramas está desactivada en este juego.",
+/* kAppDynamicHolds_v3 */ "La aplicación de NVIDIA tiene activada la generación de fotogramas dinámica para este juego, con un objetivo de %u FPS. El juego va a %.0f FPS y 2x superaría el objetivo, así que NVIDIA solo genera cuando bajan los FPS. Sube el objetivo o elige un multiplicador fijo en la aplicación de NVIDIA.",

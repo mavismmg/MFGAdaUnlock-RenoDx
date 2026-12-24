@@ -286,6 +286,13 @@ inline bool Pick(uint32_t width, uint32_t height, mfgunlock::nr::TaaInputs& out)
   }
   if (best_motion == 0) return false;
   const Texture& m = g_textures[best_motion];
+  // 2.1.0: held under g_lock, which OnDestroyResource takes too. One being destroyed right now is left alone.
+  out.keep[0] = mfgunlock::nr::Held::Take(reinterpret_cast<IUnknown*>(best_motion));
+  if (!out.keep[0]) return false;
+  if (best_depth != 0) {
+    out.keep[1] = mfgunlock::nr::Held::Take(reinterpret_cast<IUnknown*>(best_depth));
+    if (!out.keep[1]) best_depth = 0;
+  }
   out.motion = reinterpret_cast<ID3D12Resource*>(best_motion);
   out.motion_format = m.format;
   out.motion_state = m.state;
@@ -482,6 +489,20 @@ inline bool Claim(int route) {
   g_route_tick.store(now, std::memory_order_relaxed);
   return true;
 }
+// 2.1.0: the Present route waits until the game presents steadily (nr_start.hpp).
+inline mfgunlock::nr::PresentWarmup g_warmup;
+inline bool PresentReady() {
+  static std::atomic<int> told{0};
+  if (g_warmup.Ready()) {
+    if (int waited = 1; told.compare_exchange_strong(waited, 2))
+      reshade::log::message(reshade::log::level::info, "mfgunlock: DLSS 5: the game presents steadily: NR may start before Present.");
+    return true;
+  }
+  if (int none = 0; told.compare_exchange_strong(none, 1))
+    reshade::log::message(reshade::log::level::info,
+                          "mfgunlock: DLSS 5: waiting before Present: NR starts there once the game has presented for 5 s.");
+  return false;
+}
 // Why the route after the upscaler did not run, once per reason, for a tester's log.
 inline void Skipped(int reason, const char* why) {
   static std::atomic<int> seen{0};
@@ -634,7 +655,7 @@ inline void ProxyFrame(IUnknown* chain, IUnknown* queue_object) {
     g_runtime.Off();
     return;
   }
-  if (!PresentRoutes() || !Claim(kRoutePresent)) return;
+  if (!PresentRoutes() || !PresentReady() || !Claim(kRoutePresent)) return;
   if (!g_proxy_frames.exchange(true, std::memory_order_relaxed))
     reshade::log::message(reshade::log::level::info,
                           "mfgunlock: DLSS 5: on the game's Present to Streamline, before its frame generation.");
@@ -651,7 +672,7 @@ inline void HostFrame(IDXGISwapChain* chain, ID3D12CommandQueue* queue) {
     g_runtime.Off();
     return;
   }
-  if (!PresentRoutes() || !Claim(kRoutePresent)) return;
+  if (!PresentRoutes() || !PresentReady() || !Claim(kRoutePresent)) return;
   RunOn(chain, queue);
 }
 
@@ -746,6 +767,7 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
                       const reshade::api::rect*, uint32_t, const reshade::api::rect*) {
   using namespace internal;
   taa::g_frame.fetch_add(1, std::memory_order_relaxed);
+  g_warmup.Presented(GetTickCount64());
   if (Setting(kEnabled) != 0) PollKeys();
   if (!Enabled()) {
     g_runtime.Off();
@@ -789,7 +811,7 @@ inline void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchai
     g_runtime.Pause(mfgunlock::nr::State::kWithGameFg);
     return;
   }
-  if (!Claim(kRoutePresent)) return;  // 1.12.1 (D2)
+  if (!PresentReady() || !Claim(kRoutePresent)) return;  // 1.12.1 (D2)
   Run(reinterpret_cast<ID3D12CommandQueue*>(queue->get_native()),
       reinterpret_cast<ID3D12Resource*>(swapchain->get_current_back_buffer().handle), CurrentEncoding());
 }

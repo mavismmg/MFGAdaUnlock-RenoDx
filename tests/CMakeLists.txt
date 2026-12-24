@@ -51,6 +51,10 @@ target_compile_definitions(nr_look_tests PRIVATE NOMINMAX)
 target_compile_features(nr_look_tests PRIVATE cxx_std_20)
 target_include_directories(nr_look_tests PRIVATE "${RENODX_SOURCE_DIR}/external/Streamline/external/ngx-sdk/include")
 add_test(NAME nr_look COMMAND nr_look_tests)
+add_executable(nr_start_tests nr_start_tests.cpp)
+target_compile_definitions(nr_start_tests PRIVATE NOMINMAX)
+target_compile_features(nr_start_tests PRIVATE cxx_std_20)
+add_test(NAME nr_start COMMAND nr_start_tests)
 # 1.13.0 (Frame Warp): the warp's arithmetic; and a probe of NVIDIA's runtime outside any game (not a test: it
 # needs nvngx_latewarp.dll and an NVIDIA GPU; latewarp_probe --snippet <path>).
 add_executable(frame_warp_tests frame_warp_tests.cpp)

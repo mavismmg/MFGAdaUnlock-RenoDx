@@ -1356,3 +1356,4 @@
 /* kFeedSpatial_u49 */ "Le jeu agrandit sa propre image (FSR 1 ou échelle de rendu sous 100%) : DLSS ne peut donc pas fonctionner. Désactivez cela dans le jeu pour utiliser DLAA.",
 /* kFeedGenerationDesc_v1 */ "Désactivé : seul le DLSS ou le DLAA fonctionne, sans générer d'images. S'applique pendant le jeu.",
 /* kFeedGenerationOff_v2 */ "La génération d'images est désactivée dans ce jeu.",
+/* kAppDynamicHolds_v3 */ "L'application NVIDIA a activé la génération d'images dynamique pour ce jeu, avec une cible de %u FPS. Le jeu tourne à %.0f FPS et 2x dépasserait la cible : NVIDIA ne génère donc que lorsque les FPS baissent. Augmentez la cible ou choisissez un multiplicateur fixe dans l'application NVIDIA.",

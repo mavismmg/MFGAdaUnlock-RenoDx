@@ -43,6 +43,14 @@ inline void ReflexSleep() {
   // The host paces its own frames (and calls this sleep too): its Present counts instead.
   if (!slhost::Hosting() && !scenefeeddrive::Seated()) g_game.Push(Qpc());
 }
+// The game's own frames a second over its last 60, 0 when it is not presenting (any thread; the panel).
+inline double GameFps() {
+  const auto intervals = g_game.Intervals(60);
+  uint64_t span = 0;
+  for (const uint64_t interval : intervals) span += interval;
+  if (span == 0 || g_game.Last() == 0 || Qpc() - g_game.Last() > Frequency()) return 0.0;
+  return double(intervals.size()) * double(Frequency()) / double(span);
+}
 inline int Setting(size_t index) { return _wtoi(adv::Current(adv::kOverlay[index]).c_str()); }
 inline bool Enabled() { return Setting(0) != 0; }
 // The panel's cache and the file, without the "restart to apply" notice: the overlay is live.

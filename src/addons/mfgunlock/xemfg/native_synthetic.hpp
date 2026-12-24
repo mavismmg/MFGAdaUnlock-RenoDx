@@ -28,6 +28,8 @@ const char* Owner() noexcept;
 uint32_t SubmitFrame(const std::shared_ptr<Output>& o,const char* adapter);
 // The adapter owns the output and its synthesized frames are active.
 bool Driving(const char* adapter) noexcept;
+// 2.1.0: the adapter owns the output and has had no input yet.
+bool Awaiting(const char* adapter) noexcept;
 void BeforeSourcePresent(const std::shared_ptr<Output>& o);
 void AfterSourcePresent(const std::shared_ptr<Output>& o);
 // 1.7.1: totals for native_summary. Never waits: the caller may hold Output::io.

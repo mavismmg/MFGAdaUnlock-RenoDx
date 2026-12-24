@@ -124,8 +124,10 @@ std::wstring SettingsFile() {
   return file + L"MFGAdaUnlock.ini";
 }
 
-// A game with DLSS of its own is the feed's in DirectX 11 only.
+// A game with DLSS of its own is the feed's in DirectX 11 only. 2.1.0: [SceneFeed] Force=1 gives it the others too, for
+// a game played without its upscaler: the other routes read the upscaler's calls and have nothing then.
 bool DlssElsewhere() noexcept {
+  if (live::Config().force) return false;
   return live::GameHasDlss() && (g_dlss_in_12 || (single_overlay::graphics_api::Seen() & single_overlay::graphics_api::kD3D11) == 0);
 }
 bool Wanted() noexcept { return AskedFor() && !InsideLoader() && live::Wanted() && !DlssElsewhere(); }

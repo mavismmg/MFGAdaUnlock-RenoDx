@@ -22,7 +22,8 @@ using EvaluateFn=NVSDK_NGX_Result(NVSDK_CONV*)(ID3D12GraphicsCommandList*,const 
 using ReleaseFn=NVSDK_NGX_Result(NVSDK_CONV*)(NVSDK_NGX_Handle*);
 CreateFn create{}; EvaluateFn evaluate{}; ReleaseFn release{};
 std::mutex lock;
-std::map<const NVSDK_NGX_Handle*,int> superSampling; // opaque NGX handle -> DLSS create flags
+std::map<const NVSDK_NGX_Handle*,int> features; // opaque NGX handle -> DLSS create flags, kOther for another feature
+constexpr int kOther=-1;
 uint32_t logBudget{};
 bool Enabled() {
   static const bool enabled=[] {
@@ -48,14 +49,31 @@ packet::Resource Input(xefg_swapchain_resource_type_t type,ID3D12Resource* resou
   input.producer=list; input.extent=extent;
   return input;
 }
+int UnknownFlags(const NVSDK_NGX_Parameter& p) {
+  ID3D12Resource* const motion=Read<ID3D12Resource*>(p,NVSDK_NGX_Parameter_MotionVectors,nullptr);
+  ID3D12Resource* const output=Read<ID3D12Resource*>(p,NVSDK_NGX_Parameter_Output,nullptr);
+  if(!motion || !output || !Read<ID3D12Resource*>(p,NVSDK_NGX_Parameter_Depth,nullptr)
+      || !Read<ID3D12Resource*>(p,NVSDK_NGX_Parameter_Color,nullptr) || Read<ID3D12Resource*>(p,"DLSSG.Backbuffer",nullptr)) return kOther;
+  int flags{};
+  if(NVSDK_NGX_SUCCEED(p.Get(NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,&flags)) && flags>=0) return flags;
+  return motion->GetDesc().Width<output->GetDesc().Width?NVSDK_NGX_DLSS_Feature_Flags_MVLowRes:0;
+}
 void Feed(ID3D12GraphicsCommandList* list,const NVSDK_NGX_Handle* handle,const NVSDK_NGX_Parameter& p) {
   int flags{};
   {
     std::lock_guard guard(lock);
-    const auto found=superSampling.find(handle);
-    if(found==superSampling.end()) return;
+    auto found=features.find(handle);
+    if(found==features.end()) {
+      // 2.1.0: created before these hooks were in. Its evaluations were dropped without a word, and the panel said the
+      // game had paused frame generation. An upscaler is told by its inputs; its flags by the block, or by the sizes.
+      flags=UnknownFlags(p);
+      found=features.emplace(handle,flags).first;
+      xess_mod::WriteLog("native_ngx_feature","\"handle\":"+std::to_string(uintptr_t(handle))+",\"flags\":"+std::to_string(flags)
+          +",\"created_before_hooks\":true");
+    }
     flags=found->second;
   }
+  if(flags==kOther) return;
   const auto o=Active();
   const auto id=o?synthetic::SubmitFrame(o,synthetic::kDlssSr):0;
   if(!id) return;
@@ -125,9 +143,12 @@ NVSDK_NGX_Result NVSDK_CONV CreateHook(ID3D12GraphicsCommandList* list,NVSDK_NGX
   // 1.12.1 (D3): every feature, for DLSS 5 (nr_bridge.hpp).
   if(NVSDK_NGX_SUCCEED(result) && out && *out)
     if(const auto created=nrbridge::g_created.load(std::memory_order_acquire)) created(int(feature),params,*out);
+  if(NVSDK_NGX_SUCCEED(result) && feature!=NVSDK_NGX_Feature_SuperSampling && out && *out) {
+    std::lock_guard guard(lock); features[*out]=kOther;
+  }
   if(NVSDK_NGX_SUCCEED(result) && feature==NVSDK_NGX_Feature_SuperSampling && out && *out) {
     const int flags=params?Read<int>(*params,NVSDK_NGX_Parameter_DLSS_Feature_Create_Flags,0):0;
-    { std::lock_guard guard(lock); superSampling[*out]=flags; }
+    { std::lock_guard guard(lock); features[*out]=flags; }
     xess_mod::WriteLog("native_ngx_feature","\"handle\":"+std::to_string(uintptr_t(*out))+",\"flags\":"+std::to_string(flags));
   }
   return result;
@@ -146,7 +167,7 @@ NVSDK_NGX_Result NVSDK_CONV EvaluateHook(ID3D12GraphicsCommandList* list,const N
 }
 NVSDK_NGX_Result NVSDK_CONV ReleaseHook(NVSDK_NGX_Handle* handle) {
   if(process_exit::Underway()) return NVSDK_NGX_Result_Success; // 2.0.0, before any lock
-  if(handle) { std::lock_guard guard(lock); superSampling.erase(handle); }
+  if(handle) { std::lock_guard guard(lock); features.erase(handle); }
   if(handle)
     if(const auto released=nrbridge::g_released.load(std::memory_order_acquire)) released(handle);
   return release(handle);

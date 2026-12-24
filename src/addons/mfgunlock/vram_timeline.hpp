@@ -56,7 +56,7 @@ inline std::string Describe(const Timeline& t, uint64_t xmx_bytes, uint32_t xmx_
            (delta >= 0 ? "+" + Mib(static_cast<uint64_t>(delta)) : "-" + Mib(static_cast<uint64_t>(-delta))) + ")";
   }
   if (xmx_resources != 0)
-    text += "; XMX's own copies " + Mib(xmx_bytes) + " in " + std::to_string(xmx_resources) + " resource(s) created";
+    text += "; XMX's own copies " + Mib(xmx_bytes) + " in " + std::to_string(xmx_resources) + " resource(s) created so far (replaced ones included, so not what they hold now)";
   return text;
 }
 

@@ -927,7 +927,7 @@ void BeforePresent(const std::shared_ptr<Output>& o) {
     .sourceWait=frame && frame->sleeping && frame->latencyOutput==s.latencyOutput.load(),
     .requiredMarkers=frame && (frame->markers&beforePresent)==beforePresent,.composition=compositionReady,
     .firstInputFailure=frame?frame->firstFailure:compatibility::Failure::None,
-    .presentationSupported=o->presentationSupported};
+    .presentationSupported=o->presentationSupported,.awaitsUpscaler=synthetic::Awaiting(synthetic::kDlssSr)};
   o->blocker=compatibility::Blocker(requirements);
   bool ready=o->blocker==compatibility::Failure::None;
   if(ready) {

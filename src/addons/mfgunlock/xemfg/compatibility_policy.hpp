@@ -7,7 +7,7 @@ enum class Failure : uint32_t {
   None, GameDisabled, NoOutput, PresentationOwnership, DeviceLost, UnsupportedFormat,
   NoFrame, PresentIdentity, NativeGenerationActive, LatencyOptions, MissingDepth,
   MissingMotion, MissingConstants, InvalidConstants, InputRejected, SourceWait,
-  MarkerOrder, MarkerSdk, MissingMarkers, UiComposition, SdkSubmission, Retired, DisplayMode
+  MarkerOrder, MarkerSdk, MissingMarkers, UiComposition, SdkSubmission, Retired, DisplayMode, NoUpscaler
 };
 inline const char* Name(Evidence value) noexcept {
   switch(value) {case Evidence::Confirmed:return "confirmed";case Evidence::Inferred:return "inferred";
@@ -38,6 +38,7 @@ inline const char* Name(Failure value) noexcept {
     case Failure::SdkSubmission:return "sdk_submission_rejected";
     case Failure::Retired:return "output_retired";
     case Failure::DisplayMode:return "unsupported_display_mode";
+    case Failure::NoUpscaler:return "no_upscaler_call";
   }
   return "unknown";
 }
@@ -66,6 +67,7 @@ inline const char* Description(Failure value) noexcept {
     case Failure::SdkSubmission:return "The XeFG SDK rejected this frame's submission";
     case Failure::Retired:return "This output session has ended";
     case Failure::DisplayMode:return "XeMFG needs a windowed output; the game's display mode was preserved";
+    case Failure::NoUpscaler:return "Waiting for the game's upscaler: turn on DLSS (or FSR or XeSS) in the game's settings";
   }
   return "Compatibility status unavailable";
 }
@@ -76,13 +78,14 @@ struct Admission {
   bool constants{}, constantsValid{}, rejected{}, sourceWait{}, requiredMarkers{}, composition{};
   Failure firstInputFailure{Failure::None};
   bool presentationSupported{true};
+  bool awaitsUpscaler{}; // 2.1.0: the inputs come from the game's upscaler, and it has not run once
 };
 inline Failure Blocker(const Admission& a) noexcept {
   if(a.deviceLost)return Failure::DeviceLost;
   if(!a.output)return Failure::NoOutput;
   if(!a.ownsPresentation)return Failure::PresentationOwnership;
   if(!a.presentationSupported)return Failure::DisplayMode;
-  if(!a.requested)return Failure::GameDisabled;
+  if(!a.requested)return a.awaitsUpscaler?Failure::NoUpscaler:Failure::GameDisabled;
   if(!a.formatSupported)return Failure::UnsupportedFormat;
   if(!a.frame)return Failure::NoFrame;
   if(!a.presentIdentity)return Failure::PresentIdentity;

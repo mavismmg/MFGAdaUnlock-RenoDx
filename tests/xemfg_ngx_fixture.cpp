@@ -15,5 +15,7 @@ __declspec(dllexport) int NVSDK_NGX_D3D12_EvaluateFeature(void*,const Handle* ha
   ++evaluations; return 1;
 }
 __declspec(dllexport) int NVSDK_NGX_D3D12_ReleaseFeature(Handle* handle) { delete handle; return 1; }
+// 2.1.0: a feature the game made before the adapter's hooks were in: this entry is never hooked.
+__declspec(dllexport) void* FixtureNgxCreateUnseen() { return new Handle{++next}; }
 __declspec(dllexport) uint32_t FixtureNgxEvaluations() { return evaluations; }
 }

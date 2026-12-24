@@ -48,6 +48,8 @@ inline std::atomic<uint32_t> g_driver_value{UINT32_MAX};
 inline std::atomic<uint32_t> g_answered_value{UINT32_MAX};
 inline std::atomic_bool g_read_seen{false};
 inline std::atomic_bool g_hooked{false};
+// 2.1.0: the NVIDIA app's frame generation mode and Dynamic target, as NVIDIA's runtime read them (0: not set).
+inline std::atomic<uint32_t> g_app_mode{0}, g_app_target{0};
 // 1.12.2: NVAPI was found and the hook could not go in (the panel says so).
 inline std::atomic_bool g_install_failed{false};
 
@@ -189,6 +191,14 @@ inline int __cdecl HookedGetSetting(void* session, void* profile, uint32_t setti
   const Answer answer = Decide(setting_id, result, g_max_multiplier.load(std::memory_order_relaxed), preset,
                                g_sl_override.load(std::memory_order_relaxed),
                                g_ceiling_live.load(std::memory_order_relaxed), driver_value);
+  if (result == kNvapiOk && (setting_id == kDlssgMode || setting_id == kDlssgTargetFrameRate)) {
+    (setting_id == kDlssgMode ? g_app_mode : g_app_target).store(driver_value, std::memory_order_relaxed);
+    static std::atomic_bool told{false};
+    if (const uint32_t target = g_app_target.load(); g_app_mode.load() == kDlssgModeDynamic && target != 0 && !told.exchange(true))
+      reshade::log::message(reshade::log::level::info,
+          ("mfgunlock: the NVIDIA app has Dynamic frame generation on for this game, target " + std::to_string(target) +
+           " FPS: NVIDIA's runtime picks the multiplier, and generates nothing while 2x would pass the target.").c_str());
+  }
   if (setting_id == kDynamicMaxFrameCount) {
     g_driver_value.store(driver_value, std::memory_order_relaxed);
     g_read_seen.store(true, std::memory_order_release);

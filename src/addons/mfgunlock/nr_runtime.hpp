@@ -44,6 +44,7 @@
 #include "hang_watch.hpp"
 #include "nr_parameters.hpp"
 #include "nr_look.hpp"  // 1.12.2 (item 2)
+#include "nr_start.hpp"  // 2.1.0
 
 namespace mfgunlock::nr {
 
@@ -64,6 +65,7 @@ struct TaaInputs {
   DXGI_FORMAT depth_format = DXGI_FORMAT_UNKNOWN;  // a format a shader reads (R32_FLOAT, R24_UNORM_X8_TYPELESS...)
   D3D12_RESOURCE_STATES depth_state = D3D12_RESOURCE_STATE_COMMON;
   bool depth_inverted = false;
+  Held keep[2];  // 2.1.0: the game may let go of them while NR starts, or before the GPU has run this frame
 };
 
 struct Guides {
@@ -837,10 +839,16 @@ class Runtime {
     list_->Reset(f.allocator.Get(), nullptr);
     ID3D12GraphicsCommandList* l = list_.Get();
     taa_ = taa != nullptr && taa->motion != nullptr ? *taa : TaaInputs{};
+    for (int i = 0; i < 2; ++i) f.keep[i] = std::move(taa_.keep[i]);  // until this slot's next turn: the GPU is done then
     game_on_ = game != nullptr && game->g.mvec != nullptr && game->g.depth != nullptr;
     if (game_on_) game_ = *game;
     if (game_on_ && game_.g.reset && motion_mode_ != 2) reset_ = true;  // 1.12.1 (N1): the game's camera cut
-    if (!Record(l, backbuffer, bb_state, format, look, nullptr, f)) {
+    // 2.1.0: the list is MFG Unlock's own, so a fault while it is recorded (in NVIDIA's driver or runtime) costs the
+    // list and NR, not the game.
+    bool recorded = false;
+    const auto record = [&] { recorded = Record(l, backbuffer, bb_state, format, look, nullptr, f); };
+    if (!Guarded(record)) return Abandon(f);
+    if (!recorded) {
       l->Close();
       return false;
     }
@@ -902,6 +910,10 @@ class Runtime {
   void Pause(State why) {
     reset_ = true;
     if (state() == State::kRunning || state() == State::kOff) Set(why);
+    // 2.1.0: the game's textures of the last frames, once the GPU is done with them.
+    if (std::unique_lock guard(lock_, std::try_to_lock); guard && fence_ && fence_->GetCompletedValue() >= fence_value_)
+      for (Frame& f : frames_)
+        for (Held& held : f.keep) held = {};
   }
   void Off() { Pause(State::kOff); }
   // How much of NR's change from earlier frames is kept, 0..100 ([DLSS5] Stability); read every frame.
@@ -935,6 +947,7 @@ class Runtime {
     ComPtr<ID3D12Resource> stamps;
     UINT64 fence = 0;
     bool has_time = false;
+    Held keep[2];
   };
   using ShimInit = int(__cdecl*)(void*, unsigned long long, const wchar_t*, void*, int, const void*);
   using ShimCreate = int(__cdecl*)(void*, void*, int, void*, void**);
@@ -1607,6 +1620,7 @@ class Runtime {
 
   // Everything made on the device, released, so the runtime can start again on another one.
   void Teardown() {
+    if (abandoned_) return;  // the runtime faulted: nothing more is asked of it
     if (fence_ && fence_value_ && fence_->GetCompletedValue() < fence_value_) {
       fence_->SetEventOnCompletion(fence_value_, event_);
       WaitForSingleObject(event_, 2000);
@@ -1663,6 +1677,15 @@ class Runtime {
       if (why) Log(why);
     }
     return s;
+  }
+  // After a fault while recording: the list is never closed, run or released (the driver's part of it may be half
+  // done), and neither is NR's feature. kFailed keeps every route out for the session.
+  bool Abandon(Frame& f) {
+    list_.Detach();
+    f.allocator.Detach();
+    abandoned_ = true;
+    return Fail("an access violation while recording its frame (stack above). The game goes on without NR; "
+                "[DLSS5] HookPoint chooses another place for it");
   }
   bool Fail(const char* what) {
     Log(std::string("NR stopped for this session: ") + what);
@@ -2269,6 +2292,7 @@ class Runtime {
   float taa_scale_x_ = 1.f, taa_scale_y_ = 1.f;
   double pool_[7]{};
   TaaInputs taa_{};
+  bool abandoned_ = false;  // Abandon
   GameGuides game_{};  // 1.12.1 (D1)
   // 1.12.1 (N2, N3): the statistics pass's texture and its readback ring, the HUD-masked vectors.
   ComPtr<ID3D12Resource> stats_, stats_read_, masked_mv_, masked_old_;

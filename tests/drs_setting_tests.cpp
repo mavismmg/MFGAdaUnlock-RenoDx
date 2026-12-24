@@ -113,6 +113,10 @@ int main() {
     CHECK(Dword(bytes, kSettingLocationOffset) == 0);       // NVDRS_CURRENT_PROFILE_LOCATION
     CHECK(Dword(bytes, kCurrentValueOffset) == 1);
   }
+  // 2.1.0: the NVIDIA app's Dynamic mode, with the two games of the same report (target 114 FPS).
+  CHECK(AppDynamicHolds(4, 114, 70.0));    // Resident Evil 4: 2x would be 140
+  CHECK(!AppDynamicHolds(4, 114, 38.0));   // The Witcher 3: 3x is 114
+  CHECK(!AppDynamicHolds(4, 114, 0.0) && !AppDynamicHolds(4, 0, 70.0) && !AppDynamicHolds(0, 114, 70.0));
   std::cout << "drs_setting: ok\n";
   return 0;
 }

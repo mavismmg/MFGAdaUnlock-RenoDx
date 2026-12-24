@@ -404,7 +404,8 @@ if(XEMFG_OFFLINE_RESHADE AND XEMFG_OFFLINE_FG AND XEMFG_OFFLINE_LL)
     # kept by the game and served as borderless.
     exclusive-transition exclusive-first exclusive-borderless exclusive-borderless-first exclusive-borderless-create
     # 1.7.1: evaluations ahead of their Presents (RDR2 on D3D12), and two evaluations in one frame.
-    dlss-sr-pipelined dlss-sr-double)
+    # 2.1.0: DLSS created before the hooks were in.
+    dlss-sr-pipelined dlss-sr-double dlss-sr-late)
   set(XEMFG_BACKLOG)
   foreach(case IN LISTS XEMFG_CONFORMANCE)
     set(fixture $<TARGET_FILE:xemfg_streamline_fixture>)

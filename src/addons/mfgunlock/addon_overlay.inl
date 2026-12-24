@@ -2026,8 +2026,15 @@ void DrawPanel(reshade::api::effect_runtime* runtime, bool window) {
 #else
   constexpr bool generation_off=false;
 #endif
+  // 2.1.0: the NVIDIA app's Dynamic frame generation holds back: nothing is off in the game.
+  const uint32_t app_target=mfgunlock::drsoverride::g_app_target.load(std::memory_order_relaxed);
+  const double game_fps=perfosd::internal::GameFps();
+  const bool app_dynamic_holds=enabled && provider_ready && !generation_off && !dynamic_applied && !mfg_confirmed && !mfg_live &&
+      mfgunlock::drsoverride::AppDynamicHolds(mfgunlock::drsoverride::g_app_mode.load(std::memory_order_relaxed),app_target,game_fps);
+  // 2.1.0: "Add frame generation" waits for the game's upscaler; the game has no frame generation of its own to turn on.
+  const bool waits_upscaler=mfgunlock::slhost::Current()==mfgunlock::slhost::State::kSwapChain;
   const char* player_state=runtime_error?T(Str::kCompatibilityIssue_19f4):!enabled?T(Str::kDisabledThisSession_cd7f):generation_off?T(Str::kFeedGenerationOff_v2):mfg_confirmed?T(Str::kGeneratingFrames_c5e5):
-      mfg_live?T(Str::kDriverReportsMfgActive_2db6):mfg_request_accepted?T(Str::kMultiplierRequested_fcfe):provider_ready?T(Str::kReadyEnableFgInThe_eb9f):T(Str::kWaitingForFrameGeneration_08ec);
+      mfg_live?T(Str::kDriverReportsMfgActive_2db6):mfg_request_accepted?T(Str::kMultiplierRequested_fcfe):waits_upscaler?T(Str::kHostWaitingDlss_h1d):app_dynamic_holds?T(Str::kDynamicMfgHasPausedGeneration_5b1e):provider_ready?T(Str::kReadyEnableFgInThe_eb9f):T(Str::kWaitingForFrameGeneration_08ec);
   // 1.8: DLSS-G's presentation, but Intel's model generates; the panel must say so.
   const bool xmx_selected=mfgunlock::liveswitch::XmxSelected(mfgunlock::xmx::generator::Enabled());  // 1.12.2 (item 3): live
   const auto xmx_report=xmx_selected?mfgunlock::xmx::generator::Snapshot():mfgunlock::xmx::generator::Report{};
@@ -2043,7 +2050,8 @@ void DrawPanel(reshade::api::effect_runtime* runtime, bool window) {
     static std::atomic_flag logged=ATOMIC_FLAG_INIT;
     if(!logged.test_and_set()) mfgunlock::xmx::Log(T(Str::kNotCalledWhileTheDriver_5b2d));
   }
-  const char* xmx_waiting=xmx_bypassed?T(Str::kNvidiaIsGenerating_0bf6):xmx_report.evaluating?T(Str::kWaitingForFrames_9c2f):T(Str::kPausedOrOffInThe_52c7);
+  const char* xmx_waiting=xmx_bypassed?T(Str::kNvidiaIsGenerating_0bf6):waits_upscaler?T(Str::kHostWaitingDlss_h1d):app_dynamic_holds?T(Str::kDynamicMfgHasPausedGeneration_5b1e):
+      xmx_report.evaluating?T(Str::kWaitingForFrames_9c2f):T(Str::kPausedOrOffInThe_52c7);
   const auto xmx_support_report=[&] {
     std::string report="MFG Unlock 2.0.0\nmethod=";
 #if defined(MFGUNLOCK_BUILD_LABEL)
@@ -2180,7 +2188,8 @@ void DrawPanel(reshade::api::effect_runtime* runtime, bool window) {
       mfgunlock::ui::SupportActions(xmx_support_report);
     }
     else if(xmx_running && !xmx_report.generating) {
-      if(!xmx_report.evaluating) mfgunlock::ui::Description(T(Str::kDlssGIsNotCalling_e7af));
+      if(waits_upscaler || app_dynamic_holds) {}  // said above, or right below
+      else if(!xmx_report.evaluating) mfgunlock::ui::Description(T(Str::kDlssGIsNotCalling_e7af));
       else if(xmx_report.idle!=mfgunlock::xmx::policy::Idle::None) mfgunlock::ui::Description((std::string(T(Str::kNotGenerating_7848))+mfgunlock::xmx::policy::IdleText(xmx_report.idle)+".").c_str());
     }
     if(xmx_report.partiallyHooked) mfgunlock::ui::Notice(T(Str::kXmxCouldNotHookEvery_790f));
@@ -2189,6 +2198,11 @@ void DrawPanel(reshade::api::effect_runtime* runtime, bool window) {
       std::snprintf(line,sizeof(line),T(Str::kXmxFramesLimit_u36),static_cast<unsigned>(xmx_report.framesLimit));
       mfgunlock::ui::Notice(line);
     }
+  }
+  if(app_dynamic_holds && !(xmx_selected && xmx_report.generating)) {
+    char line[768];
+    std::snprintf(line,sizeof(line),T(Str::kAppDynamicHolds_v3),app_target,game_fps);
+    mfgunlock::ui::Notice(line);
   }
   // 1.9.0: RTX 20/30 with XMX or with NVIDIA's own generator.
   if(mfgunlock::xmx::preada::Admitted()) {

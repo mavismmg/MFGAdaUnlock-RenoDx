@@ -14,6 +14,10 @@ int main() {try {
   a.firstInputFailure=Failure::MarkerSdk;Require(Blocker(a)==Failure::MarkerSdk,"SDK rejection confused with absent markers");
   a.depth=false;Require(Blocker(a)==Failure::MissingDepth,"missing depth hidden by downstream latency");
   a.deviceLost=true;a.requested=false;Require(Blocker(a)==Failure::DeviceLost,"device fault hidden by disabled FG");
+  // 2.1.0: Red Dead Redemption 2 without an upscaler was told that it had paused frame generation.
+  a.deviceLost=false;Require(Blocker(a)==Failure::GameDisabled,"the game's own pause misreported");
+  a.awaitsUpscaler=true;Require(Blocker(a)==Failure::NoUpscaler,"a missing upscaler reported as the game's pause");
+  a.requested=true;Require(Blocker(a)!=Failure::NoUpscaler,"an upscaler that ran still awaited");a.requested=false;
   a.deviceLost=false;a.output=false;Require(Blocker(a)==Failure::NoOutput,"absent output unclassified");
   Require(CurrentLease(7,7,false),"current session rejected");
   Require(!CurrentLease(7,8,false) && !CurrentLease(7,7,true),"input from an old output/resize admitted");

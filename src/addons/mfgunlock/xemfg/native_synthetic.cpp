@@ -48,6 +48,7 @@ void End(const Output* o) {
   owned.reset(); ownedOutput=nullptr; ownerName=nullptr; active=false;
 }
 bool Driving(const char* adapter) noexcept { return active.load() && Owner()==adapter; }
+bool Awaiting(const char* adapter) noexcept { return !active.load() && Owner()==adapter; }
 const char* Owner() noexcept {
   const auto* o=ownedOutput.load();
   return o && Active().get()==o?ownerName.load():nullptr;

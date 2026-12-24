@@ -1356,3 +1356,4 @@
 /* kFeedSpatial_u49 */ "The game enlarges its own picture (FSR 1 or a render scale below 100%), so DLSS cannot run. Turn that off in the game to use DLAA.",
 /* kFeedGenerationDesc_v1 */ "Off: only DLSS or DLAA runs, and no frames are generated. Applies while playing.",
 /* kFeedGenerationOff_v2 */ "Frame generation is off in this game.",
+/* kAppDynamicHolds_v3 */ "The NVIDIA app has Dynamic frame generation on for this game, with a target of %u FPS. The game runs at %.0f FPS and 2x would pass the target, so NVIDIA generates only when the frame rate drops. Raise the target or choose a fixed multiplier in the NVIDIA app.",

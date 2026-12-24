@@ -696,7 +696,7 @@ struct Core
     ConstantsPending pending[kConstantsInFlight];
     // MFG Unlock 2.0.0: what reads a depth without moving it to another state (RecordReadLocked).
     ComPtr<ID3D12RootSignature> readRoot;
-    ComPtr<ID3D12PipelineState> readPipeline;
+    ComPtr<ID3D12PipelineState> readPipeline, readColors;
     ComPtr<ID3D12DescriptorHeap> readHeap;
     uint32_t readNext = 0;
     bool readFailed = false;
@@ -6213,14 +6213,28 @@ bool EarlierSegment(const Tracked& target) noexcept
     return target.kept.object && target.kept.draws && (target.discarded || target.kept.draws > target.tail);
 }
 
+// The formats of motion vectors a shader copies value for value (dxbc::ColorsCS): not the integer ones.
+bool ReadsAsColor(DXGI_FORMAT format) noexcept
+{
+    switch (format) {
+    case DXGI_FORMAT_R16G16_FLOAT: case DXGI_FORMAT_R16G16_UNORM: case DXGI_FORMAT_R16G16_SNORM: case DXGI_FORMAT_R32G32_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT: case DXGI_FORMAT_R16G16B16A16_UNORM: case DXGI_FORMAT_R16G16B16A16_SNORM:
+    case DXGI_FORMAT_R8G8_UNORM: case DXGI_FORMAT_R8G8_SNORM: return true;
+    default: return false;
+    }
+}
+
 // MFG Unlock 2.0.0: whether a compute shader may read the depth in the state it is in. The copy below moves it to another
 // state, which has to come after every read of it. RE Engine reads its depth on a compute queue, and the fences between
 // its queues tell nothing (Resident Evil 4): the copy was refused in every frame. A read beside other reads needs no order.
+// 2.1.0: its motion vectors too, which it reads on that queue as well: they were found and refused in every frame, so
+// the camera's stood in for them and moving objects ghosted.
 bool ReadableNow(const Tracked& target) noexcept
 {
     const Shape& shape = target.view.shape;
-    if (target.view.kind != Kind::eDepth || shape.samples != 1 || shape.layers != 1 || (shape.flags & uint32_t(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))) return false;
-    if (shape.format != live_policy::DepthCopyFormat(shape.format)) return false;   // a typed depth has no such view
+    if (shape.samples != 1 || shape.layers != 1 || (shape.flags & uint32_t(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE))) return false;
+    if (target.view.kind != Kind::eDepth) { if (!ReadsAsColor(target.view.viewFormat)) return false; }
+    else if (shape.format != live_policy::DepthCopyFormat(shape.format)) return false;   // a typed depth has no such view
     if (!target.enhanced) return target.stateKnown && (UINT(target.state) & UINT(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
     if (!target.layoutKnown) return false;
     switch (target.layout.after) {
@@ -6283,65 +6297,73 @@ void NoteOrderLocked(Core& core, Kind kind, const Tracked& target)
 
 constexpr uint32_t kReadViews = 64;   // pairs: two depths a frame, far more frames than are ever in flight
 
-bool EnsureReaderLocked(Core& core) noexcept
+bool EnsureReaderLocked(Core& core, Kind kind) noexcept
 try
 {
+    const bool depth = kind == Kind::eDepth;
+    ComPtr<ID3D12PipelineState>& reader = depth ? core.readPipeline : core.readColors;
     if (core.readFailed) return false;
-    if (core.readRoot && core.readPipeline && core.readHeap) return true;
+    if (core.readRoot && reader && core.readHeap) return true;
     const auto fail = [&](const char* step, HRESULT hr) {
         core.readFailed = true;
-        LogLine(L"a depth cannot be read in place: %hs 0x%08X", step, unsigned(hr));
+        LogLine(L"a target cannot be read in place: %hs 0x%08X", step, unsigned(hr));
         return false;
     };
     using SerializeFn = HRESULT(WINAPI*)(const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION, ID3DBlob**, ID3DBlob**);
-    const HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
-    const auto serialize = d3d12 ? reinterpret_cast<SerializeFn>(GetProcAddress(d3d12, "D3D12SerializeRootSignature")) : nullptr;
-    if (!serialize) return fail("root_serializer_unavailable", E_NOINTERFACE);
-    const D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 1}};
-    D3D12_ROOT_PARAMETER parameters[2]{};
-    parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    parameters[0].Constants.Num32BitValues = 4;
-    parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-    parameters[1].DescriptorTable = {2, ranges};
-    D3D12_ROOT_SIGNATURE_DESC rootDesc{};
-    rootDesc.NumParameters = 2;
-    rootDesc.pParameters = parameters;
-    ComPtr<ID3DBlob> blob;
-    HRESULT hr = serialize(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr);
-    if (FAILED(hr) || !blob) return fail("root_signature", hr);
-    hr = core.device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(core.readRoot.ReleaseAndGetAddressOf()));
-    if (FAILED(hr)) return fail("root_signature_object", hr);
+    HRESULT hr = S_OK;
+    if (!core.readRoot) {
+        const HMODULE d3d12 = GetModuleHandleW(L"d3d12.dll");
+        const auto serialize = d3d12 ? reinterpret_cast<SerializeFn>(GetProcAddress(d3d12, "D3D12SerializeRootSignature")) : nullptr;
+        if (!serialize) return fail("root_serializer_unavailable", E_NOINTERFACE);
+        const D3D12_DESCRIPTOR_RANGE ranges[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 1}};
+        D3D12_ROOT_PARAMETER parameters[2]{};
+        parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        parameters[0].Constants.Num32BitValues = 4;
+        parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        parameters[1].DescriptorTable = {2, ranges};
+        D3D12_ROOT_SIGNATURE_DESC rootDesc{};
+        rootDesc.NumParameters = 2;
+        rootDesc.pParameters = parameters;
+        ComPtr<ID3DBlob> blob;
+        hr = serialize(&rootDesc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr);
+        if (FAILED(hr) || !blob) return fail("root_signature", hr);
+        hr = core.device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(core.readRoot.ReleaseAndGetAddressOf()));
+        if (FAILED(hr)) return fail("root_signature_object", hr);
+    }
     D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline{};
     pipeline.pRootSignature = core.readRoot.Get();
-    pipeline.CS = dxbc::DepthCS;
-    hr = core.device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(core.readPipeline.ReleaseAndGetAddressOf()));
+    pipeline.CS = depth ? dxbc::DepthCS : dxbc::ColorsCS;
+    hr = core.device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(reader.ReleaseAndGetAddressOf()));
     if (FAILED(hr)) return fail("pipeline", hr);
-    D3D12_DESCRIPTOR_HEAP_DESC heap{};
-    heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    heap.NumDescriptors = kReadViews * 2;
-    heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-    hr = core.device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(core.readHeap.ReleaseAndGetAddressOf()));
-    if (FAILED(hr)) return fail("heap", hr);
-    LogLine(L"depth: read by a shader in the state the game left it in, since another queue of the game's may still be reading it");
+    if (!core.readHeap) {
+        D3D12_DESCRIPTOR_HEAP_DESC heap{};
+        heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        heap.NumDescriptors = kReadViews * 2;
+        heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        hr = core.device->CreateDescriptorHeap(&heap, IID_PPV_ARGS(core.readHeap.ReleaseAndGetAddressOf()));
+        if (FAILED(hr)) return fail("heap", hr);
+    }
+    LogLine(L"%hs: read by a shader in the state the game left it in, since another queue of the game's may still be reading it", depth ? "depth" : "motion vectors");
     return true;
 }
 catch (...) { core.readFailed = true; return false; }
 
-// The depth plane of `from` into `to` (R32), with no barrier on the game's texture.
+// The depth plane of `from` into `to` (R32), or its motion vectors into their own format, with no barrier on the game's texture.
 void RecordReadLocked(Core& core, ID3D12GraphicsCommandList* list, const Tracked& target, ID3D12Resource* from, ID3D12Resource* to, uint32_t width, uint32_t height) noexcept
 {
     const UINT step = core.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
     const uint32_t pair = core.readNext++ % kReadViews * 2;
     const SIZE_T cpu = core.readHeap->GetCPUDescriptorHandleForHeapStart().ptr + SIZE_T(pair) * step;
+    const bool depth = target.view.kind == Kind::eDepth;
     D3D12_SHADER_RESOURCE_VIEW_DESC source{};
-    source.Format = live_policy::DepthReadFormat(target.view.shape.format);
+    source.Format = depth ? live_policy::DepthReadFormat(target.view.shape.format) : target.view.viewFormat;
     source.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     source.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     source.Texture2D.MostDetailedMip = target.view.mip;
     source.Texture2D.MipLevels = 1;
     core.device->CreateShaderResourceView(from, &source, {cpu});
     D3D12_UNORDERED_ACCESS_VIEW_DESC written{};
-    written.Format = DXGI_FORMAT_R32_FLOAT;
+    written.Format = depth ? DXGI_FORMAT_R32_FLOAT : target.view.viewFormat;
     written.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     core.device->CreateUnorderedAccessView(to, nullptr, &written, {cpu + step});
     auto barrier = Transition(to, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -6349,7 +6371,7 @@ void RecordReadLocked(Core& core, ID3D12GraphicsCommandList* list, const Tracked
     ID3D12DescriptorHeap* const heaps[] = {core.readHeap.Get()};
     list->SetDescriptorHeaps(1, heaps);
     list->SetComputeRootSignature(core.readRoot.Get());
-    list->SetPipelineState(core.readPipeline.Get());
+    list->SetPipelineState(depth ? core.readPipeline.Get() : core.readColors.Get());
     const UINT region[4] = {};
     list->SetComputeRoot32BitConstants(0, 4, region, 0);
     list->SetComputeRootDescriptorTable(1, {core.readHeap->GetGPUDescriptorHandleForHeapStart().ptr + UINT64(pair) * step});
@@ -6370,7 +6392,7 @@ bool CopyPickLocked(Core& core, Pick& pick, Kind kind, ID3D12GraphicsCommandList
     const Tracked* const target = FindTrackedLocked(core, pick.key);
     bool read = false;
     pick.why = target ? CopyRefusal(core, pick, *target, listDevice, read) : Skip::eIdle;
-    if (pick.why == Skip::eNone && read && !EnsureReaderLocked(core)) pick.why = Skip::eQueueOrder;
+    if (pick.why == Skip::eNone && read && !EnsureReaderLocked(core, kind)) pick.why = Skip::eQueueOrder;
     D3D12_RESOURCE_DESC source{};
     if (pick.why == Skip::eNone && (!SafeDescribe(pick.held.Get(), source) || !(ShapeOf(source) == target->view.shape))) pick.why = Skip::eChanged;
     if (pick.why != Skip::eNone)
@@ -6397,7 +6419,7 @@ bool CopyPickLocked(Core& core, Pick& pick, Kind kind, ID3D12GraphicsCommandList
     shape.width = target->view.Width();
     shape.height = target->view.Height();
     const UINT sub = kept ? 0 : target->view.Sub();
-    const DXGI_FORMAT format = read ? DXGI_FORMAT_R32_TYPELESS
+    const DXGI_FORMAT format = read && kind == Kind::eDepth ? DXGI_FORMAT_R32_TYPELESS
         : kind == Kind::eDepth ? live_policy::DepthCopyFormat(shape.format) : target->view.viewFormat;
     if (!pick.copy || pick.read != read || !(pick.copyOf == shape) || pick.copyFormat != format)
     {
@@ -7271,6 +7293,7 @@ void DetachHeld()
         };
         drop(core.readRoot);
         drop(core.readPipeline);
+        drop(core.readColors);
         drop(core.readHeap);
         core.readFailed = false;
         core.fence.Reset();

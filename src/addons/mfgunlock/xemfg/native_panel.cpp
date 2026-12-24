@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 #include "native_internal.hpp"
+#include "native_synthetic.hpp"
 #include "backend_api.hpp"
 #include "dependency_manager.hpp"
 #include "native_ngx.hpp"
@@ -42,7 +43,8 @@ void Draw() {
   auto& s=State(); const auto status=Snapshot();
   const bool unavailable=ModelStartupFailed();
   const bool generating=status.enabled && status.sdkResult>=0 && status.submitted>1;
-  const bool paused=status.output && s.nativeOff && !s.requested;
+  const bool awaitsUpscaler=status.output && !s.requested && synthetic::Awaiting(synthetic::kDlssSr); // 2.1.0
+  const bool paused=status.output && s.nativeOff && !s.requested && !awaitsUpscaler;
   const auto multiplier=std::to_string(s.multiplier.load())+"x";
   // 1.8: what is actually generating. The status locks are only tried, so a busy
   // frame keeps the last answer instead of making the label flicker.
@@ -82,7 +84,7 @@ void Draw() {
   } else
 #endif
   ui::Hero(multiplier.c_str(),generator,"DX12",generating?T(Str::kGeneratingFrames_c5e5):
-      unavailable?T(Str::kXemfgUnavailable_77cc):paused?T(Str::kGameHasPausedFrameGeneration_126c):status.output?T(Str::kWaitingForCompatibleFrameInputs_4ad3):T(Str::kWaitingForTheGame_18de),generating,externalPage>0);
+      unavailable?T(Str::kXemfgUnavailable_77cc):awaitsUpscaler?T(Str::kHostWaitingDlss_h1d):paused?T(Str::kGameHasPausedFrameGeneration_126c):status.output?T(Str::kWaitingForCompatibleFrameInputs_4ad3):T(Str::kWaitingForTheGame_18de),generating,externalPage>0);
   const auto ref=reframework::Snapshot();
   if(ref.knownMonitorIssue) ui::Notice(T(Str::kThisReframeworkBuildHasAn_cf1b));
   const auto report=[] { return CompatibilityReport()+"\n"+mfgunlock::system::Report(); };

@@ -1358,3 +1358,4 @@
 /* kFeedSpatial_u49 */ "O jogo amplia a própria imagem (FSR 1 ou escala de renderização abaixo de 100%), então o DLSS não pode rodar. Desligue isso no jogo para usar DLAA.",
 /* kFeedGenerationDesc_v1 */ "Desligado: só o DLSS ou o DLAA roda, sem gerar quadros. Vale durante o jogo.",
 /* kFeedGenerationOff_v2 */ "A geração de quadros está desligada neste jogo.",
+/* kAppDynamicHolds_v3 */ "O aplicativo da NVIDIA está com a geração de quadros dinâmica ligada para este jogo, com alvo de %u FPS. O jogo roda a %.0f FPS e 2x passaria do alvo, então a NVIDIA só gera quando o FPS cai. Aumente o alvo ou escolha um multiplicador fixo no aplicativo da NVIDIA.",

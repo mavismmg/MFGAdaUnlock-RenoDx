@@ -1358,3 +1358,4 @@
 /* kFeedSpatial_u49 */ "游戏自行放大画面（FSR 1 或低于 100% 的渲染比例），因此 DLSS 无法运行。请在游戏中将其关闭以使用 DLAA。",
 /* kFeedGenerationDesc_v1 */ "关闭：仅运行 DLSS 或 DLAA，不生成帧。游戏中即时生效。",
 /* kFeedGenerationOff_v2 */ "此游戏中的帧生成已关闭。",
+/* kAppDynamicHolds_v3 */ "NVIDIA App 已为此游戏开启动态帧生成，目标为 %u FPS。游戏当前为 %.0f FPS，2x 会超过目标，因此 NVIDIA 只在帧率下降时生成帧。请在 NVIDIA App 中提高目标或选择固定倍率。",

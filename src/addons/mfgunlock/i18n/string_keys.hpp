@@ -1365,6 +1365,7 @@ enum class Str : unsigned {
   kFeedSpatial_u49,
   kFeedGenerationDesc_v1,
   kFeedGenerationOff_v2,
+  kAppDynamicHolds_v3,
   kCount
 };
 }  // namespace mfgunlock::i18n

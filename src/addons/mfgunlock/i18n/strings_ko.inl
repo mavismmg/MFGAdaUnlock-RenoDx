@@ -1358,3 +1358,4 @@
 /* kFeedSpatial_u49 */ "게임이 화면을 직접 확대하고 있어(FSR 1 또는 100% 미만의 렌더링 배율) DLSS를 실행할 수 없습니다. DLAA를 사용하려면 게임에서 끄세요.",
 /* kFeedGenerationDesc_v1 */ "끔: DLSS 또는 DLAA만 실행되고 프레임은 생성되지 않습니다. 플레이 중에 적용됩니다.",
 /* kFeedGenerationOff_v2 */ "이 게임에서 프레임 생성이 꺼져 있습니다.",
+/* kAppDynamicHolds_v3 */ "NVIDIA 앱에서 이 게임의 다이내믹 프레임 생성이 켜져 있으며 목표는 %u FPS입니다. 게임이 %.0f FPS로 실행 중이고 2x는 목표를 넘기 때문에 NVIDIA는 프레임 속도가 떨어질 때만 생성합니다. NVIDIA 앱에서 목표를 높이거나 고정 배율을 선택하세요.",
