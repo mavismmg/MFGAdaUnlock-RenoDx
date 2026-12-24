@@ -63,6 +63,8 @@ necessarily been tested with the other.
 | Kingdom Come: Deliverance II | Working — DLSS-G added by MFG Unlock (1.10.0, **Add frame generation**; the game has DLSS Super Resolution only) |
 | Resident Evil 2 Remake | Working — DX12, Dynamic MFG included; DLSS-G and DLAA added by MFG Unlock (2.0.0, experimental, **Add frame generation**), without REFramework |
 | Rise of the Tomb Raider | Working — DX11, with the game's DLSS on or off; DLSS-G added by MFG Unlock (2.0.0, experimental, **Add frame generation**) |
+| Tomb Raider (2013) | Working — 32-bit, with DXVK; DLSS-G 2x and DLAA (2.1.0, experimental, [32-bit games](32-bit-games.md)) |
+| Grand Theft Auto IV: The Complete Edition | Working — 32-bit, with DXVK; DLSS-G 2x and DLAA (2.1.0, experimental, [32-bit games](32-bit-games.md)) |
 | Red Dead Redemption 2 | Working — DX12 and Vulkan; DLSS-G added by MFG Unlock (1.10.0, **Add frame generation**; the game has DLSS Super Resolution only) |
 | Uncharted: Legacy of Thieves Collection | Working — DLSS-G added by MFG Unlock (1.10.0, **Add frame generation**; the game has DLSS Super Resolution only) |
 | Shadow of the Tomb Raider | Working — DLSS-G added by MFG Unlock (1.10.0, **Add frame generation**; the game has DLSS Super Resolution only) |

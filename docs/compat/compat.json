@@ -1974,6 +1974,30 @@
    "notes": "Add frame generation, 2x and Dynamic MFG up to 3x; DLAA; without REFramework",
    "source": "MFG Unlock 2.0.0 test builds, maintainer test",
    "date": "2026-12-23"
+  },
+  {
+   "game": "Tomb Raider (2013)",
+   "backend": "DLSS-G",
+   "api": "DX11 (DXVK)",
+   "gpu": "RTX 4070 SUPER",
+   "streamline": "2.14.16",
+   "provider": "",
+   "result": "Working",
+   "notes": "32-bit, with DXVK and MFGUnlock-Helper64; 2x and DLAA; panel and overlay",
+   "source": "MFG Unlock 2.1.0 test builds, maintainer test",
+   "date": "2026-12-24"
+  },
+  {
+   "game": "Grand Theft Auto IV: The Complete Edition",
+   "backend": "DLSS-G",
+   "api": "DX9 (DXVK)",
+   "gpu": "RTX 4070 SUPER",
+   "streamline": "2.14.16",
+   "provider": "",
+   "result": "Working",
+   "notes": "32-bit, with DXVK and MFGUnlock-Helper64; 2x and DLAA; panel and overlay",
+   "source": "MFG Unlock 2.1.0 test builds, maintainer test",
+   "date": "2026-12-24"
   }
  ]
 }

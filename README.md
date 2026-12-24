@@ -18,6 +18,18 @@
 >   `dxgi.dll` (or `winmm.dll`, `dinput8.dll`, `version.dll`). It has ReShade's core and MFG Unlock inside.
 
 > [!NOTE]
+> ### New in 2.1.0
+>
+> - **Frame generation and DLAA in 32-bit DirectX 9 and DirectX 11 games** (experimental), with DXVK and a separate
+>   download, `mfgunlock-32bit.zip`. Tested in Tomb Raider (2013) and Grand Theft Auto IV. See
+>   [32-bit games](docs/32-bit-games.md).
+> - **DLSS or DLAA without frame generation** in games without DLSS.
+> - **Fixes:** frame generation lost for the rest of the session, freezes after a resolution change, DLSS 5 crashing as
+>   the game starts, and motion vectors that could not be read in some Direct3D 12 games.
+>
+> See the [2.1.0 release notes](docs/releases/2.1.0.md).
+
+> [!NOTE]
 > ### New in 2.0.0
 >
 > - **Frame generation and DLSS in games without DLSS** (experimental, off by default): 64-bit Direct3D 11, Direct3D 12

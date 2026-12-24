@@ -4,7 +4,7 @@
 One row per report. The same game can appear more than once: per backend, per GPU, per runtime version.
 A row from the README before 1.10.0 was tested on an RTX 40 unless its notes say otherwise.
 
-163 reports; 133 working, 2 partially, 9 not working.
+165 reports; 135 working, 2 partially, 9 not working.
 
 | Game | Backend | API | GPU | Streamline | Frame generation file | Result | Notes | Source | Date |
 |---|---|---|---|---|---|---|---|---|---|
@@ -67,6 +67,7 @@ A row from the README before 1.10.0 was tested on an RTX 40 unless its notes say
 | Gothic 1 Remake | DLSS-G | DX12 | RTX 40 |  |  | Working |  | README (before 1.10.0) |  |
 | Grand Theft Auto 5 Enhanced | XeMFG | DX12 | RTX 40 |  |  | Untested |  | README (before 1.10.0) |  |
 | Grand Theft Auto 5 Enhanced | XeMFG DLSS-G | DX12 | RTX 40 |  |  | Working |  | README (before 1.10.0) |  |
+| Grand Theft Auto IV: The Complete Edition | DLSS-G | DX9 (DXVK) | RTX 4070 SUPER | 2.14.16 |  | Working | 32-bit, with DXVK and MFGUnlock-Helper64; 2x and DLAA; panel and overlay | MFG Unlock 2.1.0 test builds, maintainer test | 2026-12-24 |
 | Hell Is Us | DLSS-G | DX12 | RTX 40 |  |  | Working |  | README (before 1.10.0) |  |
 | Hell is Us | XeMFG DLSS-G | DX12 | RTX 3060 Ti | 2.14.16+ |  | Working |  | Calledme_kev's RTX 3060 Ti list (Opti Discord), MFG Unlock 1.9.0 | 2026-11-10 |
 | Hi-Fi RUSH | DLSS-G | DX12 | RTX 5070 Ti | 2.14.16 | 310.9.16 | Untested | Add frame generation; 'Compatibility issue' with RenoDX DLSS and status 0x10 fixed in 1.11.0, awaiting confirmation | field report, MFG Unlock 1.11.0 test builds | 2026-11-21 |
@@ -165,6 +166,7 @@ A row from the README before 1.10.0 was tested on an RTX 40 unless its notes say
 | Titans of The Tide | XeMFG | DX12 | RTX 40 |  |  | Working |  | README (before 1.10.0) |  |
 | Titans of the Tide | XeMFG DLSS-G | DX12 | RTX 3060 Ti | 2.14.16+ |  | Working |  | Calledme_kev's RTX 3060 Ti list (Opti Discord), MFG Unlock 1.9.0 | 2026-11-10 |
 | Titans of The Tide | XeMFG DLSS-G | DX12 | RTX 40 |  |  | Untested | Maybe | README (before 1.10.0) |  |
+| Tomb Raider (2013) | DLSS-G | DX11 (DXVK) | RTX 4070 SUPER | 2.14.16 |  | Working | 32-bit, with DXVK and MFGUnlock-Helper64; 2x and DLAA; panel and overlay | MFG Unlock 2.1.0 test builds, maintainer test | 2026-12-24 |
 | Uncharted: Legacy of Thieves Collection | DLSS-G | DX12 |  |  |  | Working | Add frame generation (the game has DLSS Super Resolution only) | mavismmg, MFG Unlock 1.10.1 | 2026-11-17 |
 | Uncharted: Legacy of Thieves Collection | XeMFG | DX12 |  |  |  | Working | With the DLSS-SR input | mavismmg, MFG Unlock 1.10.1 | 2026-11-17 |
 | Uncharted: Legacy of Thieves Collection | XeMFG DLSS-G | DX12 |  |  |  | Working | Add frame generation (the game has DLSS Super Resolution only) | mavismmg, MFG Unlock 1.10.1 | 2026-11-17 |

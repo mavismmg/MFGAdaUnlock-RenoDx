@@ -729,7 +729,7 @@ inline void SystemCard(const char* sync,bool xmxSelected) {
   if(sync) Readout("##system_sync",T(Str::kSync_1bba),sync,nullptr,Accent);
   if(xmxSelected && scrgb) Notice(T(Str::kXmxHasNotBeenTested_6f96));
 }
-inline constexpr const char* kVersionLine="MFG Unlock | 2.0.0 by mavismmg also known as monet, ayase or woni";
+inline constexpr const char* kVersionLine="MFG Unlock | 2.1.0 by mavismmg also known as monet, ayase or woni";
 // Rests on the bottom of the panel when the page leaves room; otherwise follows the page.
 // 1.10.0 (plan 5.2/5.3): the panel's language. Saved in MFGAdaUnlock.ini under
 // [Panel] Language; auto follows ReShade's language, then Windows'.
@@ -859,7 +859,7 @@ inline void LanguageSelector() {
 #if defined(MFGUNLOCK_BUILD_LABEL)  // a tester build (xemfg/CMakeLists.txt)
 inline constexpr const char* kVersion=MFGUNLOCK_BUILD_LABEL;
 #else
-inline constexpr const char* kVersion="2.0.0";
+inline constexpr const char* kVersion="2.1.0";
 #endif
 inline constexpr const char* kAuthorLine="by mavismmg \xc2\xb7 monet \xc2\xb7 ayase \xc2\xb7 woni";
 inline void Footer(const char* /*note: one hint line now covers restarts*/=nullptr) {

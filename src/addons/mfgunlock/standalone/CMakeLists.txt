@@ -15,7 +15,7 @@ project(MFGUnlockStandalone LANGUAGES C CXX ASM_MASM)
 
 set(RENODX_SOURCE_DIR "" CACHE PATH "RenoDX checkout (its external/reshade is ReShade's source)")
 set(MFGUNLOCK_ADDON "" CACHE FILEPATH "The release renodx-mfgunlock.addon64 to embed")
-set(MFGUNLOCK_STANDALONE_VERSION "2.0.0" CACHE STRING "Version written into the core's version resource")
+set(MFGUNLOCK_STANDALONE_VERSION "2.1.0" CACHE STRING "Version written into the core's version resource")
 set(FXC_EXECUTABLE "" CACHE FILEPATH "fxc.exe from the Windows SDK")
 
 if(NOT EXISTS "${RENODX_SOURCE_DIR}/external/reshade/source/dll_main.cpp")
