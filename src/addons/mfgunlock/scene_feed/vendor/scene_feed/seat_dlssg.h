@@ -104,8 +104,9 @@ void ChainReleased() noexcept;
 void FirstSubmit() noexcept;
 // Before the present: the frame's token, common constants and tags, then render-submit end and present start.
 // `frame` null means no inputs this frame (DLSS-G is then held off). `list` is the feed's open list on the
-// presenting device, executed before the present.
-void BeforePresent(ID3D12GraphicsCommandList* list, const live::FeedFrame* frame) noexcept;
+// presenting device, executed before the present. `off`: the player turned generation off, so DLSS-G lets go of its
+// memory too.
+void BeforePresent(ID3D12GraphicsCommandList* list, const live::FeedFrame* frame, bool off = false) noexcept;
 // The feed's recording failed to close or could not be fenced. Invalidate any tags already sent on this token.
 void SubmissionFailed() noexcept;
 // After the present returned: present end, then the Reflex sleep and simulation start of the next frame.

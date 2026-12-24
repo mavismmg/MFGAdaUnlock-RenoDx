@@ -49,7 +49,9 @@ inline bool Draw(bool dlssg, bool hosted = false) {
     return true;
   }
   const bool seated = s.dlssg_seat || s.xemfg_seat;
-  if (seated && s.feeding) {
+  if (seated && s.feeding && s.generation_off) {
+    StatusChip(T(Str::kFeedGenerationOff_v2), Muted);
+  } else if (seated && s.feeding) {
     StatusChip(T(Str::kFeedActive_e1), Accent);
   } else if (seated) {
     StatusChip(T(Str::kFeedLooking_e2), Warning);
@@ -74,6 +76,13 @@ inline bool Draw(bool dlssg, bool hosted = false) {
     advanced::Changed() = changed;
   }
   if (!dlssg) return true;
+  // 2.1.0: off leaves DLSS or DLAA alone.
+  ImGui::PushID("feed_generation");
+  Setting("##toggle_row", T(Str::kFrameGeneration_83ac), T(Str::kFeedGenerationDesc_v1), [&] {
+    bool value = advanced::Current(advanced::kFeedGeneration) != L"0";
+    if (Toggle("##toggle", value)) advanced::Store(advanced::kFeedGeneration, value ? L"1" : L"0");
+  });
+  ImGui::PopID();
   const bool on = advanced::Current(advanced::kFeedDlss) != L"0";
   ImGui::PushID("feed_dlss");
   Setting("##toggle_row", T(Str::kFeedDlss_e15), T(Str::kFeedDlssDesc_e16), [&] {

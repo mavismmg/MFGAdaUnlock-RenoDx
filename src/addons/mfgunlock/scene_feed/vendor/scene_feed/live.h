@@ -32,6 +32,7 @@
 // Read again while the game runs (the menu writes them):
 //   Dlss=1               DLSS Super Resolution / DLAA on the finished frame (needs sl.dlss.dll and nvngx_dlss.dll in
 //                        the Streamline folder, and the DLSS-G seat)
+//   FrameGeneration=1    0: DLSS or DLAA alone, with DLSS-G off (the DLSS-G seat only)
 //   DlssMotion=proven    proven: only on vectors the audit proved | any: also on zero vectors (smears in motion)
 //   Jitter=1             sub-pixel viewport jitter while DLSS runs
 //   JitterFlipX=0, JitterFlipY=0   the jitter's sign as DLSS is told it, per axis (for telling a convention fault)
@@ -223,6 +224,7 @@ struct Status
     uint32_t dlssRenderWidth = 0, dlssRenderHeight = 0, dlssOutputWidth = 0, dlssOutputHeight = 0;
     uint64_t dlssFrames = 0;             // frames presented from its output
     bool dlssSwitch = true;              // [SceneFeed] Dlss as last read
+    bool frameGenerationSwitch = true;   // [SceneFeed] FrameGeneration as last read
     bool jitterSwitch = true;            // [SceneFeed] Jitter as last read
     bool jitter = false;                 // the frame's depth was drawn with an offset
     bool jitterGivenUp = false;          // frames kept arriving drawn with two offsets: DLSS runs without jitter

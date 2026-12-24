@@ -83,8 +83,11 @@ struct Settings
     bool optiUpscaleOnly = false; // explicit per-game request, read before swap chain creation
     bool trace = true;            // a status line in the log every few seconds (test builds)
     bool discovery = true;        // discovery.1: the game card and the SceneFeed report in the log (discovery.h)
-    // DLSS Super Resolution / DLAA on the finished frame. These four are read again while the game runs.
+    // DLSS Super Resolution / DLAA on the finished frame. These are read again while the game runs.
     bool dlss = true;             // run it where the seat's Streamline carries it
+    // MFG Unlock 2.1.0: DLSS-G generates ([SceneFeed] FrameGeneration); false: DLSS or DLAA alone, on the DLSS-G seat
+    // only (nothing else runs on XeMFG's). Read again while the game runs.
+    bool frameGeneration = true;
     bool dlssAnyMotion = false;   // also on zero vectors (DlssMotion=any): smears in motion, for telling faults apart
     // On the picture camera's vectors (DlssMotionFor) in a game that draws none DLSS could use ([SceneFeed]
     // DlssCameraMotion; on, 0 to tell it apart).

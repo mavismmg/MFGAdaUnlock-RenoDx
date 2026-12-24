@@ -16,7 +16,8 @@ inline LONG CALLBACK Crashed(EXCEPTION_POINTERS* info) {
   void* stack[24]{};
   const USHORT count = RtlCaptureStackBackTrace(0, 24, stack, nullptr);
   char text[4096];
-  int used = std::snprintf(text, sizeof(text), "app: access violation at %p:", info->ExceptionRecord->ExceptionAddress);
+  int used = std::snprintf(text, sizeof(text), "app: access violation at %p, touching %p:", info->ExceptionRecord->ExceptionAddress,
+                           reinterpret_cast<void*>(info->ExceptionRecord->ExceptionInformation[1]));
   for (USHORT i = 0; i < count && used < 3800; ++i) {
     HMODULE module = nullptr;
     char name[MAX_PATH] = "?";

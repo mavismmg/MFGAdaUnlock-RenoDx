@@ -128,6 +128,8 @@ DLSS, with NVIDIA's generator and XeMFG DLSS-G only (XeMFG CUDA adds frame gener
   A Direct3D 12 game in full screen at a lower resolution is upscaled to the screen's.
 - FSR 1 enlarges the finished picture and takes no depth or motion, so DLSS cannot take its place: frame generation runs,
   DLSS stays off and the panel says why. Turn FSR 1 off in the game to use DLAA.
+- **Only DLSS or DLAA, without generated frames** (2.1.0): keep **Add frame generation** on and turn off **Frame generation**
+  below it. It applies while playing.
 - **DLSS in this game** turns it off while playing. Without `sl.dlss.dll` and
   `nvngx_dlss.dll` in the folder, frame generation runs and DLSS does not.
 

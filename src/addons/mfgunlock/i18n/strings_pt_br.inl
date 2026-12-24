@@ -1356,3 +1356,5 @@
 /* kDiagMfg_u47 */ "Leituras da geração de quadros",
 /* kDiagPatches_u48 */ "Correções aplicadas",
 /* kFeedSpatial_u49 */ "O jogo amplia a própria imagem (FSR 1 ou escala de renderização abaixo de 100%), então o DLSS não pode rodar. Desligue isso no jogo para usar DLAA.",
+/* kFeedGenerationDesc_v1 */ "Desligado: só o DLSS ou o DLAA roda, sem gerar quadros. Vale durante o jogo.",
+/* kFeedGenerationOff_v2 */ "A geração de quadros está desligada neste jogo.",

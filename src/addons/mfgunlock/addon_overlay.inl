@@ -2021,7 +2021,12 @@ void DrawPanel(reshade::api::effect_runtime* runtime, bool window) {
   const bool dynamic_applied=mfgunlock::framecount::g_dynamic_applied.load();
   const std::string multiplier_text=dynamic_applied?DynamicMultiplierText(driver_multiplier,dynamic_max_generated):
       effective_seen?std::to_string(effective_multiplier)+"x":game_request_seen?std::to_string(game_multiplier)+"x":T(Str::kWaiting_0e48);
-  const char* player_state=runtime_error?T(Str::kCompatibilityIssue_19f4):!enabled?T(Str::kDisabledThisSession_cd7f):mfg_confirmed?T(Str::kGeneratingFrames_c5e5):
+#if defined(MFGUNLOCK_NATIVE_XEMFG)
+  const bool generation_off=mfgunlock::ui::feed::Current().generation_off;  // 2.1.0: the player's switch
+#else
+  constexpr bool generation_off=false;
+#endif
+  const char* player_state=runtime_error?T(Str::kCompatibilityIssue_19f4):!enabled?T(Str::kDisabledThisSession_cd7f):generation_off?T(Str::kFeedGenerationOff_v2):mfg_confirmed?T(Str::kGeneratingFrames_c5e5):
       mfg_live?T(Str::kDriverReportsMfgActive_2db6):mfg_request_accepted?T(Str::kMultiplierRequested_fcfe):provider_ready?T(Str::kReadyEnableFgInThe_eb9f):T(Str::kWaitingForFrameGeneration_08ec);
   // 1.8: DLSS-G's presentation, but Intel's model generates; the panel must say so.
   const bool xmx_selected=mfgunlock::liveswitch::XmxSelected(mfgunlock::xmx::generator::Enabled());  // 1.12.2 (item 3): live

@@ -1356,3 +1356,5 @@
 /* kDiagMfg_u47 */ "프레임 생성 측정값",
 /* kDiagPatches_u48 */ "적용된 패치",
 /* kFeedSpatial_u49 */ "게임이 화면을 직접 확대하고 있어(FSR 1 또는 100% 미만의 렌더링 배율) DLSS를 실행할 수 없습니다. DLAA를 사용하려면 게임에서 끄세요.",
+/* kFeedGenerationDesc_v1 */ "끔: DLSS 또는 DLAA만 실행되고 프레임은 생성되지 않습니다. 플레이 중에 적용됩니다.",
+/* kFeedGenerationOff_v2 */ "이 게임에서 프레임 생성이 꺼져 있습니다.",

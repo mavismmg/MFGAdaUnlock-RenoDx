@@ -159,6 +159,7 @@ live_policy::Settings ReadSettings() noexcept
         text(L"DlssMotion", value, DWORD(std::size(value)));
         if (value[0]) settings.dlssAnyMotion = !_wcsicmp(value, L"any");
         settings.dlssCameraMotion = flag(L"DlssCameraMotion", settings.dlssCameraMotion);
+        settings.frameGeneration = flag(L"FrameGeneration", settings.frameGeneration);
         text(L"Generator", value, DWORD(std::size(value)));
         if (value[0]) settings.generator = live_policy::ParseGenerator(value);
         text(L"Motion", value, DWORD(std::size(value)));
@@ -1797,6 +1798,9 @@ void RefreshSwitchesLocked(Feed& feed) noexcept
         feed.switchesRead = true;
         const live_policy::Settings read = ReadSettings();
         live_policy::Settings& held = feed.switches;
+        if (read.frameGeneration != held.frameGeneration)
+            Log(L"switches read again (frame generation): frame_generation=%d", read.frameGeneration);
+        held.frameGeneration = read.frameGeneration;
         if (read.dlss == held.dlss && read.dlssAnyMotion == held.dlssAnyMotion && read.dlssCameraMotion == held.dlssCameraMotion
             && read.jitter == held.jitter
             && read.jitterFlipX == held.jitterFlipX && read.jitterFlipY == held.jitterFlipY && read.flip == held.flip
@@ -3970,7 +3974,8 @@ void RunFrameLocked(Feed& feed, OptiIo* opti = nullptr) noexcept
         }
         PlanJitterLocked(feed, early ? &prepared.dlss : nullptr);
         // The scene event's evaluation tagged the frame already; nothing has to be recorded for the present.
-        if (feed.seat == Seat::eDlssg) seat_dlssg::BeforePresent(nullptr, early && prepared.dlss.evaluated ? &prepared.frame : nullptr);
+        if (feed.seat == Seat::eDlssg) seat_dlssg::BeforePresent(nullptr,
+            early && prepared.dlss.evaluated && feed.switches.frameGeneration ? &prepared.frame : nullptr, !feed.switches.frameGeneration);
         // The scene event composed and submitted this frame already; without it OptiScaler hears nothing this present.
         if (feed.seat == Seat::eOptiScaler && opti)
             opti->given = early && !prepared.holdOptiDepth
@@ -4073,14 +4078,16 @@ void RunFrameLocked(Feed& feed, OptiIo* opti = nullptr) noexcept
     }
     // layerview.1: the depth and vectors the generator gets, drawn over the frame when the menu asks for it.
     if (!feed.ngx) LayerViewLocked(feed, color.Get(), frame, composed);
-    const bool generate = composed && decision.generate && (!taken || fg.enabled);
+    // MFG Unlock 2.1.0: and the menu's switch, for DLSS or DLAA alone.
+    const bool generationOff = feed.seat == Seat::eDlssg && !feed.switches.frameGeneration;
+    const bool generate = composed && decision.generate && (!taken || fg.enabled) && !generationOff;
     frame.reset = frame.reset || feed.resetGenerator;
     bool tagged = false;
 #if MFG_UNLOCK_XESS
     uint64_t sceneSubmission = 0;
 #endif
     if (feed.seat == Seat::eDlssg) {
-        seat_dlssg::BeforePresent(feed.list.Get(), generate ? &frame : nullptr);
+        seat_dlssg::BeforePresent(feed.list.Get(), generate ? &frame : nullptr, generationOff);
         tagged = generate;
     }
     else if (feed.seat == Seat::eOptiScaler && opti) {
@@ -4148,6 +4155,7 @@ void RunFrameLocked(Feed& feed, OptiIo* opti = nullptr) noexcept
     status.dlssOutputHeight = dlss.outputHeight;
     status.dlssFrames = feed.dlssFrames;
     status.dlssSwitch = feed.switches.dlss;
+    status.frameGenerationSwitch = feed.switches.frameGeneration;
     status.jitterSwitch = feed.switches.jitter;
     status.gameSpeedFps = feed.bridged && !feed.vulkan ? creation_screen::SpeedFps() : 0;
     status.gameSpeedSwitch = feed.switches.gameSpeed;

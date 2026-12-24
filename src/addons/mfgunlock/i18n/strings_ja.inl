@@ -1356,3 +1356,5 @@
 /* kDiagMfg_u47 */ "フレーム生成の計測値",
 /* kDiagPatches_u48 */ "適用されたパッチ",
 /* kFeedSpatial_u49 */ "ゲームが自分で映像を拡大しているため (FSR 1、または 100% 未満のレンダースケール)、DLSS は動作できません。DLAA を使うには、ゲーム側でオフにしてください。",
+/* kFeedGenerationDesc_v1 */ "オフ: DLSS または DLAA だけが動き、フレームは生成されません。プレイ中に適用されます。",
+/* kFeedGenerationOff_v2 */ "このゲームではフレーム生成がオフです。",

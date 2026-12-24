@@ -1354,3 +1354,5 @@
 /* kDiagMfg_u47 */ "Frame generation readings",
 /* kDiagPatches_u48 */ "Patches applied",
 /* kFeedSpatial_u49 */ "The game enlarges its own picture (FSR 1 or a render scale below 100%), so DLSS cannot run. Turn that off in the game to use DLAA.",
+/* kFeedGenerationDesc_v1 */ "Off: only DLSS or DLAA runs, and no frames are generated. Applies while playing.",
+/* kFeedGenerationOff_v2 */ "Frame generation is off in this game.",

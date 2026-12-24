@@ -229,7 +229,8 @@ Status Read() noexcept {
   out.xemfg_seat = g_xemfg_chain && status.seat == policy::Seat::eXemfg;
   out.bridged = status.bridged;
   out.depth = status.depth;
-  out.feeding = status.fedFrames != 0 && status.motion != policy::MotionSource::eNone;
+  out.generation_off = out.dlssg_seat && !status.frameGenerationSwitch;
+  out.feeding = (status.fedFrames != 0 || (out.generation_off && status.depth)) && status.motion != policy::MotionSource::eNone;
   out.seat_why = ChainWhy()[0] != '\0' ? ChainWhy() : status.dlssgFilesWhy[0] != '\0' ? status.dlssgFilesWhy : status.seatWhy;
   const auto runtime = inputs::Runtime(status.gameInput != 0 ? status.gameInput : status.gameFrameGeneration);
   out.inputs = RuntimeTitle(runtime);

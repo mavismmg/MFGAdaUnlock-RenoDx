@@ -1930,12 +1930,12 @@ void ClearTags(Frame& frame) noexcept
 
 // DLSS-G on with one generated frame, or off with its resources retained (coming back is then free of the stutter of
 // allocating them again). Takes effect at the next present.
-void SetGeneration(Frame& frame, bool on, const char* reason) noexcept
+void SetGeneration(Frame& frame, bool on, const char* reason, bool retain = true) noexcept
 {
     sl::DLSSGOptions options{};
     options.mode = on ? sl::DLSSGMode::eOn : sl::DLSSGMode::eOff;
     options.numFramesToGenerate = 1;
-    options.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
+    if (retain) options.flags = sl::DLSSGFlags::eRetainResourcesWhenOff;
     options.onErrorCallback = &OnApiError;
     const sl::Result result = gApi.dlssgSetOptions(Viewport(), options);
     Note(on ? "slDLSSGSetOptions(on)" : "slDLSSGSetOptions(off)", result);
@@ -2390,7 +2390,7 @@ void FirstSubmit() noexcept
     } catch (...) {}
 }
 
-void BeforePresent(ID3D12GraphicsCommandList* list, const live::FeedFrame* feed) noexcept
+void BeforePresent(ID3D12GraphicsCommandList* list, const live::FeedFrame* feed, bool off) noexcept
 {
     if (!Started()) return;
     try {
@@ -2435,7 +2435,7 @@ void BeforePresent(ID3D12GraphicsCommandList* list, const live::FeedFrame* feed)
             gTagged.fetch_add(1, std::memory_order_relaxed);
         }
         const bool on = tagged && frame.taggedRun >= kFramesBeforeOn;
-        SetGeneration(frame, on, on ? "tagged_frames" : inputs ? "tags_refused_or_too_few" : "no_inputs");
+        SetGeneration(frame, on, on ? "tagged_frames" : off ? "switched_off" : inputs ? "tags_refused_or_too_few" : "no_inputs", !off);
 
         AnswerPing(frame);
         Marker(frame, sl::PCLMarker::eRenderSubmitEnd, "slPCLSetMarker(eRenderSubmitEnd)");

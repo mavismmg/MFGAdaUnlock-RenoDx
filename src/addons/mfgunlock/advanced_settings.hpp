@@ -108,6 +108,7 @@ inline constexpr Option kXmxVulkanPacing{L"DLSSG",L"XmxVulkanPacing",Str::kXmxVu
 inline constexpr Choice kFeedDlssModes[]{{Str::kDlaa_e31,L"dlaa"},{Str::kFeedModeQuality_e20,L"quality"},
   {Str::kFeedModeBalanced_e21,L"balanced"},{Str::kFeedModePerformance_e22,L"performance"},{Str::kFeedModeUltra_e23,L"ultra_performance"}};
 inline constexpr Option kFeedDlss{L"SceneFeed",L"Dlss",Str::kFeedDlss_e15,Str::kFeedDlssDesc_e16,L"1",MFGUNLOCK_CHOICES(kOnOff)};
+inline constexpr Option kFeedGeneration{L"SceneFeed",L"FrameGeneration",Str::kFrameGeneration_83ac,Str::kFeedGenerationDesc_v1,L"1",MFGUNLOCK_CHOICES(kOnOff)};
 inline constexpr Option kFeedGameSpeed{L"SceneFeed",L"GameSpeed",Str::kFeedGameSpeed_e19,Str::kFeedGameSpeedDesc_e32,L"1",MFGUNLOCK_CHOICES(kOnOff)};
 inline constexpr Option kFeedDlssMode{L"SceneFeed",L"DlssMode",Str::kFeedDlssMode_e17,Str::kFeedDlssModeDesc_e18,L"performance",MFGUNLOCK_CHOICES(kFeedDlssModes)};
 // 1.11.0 (O3): the performance overlay (perf_overlay.inl). Read live from the panel's cache.

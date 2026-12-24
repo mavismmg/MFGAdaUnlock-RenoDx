@@ -32,6 +32,7 @@ To remove it, delete `vulkan-1.dll`, `MFGUnlock-Helper64`, `MFGUnlock32.log` and
 
 - **Frame generation** with NVIDIA's DLSS-G, or with XeMFG (the panel installs Intel's files).
 - **DLAA** in games that draw at the screen's resolution. It is antialiasing: the game does not get faster from it.
+  To use DLAA alone, turn off **Frame generation** in the panel, under **Add frame generation** (which stays on).
 - The panel, its shortcuts, the performance overlay and the support files. While the panel is open the game gets no
   keyboard and mouse.
 

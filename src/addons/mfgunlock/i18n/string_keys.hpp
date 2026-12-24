@@ -1363,6 +1363,8 @@ enum class Str : unsigned {
   kDiagMfg_u47,
   kDiagPatches_u48,
   kFeedSpatial_u49,
+  kFeedGenerationDesc_v1,
+  kFeedGenerationOff_v2,
   kCount
 };
 }  // namespace mfgunlock::i18n

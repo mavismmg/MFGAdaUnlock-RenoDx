@@ -1356,3 +1356,5 @@
 /* kDiagMfg_u47 */ "Lecturas de la generación de fotogramas",
 /* kDiagPatches_u48 */ "Parches aplicados",
 /* kFeedSpatial_u49 */ "El juego amplía su propia imagen (FSR 1 o una escala de renderizado inferior al 100%), así que DLSS no puede funcionar. Desactívalo en el juego para usar DLAA.",
+/* kFeedGenerationDesc_v1 */ "Desactivado: solo funciona DLSS o DLAA, sin generar fotogramas. Se aplica durante el juego.",
+/* kFeedGenerationOff_v2 */ "La generación de fotogramas está desactivada en este juego.",

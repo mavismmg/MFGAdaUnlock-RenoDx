@@ -1354,3 +1354,5 @@
 /* kDiagMfg_u47 */ "Relevés de la génération d'images",
 /* kDiagPatches_u48 */ "Correctifs appliqués",
 /* kFeedSpatial_u49 */ "Le jeu agrandit sa propre image (FSR 1 ou échelle de rendu sous 100%) : DLSS ne peut donc pas fonctionner. Désactivez cela dans le jeu pour utiliser DLAA.",
+/* kFeedGenerationDesc_v1 */ "Désactivé : seul le DLSS ou le DLAA fonctionne, sans générer d'images. S'applique pendant le jeu.",
+/* kFeedGenerationOff_v2 */ "La génération d'images est désactivée dans ce jeu.",

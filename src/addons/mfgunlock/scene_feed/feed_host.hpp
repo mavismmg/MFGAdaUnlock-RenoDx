@@ -123,7 +123,8 @@ struct Status {
   bool dlssg_seat = false;     // the DLSS-G route's swap chain is up
   bool xemfg_seat = false;
   bool bridged = false;        // a DirectX 11 game presented through DirectX 12
-  bool feeding = false;        // depth reaches the generator
+  bool feeding = false;        // depth reaches the generator (or would: generation_off)
+  bool generation_off = false;  // the player's switch: DLSS or DLAA alone
   bool depth = false;
   const char* seat_why = "";   // why there is no generator
   const char* refusal_file = "";  // the file beside the game that keeps the feed off
