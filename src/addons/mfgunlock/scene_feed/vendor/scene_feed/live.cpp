@@ -1950,6 +1950,7 @@ bool EnsureDlssOutputLocked(Feed& feed, DXGI_FORMAT format, uint32_t width, uint
     // Lists that read the texture this one replaces have to be through with it.
     if (feed.dlssOutput && !DrainLocked(feed)) return false;
     feed.dlssOutput.Reset();
+    feed.showView = nullptr;   // MFG Unlock: the next texture can get this one's address, and its descriptor would stay the old one's
     feed.dlssOutputWidth = feed.dlssOutputHeight = 0;
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -4997,6 +4998,20 @@ bool VulkanPrepared() noexcept
     static const bool prepared = DecideVulkan();
     return prepared;
 }
+
+live_policy::Seat RemoteSeat(const char*& why) noexcept
+{
+    try {
+        why = "not_prepared";
+        if (!VulkanPrepared() || opti::Route() || OptiUpscaleOnly()) return Seat::eNone;
+        const char* files = "";
+        const live_policy::SeatChoice choice = Choose(DlssgFiles(files));
+        if (choice.seat == Seat::eNone) gNoSeatWhy = why = *files ? files : choice.why;
+        if (choice.seat == Seat::eDlssg) gDlssgStartTried = true;
+        return choice.seat;
+    } catch (...) { return Seat::eNone; }
+}
+void RemoteCreating(live_policy::Seat seat) noexcept { tBridgeSeat = seat; }
 
 bool CreateVulkan(const vulkan_front::Request& asked, VkSwapchainKHR* chain) noexcept
 {

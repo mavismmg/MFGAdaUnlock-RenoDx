@@ -162,4 +162,8 @@ bool Fp16Refused() noexcept;
 const char* ChainWhy() noexcept;  // why the last swap chain did not go through the feed
 bool SeatChainUp() noexcept;
 
+// The 64-bit helper of a 32-bit game (game32/link.h): serves the game until it ends. The handles are from the
+// helper's command line.
+int Serve32(HANDLE map, HANDLE ask, HANDLE answer, HANDLE game) noexcept;
+
 }  // namespace mfgunlock::scenefeed

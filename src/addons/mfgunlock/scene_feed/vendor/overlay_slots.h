@@ -178,7 +178,7 @@ bool VisitImports(HMODULE image, Visitor visit) noexcept
         {
             if (!valid(imp.Name, 1)) return false;
             library = reinterpret_cast<const char*>(base + imp.Name);
-            if (!memchr(library, 0, (std::min)(size_t(4096), size - imp.Name))) return false;
+            if (!memchr(library, 0, (std::min)(size_t(4096), size_t(size - imp.Name)))) return false;
         }
         for (size_t j = 0; j < 4096; ++j)
         {

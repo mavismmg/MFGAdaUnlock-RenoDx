@@ -125,6 +125,10 @@ live_policy::Seat PendingSeat() noexcept;
 bool VulkanPrepared() noexcept;
 // The game's chain. True: *chain is the front's. False: the caller creates it as before, after vulkan_front::GiveBack.
 bool CreateVulkan(const vulkan_front::Request& request, VkSwapchainKHR_T** chain) noexcept;
+// MFG Unlock: the helper of a 32-bit game (game32/serve64.cpp): the seat its chain gets (eNone: `why`), asked again
+// after that one failed to start; and set around the making of the chain.
+live_policy::Seat RemoteSeat(const char*& why) noexcept;
+void RemoteCreating(live_policy::Seat seat) noexcept;
 
 // ---- the presentation chain (a DirectX 12 game's own, or the bridge's): `chain` is the object behind the menu's
 // proxy, the one Present is forwarded to.

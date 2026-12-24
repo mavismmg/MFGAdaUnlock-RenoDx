@@ -1178,7 +1178,9 @@ bool GiveBack(HWND window, VkSwapchainKHR old) noexcept
     } catch (...) { return false; }
 }
 
-bool Active() noexcept { return gFrontActive.load(std::memory_order_acquire); }
+std::atomic<void (*)(char*, size_t) noexcept> gRemote{nullptr};
+void RemoteActive(void (*describe)(char* text, size_t count) noexcept) noexcept { gRemote.store(describe, std::memory_order_release); }
+bool Active() noexcept { return gFrontActive.load(std::memory_order_acquire) || gRemote.load(std::memory_order_acquire); }
 
 // ---------------------------------------------------------------- the game's upscaler inputs
 namespace
@@ -1241,6 +1243,7 @@ void Executing(VkCommandBuffer primary, const VkCommandBuffer* secondaries, uint
 void Describe(char* text, size_t count) noexcept
 {
     if (!text || !count) return;
+    if (const auto remote = gRemote.load(std::memory_order_acquire)) { remote(text, count); return; }
     try {
         const auto front = CurrentFront();
         if (front) {

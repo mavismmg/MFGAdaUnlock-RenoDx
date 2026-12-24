@@ -7,11 +7,15 @@
 // An exported function always goes on through the loader's own dispatch, so a second device or GPU gets its driver's.
 #include "feed_host.hpp"
 
+#ifdef _WIN64
 #include "game_inputs/game_inputs.h"
+#include "scene_feed/live.h"
+#else
+#include "game32/live32.h"
+#endif
 #include "overlay_graphics_api.h"
 #include "overlay_native.h"
 #include "overlay_platform.h"
-#include "scene_feed/live.h"
 #include "scene_feed/vulkan_front.h"
 #include "scene_feed/vulkan_observer.h"
 #include "single_module.h"
@@ -157,6 +161,9 @@ struct CreateDeviceTag {
       front::DeviceCreated(std::move(edit), *output);
       if (live::Config().observeVulkan && front::CanObserve(*output)) scene_feed::vulkan_observer::Open(*output);
       live::BeforeNgxD3D11Init();
+#ifndef _WIN64
+      scene_feed::game32::DeviceMade(g_gipa, g_instance.load(), physical);
+#endif
     }
     return result;
   }
@@ -272,7 +279,18 @@ struct PresentTag {
     if (!Inside() && info != nullptr && info->swapchainCount != 0 && info->pSwapchains != nullptr && info->pImageIndices != nullptr &&
         front::Present(queue, info, result))
       return result;
+#ifdef _WIN64
     return original(queue, info);
+#else
+    // The helper takes seconds to start: the game shows its own frames meanwhile, and makes its chain again after.
+    result = original(queue, info);
+    if (result == VK_SUCCESS && !Inside() && info != nullptr && info->swapchainCount == 1 && info->pSwapchains != nullptr &&
+        scene_feed::game32::TakeOver(info->pSwapchains[0])) {
+      if (info->pResults != nullptr) info->pResults[0] = VK_ERROR_OUT_OF_DATE_KHR;
+      return VK_ERROR_OUT_OF_DATE_KHR;
+    }
+    return result;
+#endif
   }
 };
 struct DeviceWaitIdleTag {

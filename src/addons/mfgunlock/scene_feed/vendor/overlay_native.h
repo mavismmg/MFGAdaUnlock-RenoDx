@@ -7,8 +7,13 @@ namespace single_overlay::native {
 using LoaderCallout = BOOLEAN (NTAPI*)();
 // The loader lock (PEB+0x110) as the session diagnostics read it.
 inline const RTL_CRITICAL_SECTION* LoaderLock() noexcept {
+#ifdef _WIN64
     const auto* peb = reinterpret_cast<const unsigned char*>(__readgsqword(0x60));
     return peb ? *reinterpret_cast<RTL_CRITICAL_SECTION* const*>(peb + 0x110) : nullptr;
+#else   // MFG Unlock: 32-bit games (game32/)
+    const auto* peb = reinterpret_cast<const unsigned char*>(__readfsdword(0x30));
+    return peb ? *reinterpret_cast<RTL_CRITICAL_SECTION* const*>(peb + 0xA0) : nullptr;
+#endif
 }
 // Wine and Proton do not export RtlIsThreadWithinLoaderCallout (GitHub #131); their loader holds
 // PEB->LoaderLock through DllMain and TLS callbacks, so its owner answers instead. Without either, fail closed.
@@ -22,6 +27,9 @@ inline bool InsideLoader() noexcept {
 }
 inline bool PinInterface(IUnknown* object, size_t last) noexcept {
     if (!object || last > 64) return false;
+#ifndef _WIN64
+    return true;   // MFG Unlock: 32-bit Direct3D 12 objects do not pass the image checks below; a 32-bit game holds no wrapper of ours (game32/)
+#else
     auto** table = *reinterpret_cast<void***>(object);
     HMODULE owner = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
@@ -33,6 +41,7 @@ inline bool PinInterface(IUnknown* object, size_t last) noexcept {
             reinterpret_cast<LPCWSTR>(table[i]), &callable) || !slots::ImageEntry(callable, table[i])) return false;
     }
     return true;
+#endif
 }
 inline bool SystemDxgiObject(IUnknown* object, size_t last) noexcept {
     wchar_t path[MAX_PATH]{};

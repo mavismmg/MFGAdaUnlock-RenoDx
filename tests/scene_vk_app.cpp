@@ -482,10 +482,12 @@ LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM a, LPARAM b) {
 int main(int argc, char** argv) {
   double seconds = 10;
   bool resize = false, orderly = true;
+  int many = 0;
   static App app;
   for (int i = 1; i < argc; ++i) {
     if (!std::strcmp(argv[i], "--velocity")) app.velocity = true;
     else if (!std::strcmp(argv[i], "--resize")) resize = true;
+    else if (!std::strcmp(argv[i], "--resizes")) resize = true, many = std::atoi(argv[++i]);  // that many, one each 1.4 s
     else if (!std::strcmp(argv[i], "--abrupt")) orderly = false;  // ends without letting go of anything
     else seconds = std::atof(argv[i]);
   }
@@ -517,9 +519,10 @@ int main(int argc, char** argv) {
     while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
     const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     if (t >= seconds) break;
-    if (resize && resizes < 2 && t > seconds * (resizes + 1) / 3) {
+    if (resize && (many ? resizes < many && t > 5 + 1.4 * resizes : resizes < 2 && t > seconds * (resizes + 1) / 3)) {
       ++resizes;
-      const RECT r = rect_for(resizes == 1 ? 1600 : 1280, resizes == 1 ? 900 : 720);
+      const RECT r = rect_for(many ? (resizes % 3 == 1 ? 1600 : resizes % 3 == 2 ? 960 : 1280) : resizes == 1 ? 1600 : 1280,
+                              many ? (resizes % 3 == 1 ? 900 : resizes % 3 == 2 ? 540 : 720) : resizes == 1 ? 900 : 720);
       SetWindowPos(app.window, nullptr, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOMOVE | SWP_NOZORDER);
       last = VK_ERROR_OUT_OF_DATE_KHR;
     }

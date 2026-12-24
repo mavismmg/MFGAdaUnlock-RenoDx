@@ -100,6 +100,9 @@ bool GiveBack(HWND window, VkSwapchainKHR old) noexcept;
 // Whether the bridge that is active is this one, and the feed's log line for it.
 bool Active() noexcept;
 void Describe(char* text, size_t count) noexcept;
+// MFG Unlock: a 32-bit game's front is in the game's own process (game32/serve64.cpp). To the feed it is this one while
+// `describe` is set.
+void RemoteActive(void (*describe)(char* text, size_t count) noexcept) noexcept;
 
 // The swap chain entry points. False: the handle is not ours and the call is the driver's.
 bool Destroy(VkDevice device, VkSwapchainKHR chain) noexcept;

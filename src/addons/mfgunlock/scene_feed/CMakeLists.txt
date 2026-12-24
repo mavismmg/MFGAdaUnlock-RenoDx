@@ -3,7 +3,7 @@
 # Its own static library: shim/rename.h renames the helpers it shares with xemfg/vendor.
 set(SCENE_FEED_DIR "${CMAKE_CURRENT_LIST_DIR}")
 add_library(mfgunlock_scene_feed STATIC EXCLUDE_FROM_ALL
-  feed_host.cpp feed_chain.cpp feed_vulkan.cpp shim_impl.cpp shim_version.cpp shim_minhook.cpp
+  feed_host.cpp feed_chain.cpp feed_vulkan.cpp game32/serve64.cpp shim_impl.cpp shim_version.cpp shim_minhook.cpp
   vendor/overlay_back_buffers.cpp
   vendor/scene_feed/live.cpp vendor/scene_feed/live_d3d12.cpp vendor/scene_feed/live_d3d11.cpp
   vendor/scene_feed/live_compose.cpp vendor/scene_feed/live_bridge.cpp vendor/scene_feed/bridge_back.cpp vendor/scene_feed/seat_dlssg.cpp

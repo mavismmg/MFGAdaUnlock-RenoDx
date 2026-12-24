@@ -111,3 +111,9 @@ void TryInstallNgx11() {
 #endif
 }
 bool SceneFeedOnDevice(reshade::api::device* device) { return scenefeeddrive::OnDevice(device); }
+#if defined(MFGUNLOCK_NATIVE_XEMFG)
+// The 64-bit helper of a 32-bit game (scene_feed/game32/) finds this module by this name.
+extern "C" __declspec(dllexport) int MFGUnlockServe32(HANDLE map, HANDLE ask, HANDLE answer, HANDLE game) {
+  return mfgunlock::scenefeed::Serve32(map, ask, answer, game);
+}
+#endif
