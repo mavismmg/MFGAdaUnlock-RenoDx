@@ -103,6 +103,23 @@ PATCHES = [
     ("CMakeLists.txt",
      "  res/exports.def\n",
      ""),
+    # 2.1.0: the helper of a 32-bit game (scene_feed/game32) has the game's window and no messages of it: the game's side
+    # sends them. That one other process is served, and only once the helper named it.
+    ("source/input.cpp",
+     "\tif (process_id != GetCurrentProcessId())\n",
+     "\tif (process_id != GetCurrentProcessId() && process_id != s_served_process.load())\n"),
+    ("source/input.cpp",
+     "static std::atomic<bool> s_block_mouse = false;\n",
+     "static std::atomic<DWORD> s_served_process = 0; // MFG Unlock core: the 32-bit game's, in its helper\nstatic std::atomic<bool> s_block_mouse = false;\n"),
+    ("source/input.cpp",
+     "extern \"C\" BOOL WINAPI HookGetMessageA(",
+     "extern \"C\" __declspec(dllexport) unsigned MFGUnlockCoreInput(DWORD game, const MSG *message)\n{\n"
+     "\ts_served_process = game;\n\tif (message != nullptr)\n\t\treshade::input::handle_window_message(message);\n"
+     "\treturn (s_block_mouse ? 1u : 0u) | (s_block_keyboard ? 2u : 0u) | (s_block_cursor_warping ? 4u : 0u);\n}\n\n"
+     "extern \"C\" BOOL WINAPI HookGetMessageA("),
+    ("source/input.cpp",
+     "\t\tif (device.usUsagePage != 1 || device.hwndTarget == nullptr)\n",
+     "\t\tif (device.usUsagePage != 1 || device.hwndTarget == nullptr || GetPropW(device.hwndTarget, L\"MFGUnlockOwnInput\") != nullptr) // MFG Unlock core: not the game's\n"),
     # input_gamepad.cpp calls XInput, which ReShade's own build gets from its solution, not from CMake.
     ("CMakeLists.txt",
      "OpenVR OpenXR stb utfcpp VMA Windows)",

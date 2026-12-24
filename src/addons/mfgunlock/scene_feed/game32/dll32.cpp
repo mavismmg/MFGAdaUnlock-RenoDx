@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // 32-bit games: MFGUnlock32.dll, the part of MFG Unlock a 32-bit game loads. It answers the Vulkan loader for the game
-// (feed_vulkan.cpp) once Start was called, before the game makes its Vulkan instance.
+// (feed_vulkan.cpp) once Start was called, before the game makes its Vulkan instance. Named vulkan-1.dll beside a game that
+// runs on DXVK it needs nobody to call Start: DXVK looks for the loader there first and asks it for one function.
 #include "../feed_host.hpp"
 #include "live32.h"
 #include "single_module.h"
@@ -32,7 +33,15 @@ VkResult VKAPI_CALL CreateInstance(const VkInstanceCreateInfo* info, const VkAll
 
 namespace single_module {
 HMODULE Self() noexcept { return g_self; }
-HMODULE LoadSystemModule(const wchar_t* basename) noexcept { return LoadLibraryExW(basename, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32); }
+// By its whole path: a bare vulkan-1.dll would be this module where it has that name.
+HMODULE LoadSystemModule(const wchar_t* basename) noexcept {
+  wchar_t path[MAX_PATH]{};
+  const UINT length = GetSystemDirectoryW(path, MAX_PATH);
+  if (length == 0 || length + wcslen(basename) + 2 > MAX_PATH) return nullptr;
+  wcscat_s(path, L"\\");
+  wcscat_s(path, basename);
+  return LoadLibraryExW(path, nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+}
 void Log(const wchar_t* text) noexcept {
   static std::mutex lock;
   static FILE* const file = [] {
@@ -61,13 +70,24 @@ extern "C" __declspec(dllexport) int WINAPI MFGUnlock32Start() {
     void* const create = reinterpret_cast<void*>(GetProcAddress(loader, "vkCreateInstance"));
     HMODULE pinned = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN, reinterpret_cast<LPCWSTR>(&CreateInstance), &pinned);
-    return g_loader != nullptr && create != nullptr && MH_Initialize() == MH_OK &&
+    const bool on = g_loader != nullptr && create != nullptr && MH_Initialize() == MH_OK &&
            MH_CreateHook(create, reinterpret_cast<void*>(&CreateInstance), reinterpret_cast<void**>(&g_create_instance)) == MH_OK &&
            MH_EnableHook(create) == MH_OK;
+    single_module::Log(on ? L"MFG Unlock for 32-bit games is on" : L"MFG Unlock for 32-bit games could not start");
+    return on;
   }();
-  single_module::Log(started ? L"MFG Unlock for 32-bit games is on" : L"MFG Unlock for 32-bit games could not start");
   return started;
 }
+// What DXVK takes from vulkan-1.dll. Whatever became of Start, the game gets the system's loader.
+extern "C" PFN_vkVoidFunction VKAPI_CALL Forward(VkInstance instance, const char* name) {
+  MFGUnlock32Start();
+  static const auto loader = [] {
+    const HMODULE module = single_module::LoadSystemModule(L"vulkan-1.dll");
+    return module != nullptr ? reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(module, "vkGetInstanceProcAddr")) : nullptr;
+  }();
+  return loader != nullptr ? loader(instance, name) : nullptr;
+}
+#pragma comment(linker, "/EXPORT:vkGetInstanceProcAddr=_Forward@8")
 BOOL APIENTRY DllMain(HMODULE module, DWORD reason, LPVOID) {
   if (reason == DLL_PROCESS_ATTACH) {
     g_self = module;

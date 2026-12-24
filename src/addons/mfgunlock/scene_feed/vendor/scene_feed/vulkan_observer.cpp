@@ -70,6 +70,8 @@ std::atomic<uint64_t> gEpoch{1};
 // What is chosen, and the fields of Image named above.
 std::mutex gMutex;
 live_policy::DepthPicker gPicker;
+TargetsInTurn gTurns;
+bool gTurnsLogged = false;
 uint64_t gDepthKey = 0, gMotionKey = 0;
 std::unordered_set<uint64_t> gNoVectors;
 uint32_t gSinceFed = UINT32_MAX / 2;
@@ -169,7 +171,7 @@ void Copy(VkCommandBuffer command, const Attachment& attachment) noexcept
     found.width = image.width;
     found.height = image.height;
     found.motion = image.motion;
-    found.key = image.key;
+    found.key = !image.motion && gTurns.Has(image.key) ? gTurns.Name() : image.key;
     found.draws = image.plan.Draws();
     found.reversedKnown = image.direction.known;
     found.reversed = image.direction.reversed;
@@ -204,6 +206,7 @@ void Close(VkDevice device) noexcept
         }
         std::lock_guard lock(gMutex);
         gPicker = {};
+        gTurns = {};
         gDepthKey = gMotionKey = 0;
         gNoVectors.clear();
     } catch (...) {}
@@ -264,6 +267,7 @@ void ImageDestroyed(VkImage image) noexcept
     } catch (...) { return; }
     std::lock_guard lock(gMutex);
     gPicker.Forget(gone->key);
+    gTurns.Forget(gone->key);
     gNoVectors.erase(gone->key);
     if (gDepthKey == gone->key) gDepthKey = 0;
     if (gMotionKey == gone->key) gMotionKey = 0;
@@ -497,7 +501,7 @@ void Ended(VkCommandBuffer command) noexcept
             Image& image = *attachment->image;
             image.frameDraws += draws;
             if (recording->suspended) { image.plan.Add(draws); continue; }
-            const bool chosen = image.key == (image.motion ? gMotionKey : gDepthKey);
+            const bool chosen = image.motion ? image.key == gMotionKey : image.key == gDepthKey || gTurns.Has(image.key);
             if (image.plan.End(draws) && chosen && attachment->layout != VK_IMAGE_LAYOUT_UNDEFINED) Copy(command, *attachment);
         }
     }
@@ -540,6 +544,17 @@ void Present(uint32_t width, uint32_t height, bool fed) noexcept
         const uint64_t before = gDepthKey;
         gDepthKey = gPicker.Update(uses.data(), uses.size());
         for (const auto& use : uses) if (use.key == gDepthKey) gLastDraws = use.draws;
+        // Turns are taken by targets of the chosen one's size and format.
+        const auto main = std::find_if(images.begin(), images.end(), [](const ImageRef& image) { return image->key == gDepthKey; });
+        std::erase_if(uses, [&](const live_policy::DepthUse& use) {
+            const auto own = std::find_if(images.begin(), images.end(), [&](const ImageRef& image) { return image->key == use.key; });
+            return main == images.end() || own == images.end() || (*own)->width != (*main)->width || (*own)->height != (*main)->height
+                || (*own)->format != (*main)->format;
+        });
+        if (gTurns.Update(uses.data(), uses.size(), gDepthKey) && gTurns.Count() && !gTurnsLogged) {
+            gTurnsLogged = true;
+            Log(L"observer: %u depth images are drawn in turns: each frame's own is the scene's", gTurns.Count());
+        }
         if (motion || !images.empty()) gMotionKey = motion ? motion : gMotionKey;
         if (gDepthKey && gDepthKey != before)
             for (const ImageRef& image : images)
@@ -562,8 +577,8 @@ void Describe(char* text, size_t count) noexcept
     if (!text || !count) return;
     std::lock_guard lock(gMutex);
     if (!gDevice.load(std::memory_order_acquire)) snprintf(text, count, "observer=none");
-    else snprintf(text, count, "observer=%s depth=#%llu draws=%u scenes=%u switches=%u vectors=#%llu of %u ruled_out=%zu msaa_depths=%u", Counting() ? "on" : "idle",
-        static_cast<unsigned long long>(gDepthKey), gLastDraws, gScenes, gPicker.Switches(), static_cast<unsigned long long>(gMotionKey), gVectorTargets,
+    else snprintf(text, count, "observer=%s depth=#%llu draws=%u scenes=%u switches=%u turns=%u vectors=#%llu of %u ruled_out=%zu msaa_depths=%u", Counting() ? "on" : "idle",
+        static_cast<unsigned long long>(gDepthKey), gLastDraws, gScenes, gPicker.Switches(), gTurns.Count(), static_cast<unsigned long long>(gMotionKey), gVectorTargets,
         gNoVectors.size(), gMultisampled.load(std::memory_order_relaxed));
 }
 }

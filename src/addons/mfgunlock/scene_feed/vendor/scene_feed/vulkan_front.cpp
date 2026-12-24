@@ -1191,6 +1191,32 @@ std::shared_ptr<InputRing> CurrentRing()
     // An evaluation names only its command buffer: with a second prepared device it could be that one's.
     return gFront && gDevices.size() == 1 ? gFront->Ring() : nullptr;
 }
+// The observer's finds are the device's it follows, whatever other devices the game has (DXVK makes one for every
+// Direct3D device, and some games keep a second).
+std::shared_ptr<InputRing> ObservedRing()
+{
+    std::lock_guard lock(gMutex);
+    return gFront && vulkan_observer::Follows(gFront->Device()) ? gFront->Ring() : nullptr;
+}
+// For a submission: not one on another device's queue, whose semaphores may have the same handles.
+std::shared_ptr<InputRing> QueueRing(VkQueue queue)
+{
+    std::lock_guard lock(gMutex);
+    if (!gFront) return nullptr;
+    if (gDevices.size() > 1)
+        for (const auto& [handle, state] : gDevices) {
+            if (handle == gFront->Device()) continue;
+            std::lock_guard queues(state->queuesMutex);
+            if (state->queues.contains(queue)) return nullptr;
+        }
+    return gFront->Ring();
+}
+// Command buffers are pointers, no two devices' the same: the ring looks for its own.
+std::shared_ptr<InputRing> AnyRing()
+{
+    std::lock_guard lock(gMutex);
+    return gFront ? gFront->Ring() : nullptr;
+}
 }
 
 bool TakesInputs() noexcept
@@ -1214,7 +1240,7 @@ bool WatchesSubmits() noexcept { return gWatching.load(std::memory_order_acquire
 bool RecordFound(VkCommandBuffer command, const InputRing::Found& found) noexcept
 {
     try {
-        const auto ring = CurrentRing();
+        const auto ring = ObservedRing();
         if (!ring || !ring->RecordFound(command, found)) return false;
         gWatching.store(true, std::memory_order_release);
         return true;
@@ -1224,19 +1250,19 @@ void CommandBegun(VkCommandBuffer command) noexcept
 {
     if (!WatchesSubmits()) return;
     try {
-        if (const auto ring = CurrentRing()) ring->Begun(command);
+        if (const auto ring = AnyRing()) ring->Begun(command);
     } catch (...) {}
 }
-void Submitting(const VkCommandBuffer* commands, uint32_t count, const VkSemaphore* signals, uint32_t signalCount) noexcept
+void Submitting(VkQueue queue, const VkCommandBuffer* commands, uint32_t count, const VkSemaphore* signals, uint32_t signalCount) noexcept
 {
     try {
-        if (const auto ring = CurrentRing()) ring->Submitting(commands, count, signals, signalCount);
+        if (const auto ring = QueueRing(queue)) ring->Submitting(commands, count, signals, signalCount);
     } catch (...) {}
 }
 void Executing(VkCommandBuffer primary, const VkCommandBuffer* secondaries, uint32_t count) noexcept
 {
     try {
-        if (const auto ring = CurrentRing()) ring->Executing(primary, secondaries, count);
+        if (const auto ring = AnyRing()) ring->Executing(primary, secondaries, count);
     } catch (...) {}
 }
 

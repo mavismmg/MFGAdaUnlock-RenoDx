@@ -672,9 +672,7 @@ inline bool Pressed(int key, bool& was_down) {
   const bool pressed = down && !was_down;
   was_down = down;
   if (!pressed || adv::Capturing()) return false;
-  DWORD owner = 0;
-  GetWindowThreadProcessId(GetForegroundWindow(), &owner);
-  if (owner != GetCurrentProcessId()) return false;
+  if (!mfgunlock::OwnsWindow(GetForegroundWindow())) return false;
   const int modifiers[] = {0, VK_SHIFT, VK_CONTROL, VK_MENU};
   const int modifier = modifiers[std::clamp(Setting(kKeyModifier), 0, 3)];
   return modifier == 0 || (GetAsyncKeyState(modifier) & 0x8000) != 0;

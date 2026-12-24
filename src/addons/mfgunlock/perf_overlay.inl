@@ -5,7 +5,7 @@
 // (runtime_gui.cpp: "Early-out to avoid costly ImGui calls"). So the overlay registers that event
 // the first time it is turned on, from ReShade's present event on the present thread, where
 // ReShade also invokes it; a session that never turns it on pays nothing. Its shortcut is read in
-// the present event with GetAsyncKeyState while the game's window has the focus.
+// the present event with GetAsyncKeyState while the game's window has the focus, and from the runtime's key state.
 //
 // Frames: the "output" ring takes every present ReShade sees (with frame generation, generated
 // frames included where Streamline or XeMFG presents through ReShade); the "game" ring takes one
@@ -331,6 +331,17 @@ inline void OnOverlay(reshade::api::effect_runtime* runtime) {
   ImGui::End();
 }
 
+inline int ShortcutModifier() {
+  static constexpr int kModifiers[] = {0, VK_SHIFT, VK_CONTROL, VK_MENU};
+  return kModifiers[std::clamp(Setting(6), 0, 3)];
+}
+// One toggle per press, whichever way it is seen first.
+inline bool ShortcutDebounce() {
+  static std::atomic<ULONGLONG> last_ms{0};
+  const ULONGLONG now = GetTickCount64();
+  ULONGLONG last = last_ms.load();
+  return now - last >= 250 && last_ms.compare_exchange_strong(last, now);
+}
 // Shortcut: the modifier held (0 none, 1 Shift, 2 Ctrl, 3 Alt) and the key's press.
 inline bool ShortcutPressed() {
   const int key = Setting(5);
@@ -340,12 +351,17 @@ inline bool ShortcutPressed() {
   const bool pressed = down && !was_down;
   was_down = down;
   if (!pressed || adv::Capturing()) return false;
-  DWORD owner = 0;
-  GetWindowThreadProcessId(GetForegroundWindow(), &owner);
-  if (owner != GetCurrentProcessId()) return false;
-  const int modifiers[] = {0, VK_SHIFT, VK_CONTROL, VK_MENU};
-  const int modifier = modifiers[std::clamp(Setting(6), 0, 3)];
-  return modifier == 0 || (GetAsyncKeyState(modifier) & 0x8000) != 0;
+  if (!mfgunlock::OwnsWindow(GetForegroundWindow())) return false;
+  const int modifier = ShortcutModifier();
+  return (modifier == 0 || (GetAsyncKeyState(modifier) & 0x8000) != 0) && ShortcutDebounce();
+}
+// The same from the runtime's key state, which comes from the game window's messages: they are all there is where the
+// window is another process's (a 32-bit game), and they still come where the game or its launcher hides the keys.
+inline bool RuntimeShortcutPressed(reshade::api::effect_runtime* runtime) {
+  const int key = Setting(5);
+  if (key <= 0 || key > 254 || adv::Capturing() || !runtime->is_key_pressed(static_cast<uint32_t>(key))) return false;
+  const int modifier = ShortcutModifier();
+  return (modifier == 0 || runtime->is_key_down(static_cast<uint32_t>(modifier))) && ShortcutDebounce();
 }
 }  // namespace internal
 
@@ -353,21 +369,29 @@ inline bool ShortcutPressed() {
 // event, or, where none comes (the XeMFG backend presents through XeFG and drives ReShade's runtime by
 // hand), from that runtime's present.
 inline std::atomic<uint64_t> g_present_event_ms{0};
-inline void Frame() {
+inline void Follow() {
   using namespace internal;
-  g_output.Push(Qpc());
-  if (ShortcutPressed()) SetEnabled(!Enabled());
   if (Enabled() && !g_registered.exchange(true)) {
     reshade::register_event<reshade::addon_event::reshade_overlay>(&OnOverlay);
     reshade::log::message(reshade::log::level::info, "mfgunlock: performance overlay on.");
   }
+}
+inline void Frame() {
+  using namespace internal;
+  g_output.Push(Qpc());
+  if (ShortcutPressed()) SetEnabled(!Enabled());
+  Follow();
 }
 inline void OnPresent(reshade::api::command_queue*, reshade::api::swapchain*, const reshade::api::rect*,
                       const reshade::api::rect*, uint32_t, const reshade::api::rect*) {
   g_present_event_ms.store(GetTickCount64(), std::memory_order_relaxed);
   Frame();
 }
-inline void OnRuntimePresent(reshade::api::effect_runtime*) {
+inline void OnRuntimePresent(reshade::api::effect_runtime* runtime) {
+  if (runtime != nullptr && internal::RuntimeShortcutPressed(runtime)) {
+    internal::SetEnabled(!internal::Enabled());
+    Follow();
+  }
   if (GetTickCount64() - g_present_event_ms.load(std::memory_order_relaxed) < 250) return;  // counted there
   Frame();
 }

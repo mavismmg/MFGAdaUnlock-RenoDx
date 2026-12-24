@@ -64,9 +64,7 @@ inline bool ShortcutPressed() {
   if (key <= 0 || key > 254) return false;
   const bool down = (GetAsyncKeyState(key) & 0x8000) != 0;
   if (g_shortcut_down.exchange(down) || !down || adv::Capturing()) return false;
-  DWORD owner = 0;
-  GetWindowThreadProcessId(GetForegroundWindow(), &owner);
-  if (owner != GetCurrentProcessId()) return false;
+  if (!mfgunlock::OwnsWindow(GetForegroundWindow())) return false;
   if (!ModifierMatches([](int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; })) return false;
   return ShortcutDebounce();
 }

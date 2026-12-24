@@ -116,4 +116,18 @@ bool SceneFeedOnDevice(reshade::api::device* device) { return scenefeeddrive::On
 extern "C" __declspec(dllexport) int MFGUnlockServe32(HANDLE map, HANDLE ask, HANDLE answer, HANDLE game) {
   return mfgunlock::scenefeed::Serve32(map, ask, answer, game);
 }
+// 32-bit games: the helper started by hand. NVIDIA's files have to be there before the game can show the panel that installs
+// them, so the panel's installer opens here. 0: it is open, and waits for this process to end as it would for the game.
+extern "C" __declspec(dllexport) int MFGUnlockSetup32(char* message, size_t count) {
+  mfgunlock::dependencies::RepairStreamline();
+  for (int i = 0; i < 600; ++i) {
+    Sleep(50);
+    const auto status = mfgunlock::dependencies::StreamlineSnapshot();
+    if (status.helperRunning) return 0;
+    if (status.message.empty()) continue;
+    strncpy_s(message, count, status.message.c_str(), _TRUNCATE);
+    return 1;
+  }
+  return 1;
+}
 #endif

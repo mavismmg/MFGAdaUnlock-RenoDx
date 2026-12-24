@@ -331,7 +331,7 @@ bool InputRing::RecordFound(VkCommandBuffer command, const Found& found) noexcep
     // A later copy on the same command buffer takes the earlier one's place: they run in that order.
     FoundSlot* slot = nullptr;
     for (FoundSlot& candidate : found_)
-        if (candidate.state == State::eRecorded && candidate.command == command && candidate.found.motion == found.motion
+        if (candidate.state == State::eRecorded && candidate.command == command && candidate.found.image == found.image
             && candidate.raw.format == found.format && candidate.raw.width == found.width && candidate.raw.height == found.height) slot = &candidate;
     if (!slot)
         for (FoundSlot& candidate : found_)

@@ -179,6 +179,7 @@
 #include "nvapi_reflex_guard.hpp"
 #include "session_exit.hpp"
 #include "perf_stats.hpp"
+#include "game_process.hpp"  // whose window the shortcuts answer to
 #include "foreign_hooks.hpp"
 #include "nr_runtime.hpp"
 #include "nr_vulkan.hpp"  // 1.12.0 (DLSS 5, phase E)

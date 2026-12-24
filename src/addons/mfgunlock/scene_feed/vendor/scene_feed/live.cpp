@@ -5003,7 +5003,11 @@ live_policy::Seat RemoteSeat(const char*& why) noexcept
 {
     try {
         why = "not_prepared";
-        if (!VulkanPrepared() || opti::Route() || OptiUpscaleOnly()) return Seat::eNone;
+        if (!VulkanPrepared()) {
+            if (const char* const said = gNoSeatWhy.load(); said && *said) why = said;
+            return Seat::eNone;
+        }
+        if (opti::Route() || OptiUpscaleOnly()) return Seat::eNone;
         const char* files = "";
         const live_policy::SeatChoice choice = Choose(DlssgFiles(files));
         if (choice.seat == Seat::eNone) gNoSeatWhy = why = *files ? files : choice.why;

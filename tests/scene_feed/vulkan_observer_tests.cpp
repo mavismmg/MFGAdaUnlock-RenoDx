@@ -79,6 +79,24 @@ void TestSecondRun()
     for (uint32_t frame = 0; frame < CopyPlan::kSmallerRuns + 2; ++frame) Frame(plan, {20, 10, 10});
     CHECK(Frame(plan, {20, 10, 10}).last == 3);
 }
+void TestTurns()
+{
+    using Use = scene_feed::live_policy::DepthUse;
+    TargetsInTurn turns;
+    // One target, and a second drawn into in every frame: no turns.
+    for (int i = 0; i < 40; ++i) { const Use uses[] = {{1, 500}, {2, uint32_t(i % 2 ? 600 : 400)}}; turns.Update(uses, 2, 1); CHECK(!turns.Count()); }
+    // In turns, with a few draws into the one that rests and part of the next frame counted already.
+    for (int i = 0; i < 40; ++i) {
+        const Use uses[] = {{uint64_t(1 + i % 2), 1100}, {uint64_t(2 - i % 2), uint32_t(i % 3 ? 11 : 200)}};
+        turns.Update(uses, 2, 1);
+        if (i > 20) CHECK(turns.Count() == 2 && turns.Has(1) && turns.Has(2) && !turns.Has(3) && !turns.Has(0) && turns.Name() == 1);
+    }
+    // One of them stays: over, within a few frames.
+    for (int i = 0; i < 20; ++i) { const Use uses[] = {{2, 1100}}; turns.Update(uses, 1, 2); }
+    CHECK(!turns.Count() && !turns.Name());
+    // The scene moves once: no turns.
+    for (int i = 0; i < 40; ++i) { const Use uses[] = {{uint64_t(i < 20 ? 2 : 3), 900}}; turns.Update(uses, 1, 2); CHECK(!turns.Count()); }
+}
 void TestNeverCleared()
 {
     // A run starts with the present where the game clears nothing.
@@ -106,6 +124,7 @@ int main()
     TestManyPasses();
     TestSecondRun();
     TestNeverCleared();
+    TestTurns();
     if (gFailures) { std::printf("%d check(s) failed\n", gFailures); return 1; }
     std::printf("vulkan observer: all checks passed\n");
     return 0;

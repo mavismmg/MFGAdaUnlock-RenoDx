@@ -15,9 +15,11 @@
 
 namespace scene_feed::game32
 {
-inline constexpr uint32_t kVersion = 1;
+inline constexpr uint32_t kVersion = 2;
 inline constexpr uint32_t kBuffers = 3;      // bridge::kPresentBuffers
 inline constexpr uint32_t kDrops = 16;
+inline constexpr uint32_t kInputs = 64;
+inline constexpr int32_t kInputScale = 65536;
 
 enum class Ask : uint32_t
 {
@@ -58,6 +60,13 @@ struct Frame
     float scaleX, scaleY, jitterX, jitterY;
     uint32_t reserved;
 };
+// A keyboard or mouse message of the game's window, for the panel. The place is in parts of the window (kInputScale: all).
+struct Input
+{
+    uint32_t message, first, time;
+    int32_t x, y;
+};
+enum Blocked : uint32_t { eMouse = 1, eKeyboard = 2, eWarp = 4 };   // what the panel keeps from the game
 struct Shared
 {
     uint32_t version, size;
@@ -69,7 +78,9 @@ struct Shared
     uint32_t space, support, hdrType, shown;    // shown: frames the generator showed for the last one
     uint8_t hdr[32];
     char why[96];                   // the step a failed request stopped at
+    uint32_t inputs, blocked;       // with ePresent: the events since the last one; the answer
+    Input input[kInputs];
 };
 static_assert(offsetof(Shared, chain) == 24 && sizeof(Chain) == 64 && sizeof(Texture) == 40 && sizeof(Frame) == 216);
-static_assert(sizeof(Shared) == 24 + 64 + 216 + 16 + 32 + 96);
+static_assert(sizeof(Shared) == 24 + 64 + 216 + 16 + 32 + 96 + 8 + 20 * kInputs);
 }

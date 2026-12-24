@@ -12,6 +12,9 @@ inline HWND window = nullptr;
 inline HWND WINAPI Own() { return window; }
 inline bool Install(HWND own) {
   window = own;
+#ifndef _WIN64
+  return false;  // the jump below is 64-bit code
+#endif
   auto* target = reinterpret_cast<unsigned char*>(GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetForegroundWindow"));
   DWORD old = 0;
   if (!target || !VirtualProtect(target, 12, PAGE_EXECUTE_READWRITE, &old)) return false;

@@ -18,6 +18,58 @@ constexpr bool DepthHalfLayout(int32_t layout) noexcept { return layout == 10002
 // them is wanted, but nothing says that a pass is the last. So the passes are counted from one clear to the next, and the
 // copy is made where the last run ended. Until that is known, or where a frame runs otherwise, a copy is made early and
 // again once much more was drawn; the reader takes the one with the most draws behind it.
+// A game that draws its scene into two or more targets in turns, a frame into the one and the next into the other (Tomb
+// Raider, 2013). live_policy::DepthTurns foretells the next one; here a frame may be recorded before the one before it is
+// presented, so the draws of a present are not exactly a frame's. All of them are copied instead, and each present takes
+// the copy with the most draws behind it.
+class TargetsInTurn
+{
+public:
+    static constexpr uint32_t kHistory = 16, kMost = 4;
+    // Once a present, `uses` of one size and format with their draws, and the picker's choice. True: the targets changed.
+    bool Update(const live_policy::DepthUse* uses, size_t count, uint64_t main) noexcept
+    {
+        uint64_t best = 0;
+        uint32_t draws = 0, second = 0;
+        for (size_t i = 0; i < count; ++i)
+            if (uses[i].draws > draws) { second = draws; draws = uses[i].draws; best = uses[i].key; }
+            else second = (std::max)(second, uses[i].draws);
+        for (uint32_t i = kHistory - 1; i; --i) history_[i] = history_[i - 1];
+        history_[0] = draws >= live_policy::kMinSceneDraws ? Seen{best, uint64_t(second) * 2 < draws} : Seen{};
+        uint32_t changes = 0, alone = 0;
+        for (uint32_t i = 0; i < kHistory; ++i) {
+            alone += history_[i].alone;
+            changes += i && history_[i].key && history_[i - 1].key && history_[i].key != history_[i - 1].key;
+        }
+        // Two targets that are both drawn into in every frame are no turns, whichever is the busier.
+        const bool turns = count_ ? changes >= 4 : changes >= kHistory / 2 && alone >= kHistory * 5 / 8;
+        const uint32_t before = count_;
+        if (!turns) { count_ = 0; name_ = 0; return before != 0; }
+        for (uint32_t i = 0; i < kHistory; ++i) {
+            uint32_t times = 0;
+            for (const Seen& seen : history_) times += seen.key == history_[i].key;
+            if (history_[i].key && times >= 3 && !Has(history_[i].key) && count_ < kMost) keys_[count_++] = history_[i].key;
+        }
+        if (count_ < 2) { count_ = 0; return before != 0; }
+        if (!name_) name_ = Has(main) ? main : keys_[0];
+        return count_ != before;
+    }
+    bool Has(uint64_t key) const noexcept
+    {
+        for (uint32_t i = 0; i < count_; ++i) if (keys_[i] == key) return key != 0;
+        return false;
+    }
+    uint32_t Count() const noexcept { return count_; }
+    uint64_t Name() const noexcept { return name_; }    // one key for all of them: to the feed they are one depth
+    void Forget(uint64_t key) noexcept { if (Has(key)) *this = {}; }
+
+private:
+    struct Seen { uint64_t key = 0; bool alone = false; };
+    Seen history_[kHistory]{};
+    uint64_t keys_[kMost]{}, name_ = 0;
+    uint32_t count_ = 0;
+};
+
 class CopyPlan
 {
 public:

@@ -584,7 +584,7 @@ Drawn Draw(const Chain& chain, uint32_t seed, std::vector<uint8_t>& expected, co
     submit.pWaitDstStageMask = &stage;
     submit.pCommandBuffers = &f.commands;
     submit.pSignalSemaphores = &f.drawn;
-    if (front::WatchesSubmits()) front::Submitting(&f.commands, 1, &f.drawn, 1);   // as the menu's vkQueueSubmit wrapper does
+    if (front::WatchesSubmits()) front::Submitting(g.queue, &f.commands, 1, &f.drawn, 1);   // as the menu's vkQueueSubmit wrapper does
     drawn.result = g.QueueSubmit(g.queue, 1, &submit, f.fence);
     return drawn;
 }

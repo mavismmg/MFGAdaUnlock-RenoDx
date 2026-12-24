@@ -99,6 +99,13 @@ if (-not $SkipBuild) {
   cmake --build build/standalone --config Release --target mfgunlock_standalone --parallel | Out-Null
   if ($LASTEXITCODE -ne 0) { Stop-Release 'the standalone build failed' }
 }
+# 2.1.0: the download for 32-bit games, when the notes name it.
+$with32 = ([IO.File]::ReadAllText($notes)).Contains('mfgunlock-32bit.zip')
+if ($with32 -and -not $SkipBuild) {
+  Step 'Build for 32-bit games'
+  python tests/game32/build.py
+  if ($LASTEXITCODE -ne 0) { Stop-Release 'the 32-bit build failed' }
+}
 if (-not (Test-Path $asset)) { Stop-Release "no build output at $asset" }
 if (-not (Test-Path $standalone)) { Stop-Release "no standalone build output at $standalone" }
 if (-not ([IO.File]::ReadAllText($notes)).Contains('only ONE')) { Stop-Release "docs/releases/$Version.md does not say to download only one of the two files" }
@@ -108,6 +115,10 @@ $out = Join-Path $root "build/release-$Version"
 New-Item -ItemType Directory -Force $out | Out-Null
 Copy-Item $asset (Join-Path $out 'renodx-mfgunlock.addon64') -Force
 Copy-Item $standalone (Join-Path $out 'mfgunlock-standalone.dll') -Force
+if ($with32) {
+  python tools/package_game32.py $Version $out
+  if ($LASTEXITCODE -ne 0) { Stop-Release 'the package for 32-bit games failed' }
+}
 $blob = "https://github.com/$Repository/blob/main"
 $lines = [IO.File]::ReadAllLines($notes)
 $start = 0
@@ -127,6 +138,11 @@ Write-Host ''
 Write-Host "Prepared $Version from $branch at $((git rev-parse --short HEAD).Trim())." -ForegroundColor Green
 Write-Host "  asset: $out\renodx-mfgunlock.addon64 (SHA-256 $hash)"
 Write-Host "  asset: $out\mfgunlock-standalone.dll (SHA-256 $standaloneHash)"
+$zip = ''
+if ($with32) {
+  $zip = " `"$out\mfgunlock-32bit.zip`""
+  Write-Host "  asset: $out\mfgunlock-32bit.zip (SHA-256 $((Get-FileHash (Join-Path $out 'mfgunlock-32bit.zip') -Algorithm SHA256).Hash))"
+}
 Write-Host "  notes: $out\body.md"
 Write-Host ''
 Write-Host 'Nothing was pushed. After the full gate passes, run:' -ForegroundColor Yellow
@@ -135,4 +151,4 @@ Write-Host "  git push $Remote HEAD:main"
 Write-Host "  git push $Remote HEAD:develop"
 Write-Host "  git tag -a $Version -m `"$Title`""
 Write-Host "  git push $Remote $Version"
-Write-Host "  gh release create $Version -R $Repository --verify-tag --title `"$Title`" --notes-file `"$out\body.md`" `"$out\renodx-mfgunlock.addon64`" `"$out\mfgunlock-standalone.dll`""
+Write-Host "  gh release create $Version -R $Repository --verify-tag --title `"$Title`" --notes-file `"$out\body.md`" `"$out\renodx-mfgunlock.addon64`" `"$out\mfgunlock-standalone.dll`"$zip"

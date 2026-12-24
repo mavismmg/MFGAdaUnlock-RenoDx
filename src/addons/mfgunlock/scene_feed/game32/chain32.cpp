@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
 // 32-bit games: the game's side of the helper (link.h), as a swap chain the bridge presents to (bridge_back.cpp).
 #include "chain32.h"
+#include "input32.h"
 #include "link.h"
 #include "overlay_native.h"
 #include "scene_feed/bridge_back.h"
 #include "scene_feed/live_bridge.h"
 #include "scene_feed/live_host.h"
+#include "scene_feed/vulkan_front.h"
 #include "single_module.h"
 
 #include <algorithm>
@@ -23,6 +25,7 @@ using Microsoft::WRL::ComPtr;
 using bridge::Log;
 
 constexpr DWORD kPresentMs = 5000, kChainMs = 20000, kSpaceMs = 5000;
+constexpr uint32_t kReportPresents = 600;
 constexpr uint32_t kIdlePresents = 240;     // a capture texture nobody named for this long is let go
 
 // ---------------------------------------------------------------- the helper's process
@@ -56,6 +59,8 @@ public:
                 } else {
                     shared_->why[sizeof(shared_->why) - 1] = 0;
                     Log(L"the 64-bit helper cannot serve this game: %hs 0x%08X", shared_->why, unsigned(shared_->result));
+                    if (!strncmp(shared_->why, "no_folder", 9) || !strncmp(shared_->why, "missing_", 8))
+                        Log(L"NVIDIA's Streamline files are not there: close the game and open MFGUnlock-Helper64\\MFGUnlockHelper64.exe to install them");
                     End();
                 }
             } else if (Gone() || GetTickCount64() - started_ > 120000) {
@@ -165,6 +170,7 @@ private:
     void End() noexcept
     {
         state_ = State::eFailed;
+        input::Block(0);
         if (!process_) return;
         // Ours, started above, and of no more use: a helper that hangs must not keep the game's window.
         if (WaitForSingleObject(process_, 0) != WAIT_OBJECT_0) {
@@ -204,7 +210,9 @@ public:
         if (SUCCEEDED(hr)) hr = MakeFence(shown_, shown);
         if (SUCCEEDED(hr)) hr = MakeBuffers(desc_);
         if (FAILED(hr)) return hr;
-        return Chain(Ask::eOpen, drawn, shown);
+        hr = Chain(Ask::eOpen, drawn, shown);
+        if (SUCCEEDED(hr)) input::Watch(window_);
+        return hr;
     }
 
     // IUnknown
@@ -237,7 +245,14 @@ public:
             frame.sync = sync;
             frame.flags = flags;
             Fill(frame, scene);
-        }, [](const Shared&) {});
+            to.inputs = input::Take(to.input);
+            // What this side found of the scene: the helper's log says only what reached it.
+            if (number_ % kReportPresents == 0) {
+                char text[512]{};
+                vulkan_front::Describe(text, sizeof(text));
+                Log(L"scene sent=%d %hs", scene.depth != nullptr, text);
+            }
+        }, [](const Shared& from) { input::Block(from.blocked); });
         // Whatever this queue does next (the bridge's `released`, the next copy into this buffer) comes after the helper's
         // work with this frame. Where there is no helper any more nobody else would raise it.
         if (hr == DXGI_ERROR_DEVICE_REMOVED) shown_->Signal(number);

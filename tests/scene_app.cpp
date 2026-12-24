@@ -11,10 +11,14 @@
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
 #include <windows.h>
+#define DIRECTINPUT_VERSION 0x0800
+#include <dinput.h>
 #include <wrl/client.h>
 
 #include <DirectXMath.h>
 #include <chrono>
+#include <thread>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -315,6 +319,11 @@ struct App11 final : App {
     dsv.Format = DXGI_FORMAT_D32_FLOAT;
     dsv.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
     Check(device->CreateDepthStencilView(depth.Get(), &dsv, &depth_dsv), "dsv");
+    if (turns) {
+      ComPtr<ID3D11Texture2D> more;
+      Check(device->CreateTexture2D(&d, nullptr, &more), "second depth");
+      Check(device->CreateDepthStencilView(more.Get(), &dsv, resting.ReleaseAndGetAddressOf()), "second dsv");
+    }
     Check(device->CreateRenderTargetView(color.Get(), nullptr, &color_rtv), "color rtv");
     Check(device->CreateRenderTargetView(motion.Get(), nullptr, &motion_rtv), "motion rtv");
     Check(device->CreateShaderResourceView(color.Get(), nullptr, &color_srv), "color srv");
@@ -328,7 +337,9 @@ struct App11 final : App {
     Check(device->CreateShaderResourceView(output_tex.Get(), nullptr, &color_srv), "output srv");
     ngx.Create(context.Get(), rw, rh, width, height);
   }
-  bool chosen = false, wide = false;
+  bool chosen = false, wide = false, second = false, turns = false;
+  ComPtr<ID3D11DepthStencilView> resting;  // with --turns: the scene goes into one depth and, the next frame, into the other
+  ComPtr<ID3D11Device> other;  // with --second: a device that draws nothing, there for as long as the game's
   void Probe() {  // what the options menu asks: on a device of its own, gone before the game's DLSS starts
     const D3D_FEATURE_LEVEL level = D3D_FEATURE_LEVEL_11_0;
     ComPtr<ID3D11Device> first;
@@ -348,6 +359,8 @@ struct App11 final : App {
     Check(adapter->GetParent(IID_PPV_ARGS(&factory)), "GetParent");
     const auto desc = ChainDesc(width, height);
     Check(factory->CreateSwapChainForHwnd(device.Get(), window, &desc, nullptr, nullptr, &chain), "swap chain 11");
+    if (second)
+      Check(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, &level, 1, D3D11_SDK_VERSION, &other, nullptr, nullptr), "second device");
     if (dlss || probe) {
       Probe();
       if (dlss && active) ngx.Start(device.Get());
@@ -379,6 +392,7 @@ struct App11 final : App {
     const float sky[4]{0.4f, 0.6f, 0.9f, 1}, zero[4]{};
     context->ClearRenderTargetView(color_rtv.Get(), sky);
     if (velocity) context->ClearRenderTargetView(motion_rtv.Get(), zero);
+    if (turns) std::swap(depth_dsv, resting);
     context->ClearDepthStencilView(depth_dsv.Get(), D3D11_CLEAR_DEPTH, 1, 0);
     const D3D11_VIEWPORT view{0, 0, float(width), float(height), 0, 1}, scene_view{0, 0, float(rw), float(rh), 0, 1};
     context->RSSetViewports(1, &scene_view);
@@ -775,7 +789,164 @@ struct Screen {
     last = hash;
   }
 };
+// --panel: Ctrl+\ opens MFG Unlock's panel and closes it, by messages posted to this window (nobody's keyboard is touched).
+// A key is sent before it, while it is open and after it: the game sees the first and the last.
+struct Panel {
+  int step = 0, seen[3]{};
+  bool grab = false;  // --grab: a game that reads the mouse raw, without its messages, and holds the cursor in the middle
+  int raw = 0;        // buttons the game saw while the panel was open
+  // --di: a game that holds the mouse for itself, through DirectInput
+  ComPtr<IDirectInputDevice8W> device;
+  int moved = 0, lost = 0;  // readings with something in them while the panel was open; failed ones after it
+  void Hold(HWND w) {
+    static constexpr GUID kMouse{0x6F1D2B60, 0xD5A0, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0, 0}};
+    static constexpr GUID kInput{0xBF798031, 0x483A, 0x4DA2, {0xAA, 0x99, 0x5D, 0x64, 0xED, 0x36, 0x97, 0x00}};  // IDirectInput8W
+    static constexpr GUID kAxis[]{{0xA36D02E0, 0xC9F3, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0, 0}},
+                                  {0xA36D02E1, 0xC9F3, 0x11CF, {0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0, 0}}};
+    static DIOBJECTDATAFORMAT objects[]{{&kAxis[0], 0, DIDFT_AXIS | DIDFT_ANYINSTANCE, 0}, {&kAxis[1], 4, DIDFT_AXIS | DIDFT_ANYINSTANCE, 0},
+                                        {nullptr, 12, DIDFT_BUTTON | DIDFT_ANYINSTANCE, 0}};
+    const DIDATAFORMAT format{sizeof(DIDATAFORMAT), sizeof(DIOBJECTDATAFORMAT), DIDF_RELAXIS, sizeof(DIMOUSESTATE), 3, objects};
+    const auto create = reinterpret_cast<decltype(&DirectInput8Create)>(GetProcAddress(LoadLibraryW(L"dinput8.dll"), "DirectInput8Create"));
+    ComPtr<IDirectInput8W> input;
+    if (FAILED(create(GetModuleHandleW(nullptr), DIRECTINPUT_VERSION, kInput, reinterpret_cast<void**>(input.GetAddressOf()), nullptr)) ||
+        FAILED(input->CreateDevice(kMouse, &device, nullptr)) || FAILED(device->SetDataFormat(&format)) ||
+        FAILED(device->SetCooperativeLevel(w, DISCL_EXCLUSIVE | DISCL_FOREGROUND)))
+      Fail("DirectInput");
+    grab = true;
+  }
+  void Read() {
+    DIMOUSESTATE state{};
+    HRESULT hr = device->GetDeviceState(sizeof(state), &state);
+    if (hr == DIERR_INPUTLOST || hr == DIERR_NOTACQUIRED) {
+      device->Acquire();
+      hr = device->GetDeviceState(sizeof(state), &state);
+    }
+    if (step >= 5 && step < 11 && SUCCEEDED(hr) && (state.lX || state.lY || state.rgbButtons[0])) ++moved;
+    if (step >= 14 && FAILED(hr)) ++lost;
+  }
+  // --freeze: the mouse is held in a way nobody can undo from outside: the cursor stands still and no message comes, only the
+  // device itself says anything. For the second the panel's click takes.
+  bool freeze = false;
+  static inline std::atomic<bool> frozen{false};
+  static LRESULT CALLBACK Swallow(int code, WPARAM a, LPARAM b) { return code == HC_ACTION && frozen ? 1 : CallNextHookEx(nullptr, code, a, b); }
+  void Freeze() {
+    grab = freeze = true;
+    std::thread([] {
+      SetWindowsHookExW(WH_MOUSE_LL, &Swallow, GetModuleHandleW(nullptr), 0);
+      for (MSG m; GetMessageW(&m, nullptr, 0, 0) > 0;) DispatchMessageW(&m);
+    }).detach();
+  }
+  static void Nudge(int x, int y) {  // pixels, by the device
+    int speed = 10;
+    SystemParametersInfoW(SPI_GETMOUSESPEED, 0, &speed, 0);
+    const double pace = speed <= 2 ? speed / 32. : speed <= 10 ? (speed - 2) / 8. : 1 + (speed - 10) / 4.;
+    INPUT input{INPUT_MOUSE};
+    input.mi.dwFlags = MOUSEEVENTF_MOVE;
+    input.mi.dx = LONG(std::lround(x / pace));
+    input.mi.dy = LONG(std::lround(y / pace));
+    SendInput(1, &input, sizeof(input));
+  }
+  bool osd = false;  // --osd: Shift+F10 instead of the panel's shortcut, and its picture
+  POINT back{};
+  static void Mouse(DWORD flags, POINT at = {}) {
+    INPUT input{INPUT_MOUSE};
+    input.mi.dwFlags = flags;
+    if (flags & MOUSEEVENTF_MOVE) {
+      input.mi.dwFlags |= MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+      input.mi.dx = LONG((at.x - GetSystemMetrics(SM_XVIRTUALSCREEN)) * 65536LL / GetSystemMetrics(SM_CXVIRTUALSCREEN)) + 1;
+      input.mi.dy = LONG((at.y - GetSystemMetrics(SM_YVIRTUALSCREEN)) * 65536LL / GetSystemMetrics(SM_CYVIRTUALSCREEN)) + 1;
+    }
+    SendInput(1, &input, sizeof(input));
+  }
+  void Grab(HWND w) {
+    grab = true;
+    const RAWINPUTDEVICE device{1, 2, RIDEV_NOLEGACY, w};
+    RegisterRawInputDevices(&device, 1, sizeof(device));
+  }
+  void Raw(LPARAM from) {
+    RAWINPUT data{};
+    UINT size = sizeof(data);
+    if (GetRawInputData(reinterpret_cast<HRAWINPUT>(from), RID_INPUT, &data, &size, sizeof(data.header)) != UINT(-1) && data.header.dwType == RIM_TYPEMOUSE &&
+        data.data.mouse.usButtonFlags != 0) ++raw;
+  }
+  static void Key(HWND w, WPARAM key, bool down) { PostMessageW(w, down ? WM_KEYDOWN : WM_KEYUP, key, down ? 1 : LPARAM(0xC0000001)); }
+  void Shortcut(HWND w, bool down) {
+    if (osd) {
+      if (down) Key(w, VK_SHIFT, true);
+      PostMessageW(w, down ? WM_SYSKEYDOWN : WM_SYSKEYUP, VK_F10, down ? 1 : LPARAM(0xC0000001));
+      if (!down) Key(w, VK_SHIFT, false);
+      return;
+    }
+    if (down) Key(w, VK_CONTROL, true);
+    Key(w, VK_OEM_5, down);
+    if (!down) Key(w, VK_CONTROL, false);
+  }
+  static void Picture(HWND w) {  // the window as it is on the screen: panel.bmp
+    RECT r{};
+    GetClientRect(w, &r);
+    POINT at{};
+    ClientToScreen(w, &at);
+    const HDC screen = GetDC(nullptr), memory = CreateCompatibleDC(screen);
+    BITMAPINFO info{{sizeof(BITMAPINFOHEADER), r.right, -r.bottom, 1, 32}};
+    void* bits = nullptr;
+    const HBITMAP bitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+    SelectObject(memory, bitmap);
+    BitBlt(memory, 0, 0, r.right, r.bottom, screen, at.x, at.y, SRCCOPY);
+    const DWORD size = DWORD(r.right * r.bottom * 4);
+    const BITMAPFILEHEADER header{0x4D42, 54 + size, 0, 0, 54};
+    FILE* f = nullptr;
+    if (!fopen_s(&f, "panel.bmp", "wb")) {
+      std::fwrite(&header, sizeof(header), 1, f);
+      std::fwrite(&info.bmiHeader, 40, 1, f);
+      std::fwrite(bits, size, 1, f);
+      std::fclose(f);
+    }
+    DeleteDC(memory);
+    DeleteObject(bitmap);
+    ReleaseDC(nullptr, screen);
+  }
+  void Run(HWND w, double now, double from) {
+    const struct { double at; int what; } plan[] = {{0, 1}, {.3, 2}, {.5, 3}, {.7, 4}, {1.9, 7}, {2, 8}, {2.2, 9}, {2.4, 10}, {3, 1}, {3.3, 2}, {3.6, 5}, {4, 3}, {4.2, 4}, {5.5, 1}, {5.8, 2}, {6, 6}};
+    if (device) Read();
+    if (grab && !device && !freeze && step >= 7 && step < 11) {  // in the middle of the window, every frame, as long as the panel's click takes
+      POINT middle{640, 360};
+      ClientToScreen(w, &middle);
+      SetPhysicalCursorPos(middle.x, middle.y);
+    }
+    if (step >= int(std::size(plan)) || now < from + plan[step].at) return;
+    switch (plan[step++].what) {
+      case 1:
+        Key(w, 'A', true);
+        if (freeze && step == 1) {
+          GetPhysicalCursorPos(&back);
+          POINT middle{640, 360};
+          ClientToScreen(w, &middle);
+          Mouse(MOUSEEVENTF_MOVE, middle);
+        }
+        break;
+      case 2: Key(w, 'A', false); break;
+      case 3: Shortcut(w, true); break;
+      case 4: Shortcut(w, false); break;
+      case 5: Picture(w); frozen = false; if (grab) Mouse(MOUSEEVENTF_MOVE, back); break;
+      case 6: std::printf("panel: presses the game saw before, open, after: %d %d %d; clicks %d, DirectInput moved %d lost %d\n", seen[0], seen[1], seen[2], raw, moved, lost); break;
+      case 7: if (freeze) frozen = true; else GetPhysicalCursorPos(&back); break;
+      case 8: {  // the panel's second page
+        POINT at{421, 209};
+        ClientToScreen(w, &at);
+        if (freeze) Nudge(421 - 640, 209 - 360);
+        else if (grab) Mouse(MOUSEEVENTF_MOVE, at);
+        break;
+      }
+      case 9: if (grab) Mouse(MOUSEEVENTF_LEFTDOWN); break;
+      case 10: if (grab) Mouse(MOUSEEVENTF_LEFTUP); break;
+    }
+  }
+  void Press() { ++seen[step < 5 ? 0 : step < 14 ? 1 : 2]; }
+} panel_test;
 LRESULT CALLBACK Proc(HWND w, UINT m, WPARAM a, LPARAM b) {
+  if (m == WM_KEYDOWN && a == 'A') panel_test.Press();
+  if (m == WM_INPUT) panel_test.Raw(b);
+  if ((m == WM_SYSKEYDOWN || m == WM_SYSKEYUP) && a == VK_F10) return 0;  // or it opens the window's menu, and waits there
   if (m == WM_CLOSE) return 0;
   return DefWindowProcW(w, m, a, b);
 }
@@ -785,7 +956,7 @@ int main(int argc, char** argv) {
   if (argc < 2) Fail("usage: scene_app <11|12> [seconds] [--velocity] [--resize]");
   const int api = std::atoi(argv[1]);
   double seconds = 10;
-  bool velocity = false, resize = false, orderly = true, dlss11 = false, ngx11 = false, low = false, late = false, old = false, wide = false, fsr2 = false, fsr1 = false;
+  bool velocity = false, resize = false, orderly = true, dlss11 = false, ngx11 = false, low = false, late = false, old = false, wide = false, fsr2 = false, fsr1 = false, second = false, panel = false, grab = false, hold = false, turns = false;
   for (int i = 2; i < argc; ++i) {
     if (!std::strcmp(argv[i], "--velocity")) velocity = true;
     else if (!std::strcmp(argv[i], "--mod")) LoadLibraryW(L"stuck_mod.dll");  // a mod that waits for the game to run
@@ -798,6 +969,13 @@ int main(int argc, char** argv) {
     else if (!std::strcmp(argv[i], "--wide")) wide = true;                  // with --dlss11: vectors of two 32-bit floats
     else if (!std::strcmp(argv[i], "--old")) old = true;                    // with --dlss11: NGX's interface of 2021
     else if (!std::strcmp(argv[i], "--late")) late = true;                  // with --dlss11: turned on a third of the way in
+    else if (!std::strcmp(argv[i], "--panel")) panel = true;                // MFG Unlock's panel, 7 seconds before the end
+    else if (!std::strcmp(argv[i], "--grab")) grab = true;                  // with --panel: and the mouse, as a shooter reads it
+    else if (!std::strcmp(argv[i], "--di")) hold = true;                    // with --panel: and the mouse, held through DirectInput
+    else if (!std::strcmp(argv[i], "--freeze")) panel_test.Freeze();        // with --panel: and the mouse, held where nobody lets go of it
+    else if (!std::strcmp(argv[i], "--osd")) panel = panel_test.osd = true;  // the performance overlay's shortcut
+    else if (!std::strcmp(argv[i], "--turns")) turns = true;                // DirectX 11: two depth targets, a frame into each
+    else if (!std::strcmp(argv[i], "--second")) second = true;              // DirectX 11: another device beside the game's
     else if (!std::strcmp(argv[i], "--abrupt")) orderly = false;  // ends without letting go of anything
     else seconds = std::atof(argv[i]);
   }
@@ -811,6 +989,8 @@ int main(int argc, char** argv) {
   static App12 app12;
   app11.dlss = dlss11;
   app11.wide = wide;
+  app11.second = second;
+  app11.turns = turns;
   app11.probe = ngx11;
   app11.low = low;
   app11.ngx.old = old;
@@ -825,6 +1005,8 @@ int main(int argc, char** argv) {
                                rect.bottom - rect.top, nullptr, nullptr, c.hInstance, nullptr);
   SetForegroundWindow(app.window);
   assume_focus::Install(app.window);
+  if (grab) panel_test.Grab(app.window);
+  if (hold) panel_test.Hold(app.window);
   app.Start();
   const auto start = std::chrono::steady_clock::now();
   unsigned frames = 0;
@@ -835,6 +1017,7 @@ int main(int argc, char** argv) {
   for (;;) {
     MSG m;
     while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
+    if (panel) panel_test.Run(app.window, std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(), seconds - 7);
     const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     if (t >= seconds) break;
     if (resize && resizes < 2 && t > seconds * (resizes + 1) / 3) {

@@ -119,7 +119,7 @@ bool RecordInputs(VkCommandBuffer command, const xess_vulkan::DlssInputs& inputs
 // The game's submissions, one batch a call before it reaches the driver, and its vkCmdExecuteCommands. Only once an input
 // was recorded.
 bool WatchesSubmits() noexcept;
-void Submitting(const VkCommandBuffer* commands, uint32_t count, const VkSemaphore* signals, uint32_t signalCount) noexcept;
+void Submitting(VkQueue queue, const VkCommandBuffer* commands, uint32_t count, const VkSemaphore* signals, uint32_t signalCount) noexcept;
 void Executing(VkCommandBuffer primary, const VkCommandBuffer* secondaries, uint32_t count) noexcept;
 // vkBeginCommandBuffer, while something the observer found is copied (vulkan_observer.h).
 void CommandBegun(VkCommandBuffer command) noexcept;

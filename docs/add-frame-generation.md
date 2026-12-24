@@ -101,7 +101,7 @@ XeMFG DLSS-G when it is selected.
 
 ### Games without DLSS
 
-Since 2.0.0, experimental. Direct3D 11, Direct3D 12 and Vulkan games, 64-bit, with no DLSS at all, and Direct3D 11 games
+Since 2.0.0, experimental. For 32-bit games see [32-bit games](32-bit-games.md). Direct3D 11, Direct3D 12 and Vulkan games, 64-bit, with no DLSS at all, and Direct3D 11 games
 whose DLSS has no frame generation (the addon reads what the game gives its own DLSS, which keeps running).
 It works with NVIDIA's generator, XeMFG DLSS-G and XeMFG (CUDA). The code that
 finds the data comes from [dashdogy's MFG-Unlocker](https://github.com/dashdogy/MFG-Unlocker).
@@ -133,7 +133,7 @@ DLSS, with NVIDIA's generator and XeMFG DLSS-G only (XeMFG CUDA adds frame gener
 
 Limits:
 
-- Never used in a game with anti-cheat, 32-bit, or in Direct3D 9 or 10 without DXVK.
+- Never used in a game with anti-cheat, or in Direct3D 9 or 10 without DXVK. 32-bit games need [their own download](32-bit-games.md).
 - A 2D game has no depth: frame generation works from the picture, and DLSS stays off.
 - Fallout 4's physics follow its frame rate. The addon holds the game itself at 60 FPS and the generated frames come on
   top; the panel has a switch for it.

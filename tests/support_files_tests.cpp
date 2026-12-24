@@ -168,6 +168,17 @@ int main() {
   CHECK(fs::exists(saved.folder / L"MFGAdaUnlock.ini") && fs::exists(saved.folder / L"report.txt"));
   CHECK(!fs::exists(saved.folder / L"save.dat") && !fs::exists(saved.folder / L"ReShade.log1"));
 
+  // 32-bit games: from the helper's folder, the logs of the game's side too, and nothing else of the game's.
+  {
+    const auto helper = folder / L"MFGUnlock-Helper64";
+    fs::create_directories(helper);
+    for (const wchar_t* name : {L"MFGUnlock32.log", L"Game_d3d9.log", L"settings.cfg"}) std::ofstream(folder / name) << "x";
+    { std::ofstream(helper / L"MFGUnlock-Core.log") << "x"; }
+    const auto both = Save(helper, "report text", L"stamp32");
+    CHECK(both.ok && both.copied == 3 && fs::exists(both.folder / L"MFGUnlock32.log") && fs::exists(both.folder / L"Game_d3d9.log"));
+    CHECK(!fs::exists(both.folder / L"settings.cfg") && !fs::exists(both.folder / L"save.dat"));
+  }
+
   // 2.0.0: the start before this one stopped with the generator on: this one leaves it out, once.
   {
     namespace guard = mfgunlock::startguard;

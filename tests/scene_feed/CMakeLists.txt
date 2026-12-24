@@ -24,10 +24,10 @@ add_library(SceneFeedMinHook STATIC "${CMAKE_CURRENT_BINARY_DIR}/feed_stub.cpp" 
 target_include_directories(SceneFeedMinHook PUBLIC "${MINHOOK}/include" PRIVATE "${FEED}")
 target_compile_features(SceneFeedMinHook PRIVATE cxx_std_20)
 foreach(test live_policy d3d12_bindings driver_cache engine_fingerprint game_inputs ue3_policy mip_bias_policy unity_urp
-    game_files latency_ping unreal_cvars vulkan_observer fromsoft_screen)
+    game_files latency_ping unreal_cvars vulkan_observer fromsoft_screen held_mouse)
   add_executable(${test}_tests ${test}_tests.cpp)
   target_compile_features(${test}_tests PRIVATE cxx_std_20)
-  target_include_directories(${test}_tests PRIVATE "${FEED}/shim" "${NATIVE}")
+  target_include_directories(${test}_tests PRIVATE "${FEED}/shim" "${FEED}" "${NATIVE}")
   target_compile_definitions(${test}_tests PRIVATE ${DEFINITIONS})
   target_compile_options(${test}_tests PRIVATE /utf-8)
   add_test(NAME scenefeed-${test} COMMAND ${test}_tests)

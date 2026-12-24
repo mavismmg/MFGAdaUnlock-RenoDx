@@ -2508,6 +2508,33 @@ inline sl::Result InitWithPolicy(const sl::Preferences& pref, uint64_t sdk_versi
 inline std::atomic_bool g_init_seen{false};
 // 1.10.1 (plan item 5): Add frame generation's own slInit, kept apart from the game's.
 inline std::atomic_bool g_host_init_seen{false};
+// Streamline maps every plugin it finds. The sl.common.dll beside the game writes the address of an object of its own
+// ("keyboardAPI") over the one of the copy NVIDIA's updater supplied, and is then unloaded, as a duplicate of it. DLSS-G
+// asks that object, in a present, whether the window has the focus. Where another DLL has taken the address by then the
+// present fails ("DLSS-G disabled" for the session, or a crash): seen in Cyberpunk 2077, Kingdom Come II and our own
+// Streamline, always at the same instruction. Kept in memory the object stays valid. Never let go of, on purpose.
+inline void KeepLocalCommon(const sl::Preferences& pref) {
+  std::vector<std::wstring> folders;
+  if (pref.structType == sl::Preferences::s_structType && pref.pathsToPlugins != nullptr)
+    for (uint32_t i = 0; i < (std::min)(pref.numPathsToPlugins, 16u); ++i)
+      if (pref.pathsToPlugins[i] != nullptr) folders.emplace_back(pref.pathsToPlugins[i]);
+  if (folders.empty()) {  // Streamline's default: beside its interposer
+    HMODULE interposer = nullptr;
+    wchar_t path[1024]{};
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(g_real_init), &interposer) || (interposer = GetModuleHandleW(L"sl.interposer.dll")) != nullptr) {
+      const DWORD length = GetModuleFileNameW(interposer, path, static_cast<DWORD>(std::size(path)));
+      if (length != 0 && length < std::size(path)) folders.push_back(std::filesystem::path(path).parent_path().wstring());
+    }
+  }
+  for (const auto& folder : folders) {
+    const std::wstring file = folder + L"\\sl.common.dll";
+    if (!FileExists(file)) continue;
+    const bool kept = LoadLibraryExW(file.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH) != nullptr;
+    reshade::log::message(reshade::log::level::info, kept ? "mfgunlock: the local sl.common.dll stays in memory for this session."
+                                                          : "mfgunlock: the local sl.common.dll could not be kept in memory.");
+  }
+}
 inline sl::Result HookedInit(const sl::Preferences& pref, uint64_t sdk_version) {
   if (g_real_init == nullptr) return sl::Result::eErrorNotInitialized;
   const hangwatch::Scope hang_scope("slInit");  // 1.11.0 (R1): MH Wilds stopped responding in here
@@ -2515,6 +2542,7 @@ inline sl::Result HookedInit(const sl::Preferences& pref, uint64_t sdk_version) 
     g_host_init_seen.store(true, std::memory_order_release);
     reshade::log::message(reshade::log::level::info,
                           "mfgunlock: slInit from MFG Unlock's own Streamline (Add frame generation); not the game's.");
+    KeepLocalCommon(pref);
     const auto scope = g_init_scope.load(std::memory_order_acquire);
     if (scope != nullptr) scope(true);
     const sl::Result result = g_real_init(pref, sdk_version);
@@ -2553,6 +2581,7 @@ inline sl::Result HookedInit(const sl::Preferences& pref, uint64_t sdk_version) 
                             (std::string("mfgunlock: forced DLSS frame generation: ") +
                              forcefg::DecisionText(plan.decision) + ".").c_str());
   }
+  if (g_addon_enabled.load(std::memory_order_relaxed)) KeepLocalCommon(*use);
   if (scope != nullptr) scope(true);
   const sl::Result result = InitWithPolicy(*use, sdk_version);
   if (scope != nullptr) scope(false);

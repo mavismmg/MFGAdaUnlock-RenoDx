@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 // 32-bit games: the 64-bit helper's side (link.h): a front of the bridge whose images come from the game's process.
+#include "held_mouse.h"
 #include "link.h"
 #include "../feed_host.hpp"
+#include "../../game_process.hpp"
 #include "scene_feed/bridge_back.h"
 #include "scene_feed/live.h"
 #include "scene_feed/vulkan_front.h"
@@ -11,7 +13,12 @@
 #include <atomic>
 #include <cstdio>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <vector>
+
+#include <psapi.h>
 
 namespace scene_feed::game32
 {
@@ -209,6 +216,88 @@ void DescribeRemote(char* text, size_t count) noexcept
     snprintf(text, count, "32-bit game presents=%llu", static_cast<unsigned long long>(gPresents.load(std::memory_order_relaxed)));
 }
 
+// MFG Unlock's core (standalone/prepare_core.py): the panel's keyboard and mouse. In the game's process it reads them
+// itself; here it is told whose window it serves and gets the messages one by one. Answers what the panel holds (Blocked).
+using InputFn = unsigned (*)(DWORD game, const MSG* message);
+InputFn CoreInput() noexcept
+{
+    static const InputFn found = []() -> InputFn {
+        HMODULE modules[1024];
+        DWORD bytes = 0;
+        if (!K32EnumProcessModules(GetCurrentProcess(), modules, sizeof(modules), &bytes)) return nullptr;
+        for (DWORD i = 0; i < bytes / sizeof(HMODULE) && i < std::size(modules); ++i)
+            if (const auto input = reinterpret_cast<InputFn>(GetProcAddress(modules[i], "MFGUnlockCoreInput"))) return input;
+        Log(L"the panel gets no keyboard and mouse: MFG Unlock's core is not in this process");
+        return nullptr;
+    }();
+    return found;
+}
+
+// The mouse itself, whoever holds it: read only while the panel is open (held_mouse.h says when it counts).
+class Device
+{
+public:
+    void Listen(bool on) noexcept
+    {
+        if (on == on_) return;
+        on_ = on;
+        try { if (on && !thread_.joinable()) { thread_ = std::thread([this] { Run(); }); WaitForSingleObject(ready_, 2000); } } catch (...) { return; }
+        { std::lock_guard lock(mutex_); came_.clear(); }
+        if (window_) PostMessageW(window_, WM_APP, on, 0);
+    }
+    std::vector<RAWMOUSE> Take()
+    {
+        std::lock_guard lock(mutex_);
+        return std::exchange(came_, {});
+    }
+    ~Device()
+    {
+        if (window_) PostMessageW(window_, WM_APP + 1, 0, 0);
+        if (thread_.joinable()) thread_.join();
+        CloseHandle(ready_);
+    }
+
+private:
+    void Run() noexcept
+    {
+        window_ = CreateWindowExW(0, L"STATIC", nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+        // MFG Unlock's core takes a window that asks for raw input for the game's, and its own input (prepare_core.py).
+        if (window_) SetPropW(window_, L"MFGUnlockOwnInput", window_);
+        SetEvent(ready_);
+        for (MSG message; window_ && GetMessageW(&message, nullptr, 0, 0) > 0;) {
+            if (message.message == WM_APP + 1) break;
+            if (message.message == WM_APP) {
+                const RAWINPUTDEVICE mouse{1, 2, message.wParam ? DWORD(RIDEV_INPUTSINK) : DWORD(RIDEV_REMOVE), message.wParam ? window_.load() : nullptr};
+                if (!RegisterRawInputDevices(&mouse, 1, sizeof(mouse))) Log(L"the mouse cannot be read by itself: %u", GetLastError());
+            } else if (message.message == WM_INPUT) {
+                RAWINPUT raw{};
+                UINT size = sizeof(raw);
+                if (GetRawInputData(reinterpret_cast<HRAWINPUT>(message.lParam), RID_INPUT, &raw, &size, sizeof(raw.header)) != UINT(-1)
+                    && raw.header.dwType == RIM_TYPEMOUSE) Add(raw.data.mouse);
+            }
+            DispatchMessageW(&message);
+        }
+        if (const HWND window = window_.exchange(nullptr)) { RemovePropW(window, L"MFGUnlockOwnInput"); DestroyWindow(window); }
+    }
+    void Add(const RAWMOUSE& mouse) noexcept
+    {
+        std::lock_guard lock(mutex_);
+        try {
+            // A mouse says where it went up to 8000 times a second.
+            if (!came_.empty() && !mouse.usButtonFlags && !came_.back().usButtonFlags && !((mouse.usFlags | came_.back().usFlags) & MOUSE_MOVE_ABSOLUTE)) {
+                came_.back().lLastX += mouse.lLastX;
+                came_.back().lLastY += mouse.lLastY;
+            } else if (came_.size() < 256) came_.push_back(mouse);
+        } catch (...) {}
+    }
+    std::mutex mutex_;
+    std::vector<RAWMOUSE> came_;
+    std::thread thread_;
+    std::atomic<HWND> window_{nullptr};
+    HANDLE ready_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    bool on_ = false;
+};
+
 class Server
 {
 public:
@@ -225,6 +314,7 @@ public:
             case Ask::eOpen:
                 if (!remote_ && FAILED(result = Warm(why))) break;
                 live::RemoteCreating(seat_);
+                window_ = static_cast<HWND>(Handle(shared.chain.window));
                 result = remote_->Open(shared.chain, why) ? S_OK : remote_->Failure();
                 live::RemoteCreating(Seat::eNone);
                 if (FAILED(result)) remote_.reset();
@@ -234,7 +324,9 @@ public:
                 break;
             case Ask::ePresent:
                 if (!remote_) break;
+                Hands(shared, false);
                 result = remote_->Present(shared.frame);
+                Hands(shared, true);
                 gPresents.store(remote_->Presents(), std::memory_order_relaxed);
                 shared.shown = mfgunlock::scenefeed::Read().shown;
                 break;
@@ -253,9 +345,85 @@ public:
     {
         remote_.reset();
         vulkan_front::RemoteActive(nullptr);
+        device_.Listen(false);
+        mouse_.Close();
     }
 
 private:
+    // Windows' own cursor, in parts of the window. False: not over it, or another program is in front.
+    bool Cursor(const RECT& client, int32_t& x, int32_t& y) const noexcept
+    {
+        CURSORINFO info{sizeof(info)};      // not GetCursorPos: the core answers that one while the panel is open
+        const HWND front = GetForegroundWindow();
+        if ((front != window_ && front != GetAncestor(window_, GA_ROOT)) || !GetCursorInfo(&info) || !ScreenToClient(window_, &info.ptScreenPos)
+            || !PtInRect(&client, info.ptScreenPos)) return false;
+        x = int32_t(int64_t(info.ptScreenPos.x) * kInputScale / client.right);
+        y = int32_t(int64_t(info.ptScreenPos.y) * kInputScale / client.bottom);
+        return true;
+    }
+    // What the mouse did since the last frame.
+    void Read(const RECT& client, uint64_t now)
+    {
+        // Windows' pointer speed: 10 is a pixel for a count.
+        int speed = 10;
+        SystemParametersInfoW(SPI_GETMOUSESPEED, 0, &speed, 0);
+        const double pace = speed <= 2 ? speed / 32. : speed <= 10 ? (speed - 2) / 8. : 1 + (speed - 10) / 4.;
+        for (const RAWMOUSE& one : device_.Take()) {
+            if (one.usFlags & MOUSE_MOVE_ABSOLUTE) {    // a tablet, a remote desktop: a place on the screen
+                const bool all = (one.usFlags & MOUSE_VIRTUAL_DESKTOP) != 0;
+                POINT at{LONG(int64_t(one.lLastX) * GetSystemMetrics(all ? SM_CXVIRTUALSCREEN : SM_CXSCREEN) / 65535) + (all ? GetSystemMetrics(SM_XVIRTUALSCREEN) : 0),
+                    LONG(int64_t(one.lLastY) * GetSystemMetrics(all ? SM_CYVIRTUALSCREEN : SM_CYSCREEN) / 65535) + (all ? GetSystemMetrics(SM_YVIRTUALSCREEN) : 0)};
+                ScreenToClient(window_, &at);
+                mouse_.MovedTo(double(at.x) * kInputScale / client.right, double(at.y) * kInputScale / client.bottom, now);
+            } else if (one.lLastX || one.lLastY)
+                mouse_.Moved(one.lLastX * pace * kInputScale / client.right, one.lLastY * pace * kInputScale / client.bottom,
+                    std::abs(one.lLastX) + std::abs(one.lLastY), now);
+            static constexpr struct { USHORT flag; uint32_t message; } kButtons[] = {{RI_MOUSE_LEFT_BUTTON_DOWN, kLeftDown}, {RI_MOUSE_LEFT_BUTTON_UP, kLeftUp},
+                {RI_MOUSE_RIGHT_BUTTON_DOWN, kRightDown}, {RI_MOUSE_RIGHT_BUTTON_UP, kRightUp}, {RI_MOUSE_MIDDLE_BUTTON_DOWN, kMiddleDown}, {RI_MOUSE_MIDDLE_BUTTON_UP, kMiddleUp}};
+            for (const auto& button : kButtons)
+                if (one.usButtonFlags & button.flag) mouse_.Pressed(button.message, 0, now);
+            if (one.usButtonFlags & RI_MOUSE_WHEEL) mouse_.Pressed(kMouseWheel, uint32_t(MAKEWPARAM(0, one.usButtonData)), now);
+        }
+    }
+    void Hands(Shared& shared, bool answer) noexcept
+    {
+        const InputFn core = CoreInput();
+        const DWORD game = mfgunlock::g_served_process.load(std::memory_order_relaxed);
+        RECT client{};
+        const bool sized = GetClientRect(window_, &client) && client.right > 0 && client.bottom > 0;
+        if (answer) {
+            shared.blocked = core ? core(game, nullptr) : 0u;
+            const bool open = (shared.blocked & eMouse) && sized;
+            if (open == mouse_.IsOpen()) return;
+            int32_t x = kInputScale / 2, y = kInputScale / 2;
+            if (open) { Cursor(client, x, y); mouse_.Open(x, y); }
+            else mouse_.Close();
+            device_.Listen(open);
+            return;
+        }
+        if (!core || !sized) return;
+        const auto send = [&](const Input& event) {
+            MSG message{window_, event.message, event.first, 0, event.time,
+                {LONG(int64_t(event.x) * client.right / kInputScale), LONG(int64_t(event.y) * client.bottom / kInputScale)}};
+            ClientToScreen(window_, &message.pt);
+            core(game, &message);
+        };
+        const uint64_t now = GetTickCount64();
+        const bool before = mouse_.Held();
+        if (mouse_.IsOpen()) Read(client, now);
+        for (uint32_t i = 0; i < (std::min)(shared.inputs, kInputs); ++i) {
+            Input event = shared.input[i];
+            if (!mouse_.Message(event)) continue;
+            // The core takes the mouse's place from every message, the keyboard's too.
+            if (mouse_.Held()) { event.x = mouse_.X(); event.y = mouse_.Y(); }
+            send(event);
+        }
+        if (!mouse_.IsOpen()) return;
+        int32_t x = 0, y = 0;
+        const bool over = Cursor(client, x, y);
+        mouse_.Frame(over, x, y, now, send);
+        if (mouse_.Held() && !before && heldSaid_++ < 8) Log(L"the game holds the mouse: the panel reads the device itself");
+    }
     HRESULT Warm(const char*& why)
     {
         // DLSS-G that does not start leaves XeMFG, where the player switched it on (RemoteSeat).
@@ -280,6 +448,10 @@ private:
     std::unique_ptr<Remote> remote_;
     LUID adapter_{};
     Seat seat_ = Seat::eNone;
+    HWND window_ = nullptr;
+    Device device_;
+    HeldMouse mouse_;
+    uint32_t heldSaid_ = 0;
 };
 }
 }
@@ -289,6 +461,8 @@ int mfgunlock::scenefeed::Serve32(HANDLE map, HANDLE ask, HANDLE answer, HANDLE 
     using namespace scene_feed::game32;
     auto* const shared = static_cast<Shared*>(MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Shared)));
     if (!shared || shared->version != kVersion || shared->size != sizeof(Shared)) return 3;
+    mfgunlock::g_served_process.store(GetProcessId(game));
+    if (const InputFn core = CoreInput()) core(GetProcessId(game), nullptr);
     static Server server;
     const HANDLE waits[] = {ask, game};
     for (;;) {

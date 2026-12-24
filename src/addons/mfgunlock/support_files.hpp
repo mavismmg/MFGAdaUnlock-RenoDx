@@ -208,6 +208,11 @@ inline std::wstring TimeStamp() {
   swprintf_s(text, L"%04u-%02u-%02u-%02u%02u%02u", now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
   return text;
 }
+// 32-bit games (scene_feed/game32): this is the helper's folder, and the game's side and DXVK write theirs one above it.
+inline bool IsGame32File(std::wstring name) {
+  std::transform(name.begin(), name.end(), name.begin(), [](wchar_t c) { return wchar_t(std::towlower(c)); });
+  return name == L"mfgunlock32.log" || name.ends_with(L"_d3d9.log") || name.ends_with(L"_d3d11.log") || name.ends_with(L"_dxgi.log");
+}
 inline SaveResult Save(const std::filesystem::path& folder, const std::string& report, const std::wstring& stamp = TimeStamp()) {
   SaveResult result;
   std::error_code error;
@@ -215,12 +220,16 @@ inline SaveResult Save(const std::filesystem::path& folder, const std::string& r
   std::filesystem::create_directories(result.folder, error);
   if (error) return result;
   std::ofstream(result.folder / L"report.txt", std::ios::binary | std::ios::trunc) << report;
-  for (std::filesystem::directory_iterator entry(folder, error), end; !error && entry != end; entry.increment(error)) {
-    std::error_code fileError;
-    if (!entry->is_regular_file(fileError) || !IsSupportFile(entry->path().filename().wstring())) continue;
-    if (entry->file_size(fileError) > kMaxCopiedFile || fileError) continue;
-    if (CopyShared(entry->path(), result.folder / entry->path().filename())) ++result.copied;
-  }
+  const auto take = [&](const std::filesystem::path& from, bool (*wanted)(std::wstring)) {
+    for (std::filesystem::directory_iterator entry(from, error), end; !error && entry != end; entry.increment(error)) {
+      std::error_code fileError;
+      if (!entry->is_regular_file(fileError) || !wanted(entry->path().filename().wstring())) continue;
+      if (entry->file_size(fileError) > kMaxCopiedFile || fileError) continue;
+      if (CopyShared(entry->path(), result.folder / entry->path().filename())) ++result.copied;
+    }
+  };
+  take(folder, &IsSupportFile);
+  if (_wcsicmp(folder.filename().c_str(), L"MFGUnlock-Helper64") == 0) take(folder.parent_path(), &IsGame32File);
   result.ok = std::filesystem::exists(result.folder / L"report.txt", error);
   return result;
 }

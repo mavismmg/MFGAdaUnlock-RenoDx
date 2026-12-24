@@ -319,7 +319,7 @@ struct QueueSubmitTag
     {
         if (!Inside() && submits && scene_feed::vulkan_front::WatchesSubmits())
             for (uint32_t index = 0; index < count; ++index)
-                scene_feed::vulkan_front::Submitting(submits[index].pCommandBuffers, submits[index].commandBufferCount,
+                scene_feed::vulkan_front::Submitting(queue, submits[index].pCommandBuffers, submits[index].commandBufferCount,
                     submits[index].pSignalSemaphores, submits[index].signalSemaphoreCount);
         return original(queue, count, submits, fence);
     }
@@ -341,7 +341,7 @@ struct QueueSubmit2Tag
                         commands.push_back(submits[index].pCommandBufferInfos[at].commandBuffer);
                     for (uint32_t at = 0; at < submits[index].signalSemaphoreInfoCount; ++at)
                         signals.push_back(submits[index].pSignalSemaphoreInfos[at].semaphore);
-                    scene_feed::vulkan_front::Submitting(commands.data(), static_cast<uint32_t>(commands.size()),
+                    scene_feed::vulkan_front::Submitting(queue, commands.data(), static_cast<uint32_t>(commands.size()),
                         signals.data(), static_cast<uint32_t>(signals.size()));
                 }
             }
@@ -641,7 +641,11 @@ void Fill(std::vector<Entry>& entries) {
 }
 
 bool Install() noexcept {
+#ifdef _WIN64
   const HMODULE loader = GetModuleHandleW(L"vulkan-1.dll");
+#else   // 32-bit games: ours can have that name (game32/dll32.cpp)
+  const HMODULE loader = single_module::LoadSystemModule(L"vulkan-1.dll");
+#endif
   if (loader == nullptr) return false;
   const MH_STATUS ready = MH_Initialize();
   if (ready != MH_OK && ready != MH_ERROR_ALREADY_INITIALIZED) return false;

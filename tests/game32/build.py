@@ -11,10 +11,11 @@ common = "/nologo /c /O2 /MT /W3 /EHsc /utf-8 /bigobj /DUNICODE /D_UNICODE /DNOM
 includes = [feed / "shim", feed / "vendor", feed, native / "scene_feed/generated", native / "xvk", get("XEMFG_VULKAN_HEADERS"), hook / "include", sl / "include", sl / "external/ngx-sdk/include"]
 mod = f'{common} /std:c++20 /wd4244 /wd4267 /wd4018 "/FI{feed / "shim/rename.h"}" ' + " ".join(f'/I"{i}"' for i in includes)
 vendor = [f"vendor/scene_feed/{n}.cpp" for n in ("vulkan_front", "vulkan_input_ring", "vulkan_observer", "bridge_back")]
-dll = [(feed / s, mod) for s in vendor + ["feed_vulkan.cpp", "shim_minhook.cpp", "game32/chain32.cpp", "game32/live32.cpp", "game32/dll32.cpp"]]
+dll = [(feed / s, mod) for s in vendor + ["feed_vulkan.cpp", "shim_minhook.cpp", "game32/chain32.cpp", "game32/input32.cpp", "game32/live32.cpp", "game32/dll32.cpp"]]
 dll += [(hook / "src" / s, f'{common} /I"{hook / "include"}"') for s in ("buffer.c", "hook.c", "trampoline.c", "hde/hde32.c")]
 targets = [("x86", "MFGUnlock32.dll", dll, "/DLL user32.lib"), ("x64", "MFGUnlockHelper64.exe", [(feed / "game32/helper64.cpp", common + " /std:c++20")], "/SUBSYSTEM:WINDOWS user32.lib dxgi.lib winmm.lib"),
-           ("x86", "dx9_app.exe", [(root / "tests/game32/dx9_app.cpp", common + " /std:c++20")], "user32.lib")]
+           ("x86", "dx9_app.exe", [(root / "tests/game32/dx9_app.cpp", common + " /std:c++20")], "user32.lib"),
+           ("x86", "scene_app32.exe", [(root / "tests/scene_app.cpp", f'{common} /std:c++20 /I"{sl / "external/ngx-sdk/include"}"')], "d3d11.lib d3d12.lib dxgi.lib dxguid.lib d3dcompiler.lib user32.lib advapi32.lib gdi32.lib")]
 def run(name, arch, line):
     bat = out / f"{name}.bat"; bat.write_text(f"@call {vc} {arch} >nul 2>&1\n@{line}\n")
     done = subprocess.run(["cmd", "/c", str(bat)], capture_output=True, text=True, errors="replace"); return done.returncode, done.stdout
